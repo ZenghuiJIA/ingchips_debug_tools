@@ -1,7 +1,7 @@
 use hil_runtime::{
     bridge::Bridge,
     config,
-    runner::{report_root, Jobs, Worker},
+    runner::{remove_active_marker, report_root, Jobs, Worker},
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -100,17 +100,6 @@ fn dispatch(
         }
     }
 }
-fn remove_active_marker(path: &std::path::Path, run_id: &str, worker_pid: u32, worker_start: u64) {
-    let Some(root) = path.parent() else { return; };
-    let Ok(lock) = std::fs::OpenOptions::new().create(true).read(true).write(true)
-        .open(root.join("active-run.lock")) else { return; };
-    if fs2::FileExt::try_lock_exclusive(&lock).is_err() { return; }
-    let Ok(bytes) = std::fs::read(path) else { return; };
-    let Ok(marker) = serde_json::from_slice::<Value>(&bytes) else { return; };
-    if marker["run_id"] == run_id && marker["worker_pid"] == worker_pid && marker["worker_start"] == worker_start {
-        let _ = std::fs::remove_file(path);
-    }
-}
 fn process_start_time(pid: u32) -> Option<u64> {
     let mut system = sysinfo::System::new();
     let pids = [sysinfo::Pid::from_u32(pid)];
@@ -182,8 +171,13 @@ fn run() -> Result<(), String> {
             }
         }
         if reaped {
-            remove_active_marker(&folder.parent().unwrap_or(&folder).join("active-run.json"),
-                folder.file_name().and_then(|n| n.to_str()).unwrap_or(""), worker_pid, worker_start);
+            remove_active_marker(
+                &folder.parent().unwrap_or(&folder).join("active-run.json"),
+                folder.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                worker_pid,
+                worker_start,
+                true,
+            );
         }
         return Ok(());
     }

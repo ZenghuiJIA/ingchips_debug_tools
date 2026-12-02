@@ -205,8 +205,8 @@ impl Jobs {
                     "Native worker exited before completing report",
                 );
             }
-            remove_active_marker(&active_marker, &marker_run_id, worker_pid, worker_start);
             let _ = std::fs::remove_file(ready_marker);
+            remove_active_marker(&active_marker, &marker_run_id, worker_pid, worker_start, false);
         });
         self.status(&id)
     }
@@ -288,7 +288,35 @@ impl Jobs {
         Ok(json!({"events":out,"cursor":cursor}))
     }
 }
-fn remove_active_marker(path: &std::path::Path, run_id: &str, worker_pid: u32, worker_start: u64) {
+/// Removes `active-run.json` when it matches the exact worker identity.
+/// When `acquire_lock` is true, locks an existing `active-run.lock` without
+/// creating a new lockfile so post-teardown supervisors cannot repopulate temp roots.
+pub fn remove_active_marker(
+    path: &std::path::Path,
+    run_id: &str,
+    worker_pid: u32,
+    worker_start: u64,
+    acquire_lock: bool,
+) {
+    if !path.is_file() {
+        return;
+    }
+    let _guard = if acquire_lock {
+        let Some(root) = path.parent() else { return; };
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("active-run.lock"))
+        else {
+            return;
+        };
+        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            return;
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let Ok(bytes) = std::fs::read(path) else { return; };
     let Ok(marker) = serde_json::from_slice::<Value>(&bytes) else { return; };
     if marker["run_id"] == run_id && marker["worker_pid"] == worker_pid && marker["worker_start"] == worker_start {
@@ -1462,5 +1490,25 @@ mod cancel_tests {
             drop(worker);
             std::fs::remove_dir_all(folder).unwrap();
         }
+    }
+    #[test]
+    fn remove_active_marker_never_recreates_lockfile_on_missing_or_removed_marker() {
+        let root = std::env::temp_dir().join(format!("hil-marker-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("active-run.json");
+        let lock = root.join("active-run.lock");
+        remove_active_marker(&marker, "r1", 10, 20, true);
+        assert!(!lock.exists());
+        std::fs::write(&marker, br#"{"run_id":"r1","worker_pid":10,"worker_start":20}"#).unwrap();
+        remove_active_marker(&marker, "r1", 10, 20, true);
+        assert!(!lock.exists());
+        assert!(marker.exists());
+        std::fs::write(&lock, b"").unwrap();
+        remove_active_marker(&marker, "r1", 10, 99, true);
+        assert!(marker.exists());
+        remove_active_marker(&marker, "r1", 10, 20, true);
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
