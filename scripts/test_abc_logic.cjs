@@ -8,7 +8,7 @@ function moduleFromSource(file) {
   const text = ts.transpileModule(fs.readFileSync(path.join(root,file),'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const exports = {}; vm.runInNewContext(text, { exports, require, TextEncoder, TextDecoder, Uint8Array, console }); return exports;
 }
-const { TriggerMatcher, appendBoundedLog, filterLogs, highlightParts } = moduleFromSource('src/utils/serialLog.ts');
+const { TriggerMatcher, appendBoundedLog, appendBoundedLogBatch, hexToBytes, formatHexBytes, filterLogs, highlightParts, parseAnsiRuns, stripAnsi, highlightAnsiRuns, formatLogsForCopy } = moduleFromSource('src/utils/serialLog.ts');
 const { deviceKey, reconnectCandidate } = moduleFromSource('src/utils/deviceIdentity.ts');
 const { statistics, samplesCsv, parseSamplesCsv, extremaDecimation, compareRuns } = moduleFromSource('src/utils/captureAnalysis.ts');
 const { protocolHilDocument, exampleProtocol } = moduleFromSource('src/utils/protocol.ts');
@@ -83,5 +83,59 @@ test('actual serial worker preserves HEX byte boundaries across RX chunks', () =
   let logs = [];
   for (const [id, message] of messages.entries()) logs = appendBoundedLog(logs, { id, text: message.text, type: 'rx', timestamp: 't' });
   assert.equal(logs.map(row => row.text).join(''), '0A BC DE ');
+});
+test('ANSI parser renders SGR colors, spans search highlights, strips control codes and formats clean copies', () => {
+  const sample = '\x1b[1;31mERR\x1b[0m: \x1b[32mOK\x1b[0m \x1b[38;5;214m256\x1b[0m \x1b[38;2;12;34;56mRGB\x1b[0m\x1b[K\r\n';
+  assert.equal(stripAnsi(sample), 'ERR: OK 256 RGB\r\n');
+  const { runs } = parseAnsiRuns(sample);
+  assert.equal(runs[0].text, 'ERR');
+  assert.equal(runs[0].bold, true);
+  assert.equal(runs[0].fg, '#fb7185');
+  assert.equal(runs[2].fg, '#10b981');
+  assert.equal(runs[6].fg, 'rgb(12, 34, 56)');
+
+  // Cross-session ANSI state carry-over resets cleanly at session boundaries.
+  const multi = parseAnsiRuns('\x1b[33mwarn ', undefined);
+  const cont = parseAnsiRuns('continued\x1b[0m plain', multi.endState);
+  assert.equal(cont.runs[0].fg, '#f59e0b');
+  assert.equal(cont.runs[1].fg, undefined);
+
+  // Filter & highlight operate cleanly over visible text without ANSI corruption.
+  const ansiLogs = [
+    { id: 1, timestamp: '10:00:00', text: '\x1b[31mERR\x1b[0m: timeout\r\n', type: 'rx', sessionId: 's1' },
+    { id: 2, timestamp: '10:00:01', text: '\x1b[32mPASS\x1b[0m\n', type: 'rx', sessionId: 's1' },
+  ];
+  assert.equal(filterLogs(ansiLogs, 'ERR: timeout', '', false).length, 1);
+  const hl = highlightAnsiRuns('\x1b[31mERR\x1b[0m: timeout', 'ERR: time');
+  assert.equal(hl.filter(p => p.mark).map(p => p.text).join(''), 'ERR: time');
+  assert.equal(hl[0].fg, '#f43f5e');
+
+  // Copy formatting strips ANSI escapes and avoids double blank newlines across chunks.
+  assert.equal(
+    formatLogsForCopy(ansiLogs, true),
+    '[10:00:00] [RX] ERR: timeout\n[10:00:01] [RX] PASS'
+  );
+  assert.equal(formatLogsForCopy(ansiLogs, false), 'ERR: timeout\nPASS');
+
+  // Different sessionId values never coalesce partial RX lines across close/reopen.
+  let merged = appendBoundedLog([], { id: 1, timestamp: 't1', text: 'Boot>', type: 'rx', sessionId: 's1' });
+  merged = appendBoundedLog(merged, { id: 2, timestamp: 't2', text: 'Ready\n', type: 'rx', sessionId: 's2' });
+  assert.equal(merged.length, 2);
+});
+test('appendBoundedLogBatch & fast hex helpers stay bounded and linear under 5000-event bursts', () => {
+  const burst = Array.from({ length: 5000 }, (_, i) => ({
+    id: i + 1,
+    timestamp: 't',
+    text: `line-${i}\n`,
+    type: 'rx',
+    sessionId: 'burst',
+  }));
+  const batched = appendBoundedLogBatch([], burst);
+  assert.equal(batched.length, 1200);
+  assert.equal(batched[0].text, 'line-3800\n');
+  assert.equal(batched[1199].text, 'line-4999\n');
+
+  assert.equal(JSON.stringify(Array.from(hexToBytes('0aBcFf'))), '[10,188,255]');
+  assert.equal(formatHexBytes('0aBcFf'), '0A BC FF ');
 });
 console.log(`${count} ABC frontend regression checks passed; no hardware accessed.`);

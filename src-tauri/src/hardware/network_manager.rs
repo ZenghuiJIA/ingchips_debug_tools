@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 use super::protocol_engine::ProtocolEngine;
-use super::serial_manager::{SerialDisconnectPayload, SerialRxPayload, WaveformPointsPayload};
+use super::serial_manager::{SerialDisconnectPayload, SerialRxPayload, UiBackpressureLimiter, WaveformPointsPayload};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -279,7 +279,8 @@ impl NetworkManager {
         keep_listening: bool,
     ) {
         let mut read_buf = [0u8; 4096];
-        let mut batch_buffer: Vec<u8> = Vec::with_capacity(4096);
+        let mut batch_buffer: Vec<u8> = Vec::with_capacity(8192);
+        let mut ui_limiter = UiBackpressureLimiter::new(64 * 1024, 512 * 1024);
         let mut last_flush = Instant::now();
 
         while is_running.load(Ordering::Relaxed) {
@@ -317,7 +318,10 @@ impl NetworkManager {
                         }
                     }
 
-                    batch_buffer.extend_from_slice(incoming);
+                    if batch_buffer.len() < 64 * 1024 {
+                        let room = (64usize * 1024).saturating_sub(batch_buffer.len());
+                        batch_buffer.extend_from_slice(&incoming[..incoming.len().min(room)]);
+                    }
                 }
                 Ok(_) => {
                     // Connection closed by remote peer
@@ -331,22 +335,24 @@ impl NetworkManager {
             }
 
             let should_flush = !batch_buffer.is_empty()
-                && (batch_buffer.len() >= 2048 || last_flush.elapsed() >= Duration::from_millis(30));
+                && (batch_buffer.len() >= 8192 || last_flush.elapsed() >= Duration::from_millis(25));
 
             if should_flush {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-
-                let payload = SerialRxPayload {
-                    session_id: Some(session_id.clone()),
-                    port: stream_name.clone(),
-                    data: std::mem::take(&mut batch_buffer),
-                    timestamp_ms: now_ms,
-                };
-
-                let _ = app.emit("serial-rx", payload);
+                let raw = std::mem::take(&mut batch_buffer);
+                let ui_len = ui_limiter.admit(raw.len());
+                if ui_len > 0 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let payload = SerialRxPayload {
+                        session_id: Some(session_id.clone()),
+                        port: stream_name.clone(),
+                        data: raw[..ui_len].into(),
+                        timestamp_ms: now_ms,
+                    };
+                    let _ = app.emit("serial-rx", payload);
+                }
                 last_flush = Instant::now();
             }
 
@@ -354,11 +360,14 @@ impl NetworkManager {
         }
 
         if !batch_buffer.is_empty() {
-            let _ = app.emit("serial-rx", SerialRxPayload {
-                session_id: Some(session_id.clone()),
-                port: stream_name, data: batch_buffer,
-                timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-            });
+            let ui_len = ui_limiter.admit(batch_buffer.len());
+            if ui_len > 0 {
+                let _ = app.emit("serial-rx", SerialRxPayload {
+                    session_id: Some(session_id.clone()),
+                    port: stream_name, data: batch_buffer[..ui_len].into(),
+                    timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                });
+            }
         }
         if !keep_listening { is_running.store(false, Ordering::SeqCst); }
     }
@@ -375,7 +384,8 @@ impl NetworkManager {
         backend: Arc<Mutex<Option<ConnectionBackend>>>,
     ) {
         let mut read_buf = [0u8; 4096];
-        let mut batch_buffer: Vec<u8> = Vec::with_capacity(4096);
+        let mut batch_buffer: Vec<u8> = Vec::with_capacity(8192);
+        let mut ui_limiter = UiBackpressureLimiter::new(64 * 1024, 512 * 1024);
         let mut last_flush = Instant::now();
 
         while is_running.load(Ordering::Relaxed) {
@@ -413,7 +423,10 @@ impl NetworkManager {
                         }
                     }
 
-                    batch_buffer.extend_from_slice(incoming);
+                    if batch_buffer.len() < 64 * 1024 {
+                        let room = (64usize * 1024).saturating_sub(batch_buffer.len());
+                        batch_buffer.extend_from_slice(&incoming[..incoming.len().min(room)]);
+                    }
                 }
                 Ok(_) => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -423,22 +436,24 @@ impl NetworkManager {
             }
 
             let should_flush = !batch_buffer.is_empty()
-                && (batch_buffer.len() >= 2048 || last_flush.elapsed() >= Duration::from_millis(30));
+                && (batch_buffer.len() >= 8192 || last_flush.elapsed() >= Duration::from_millis(25));
 
             if should_flush {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-
-                let payload = SerialRxPayload {
-                    session_id: Some(session_id.clone()),
-                    port: stream_name.clone(),
-                    data: std::mem::take(&mut batch_buffer),
-                    timestamp_ms: now_ms,
-                };
-
-                let _ = app.emit("serial-rx", payload);
+                let raw = std::mem::take(&mut batch_buffer);
+                let ui_len = ui_limiter.admit(raw.len());
+                if ui_len > 0 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let payload = SerialRxPayload {
+                        session_id: Some(session_id.clone()),
+                        port: stream_name.clone(),
+                        data: raw[..ui_len].into(),
+                        timestamp_ms: now_ms,
+                    };
+                    let _ = app.emit("serial-rx", payload);
+                }
                 last_flush = Instant::now();
             }
 
@@ -448,26 +463,48 @@ impl NetworkManager {
         is_running.store(false, Ordering::SeqCst);
     }
 
-    /// Write data to an active network stream
+    /// Write data to an active network stream without holding map/backend locks across blocking I/O.
     pub fn write_data(&self, name: &str, data: &[u8]) -> Result<usize, String> {
-        let sessions = self.sessions.lock().unwrap();
-        let session = sessions.get(name).ok_or_else(|| format!("网络数据流 {} 未找到", name))?;
+        let session = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.get(name).cloned().ok_or_else(|| format!("网络数据流 {} 未找到", name))?
+        };
 
-        let mut b_guard = session.backend.lock().unwrap();
-        match b_guard.as_mut() {
-            Some(ConnectionBackend::Tcp(stream)) => {
-                stream.write_all(data).map_err(|e| format!("TCP Write failed: {}", e))?;
+        enum WriteTarget {
+            Tcp(TcpStream),
+            Udp(UdpSocket, std::net::SocketAddr),
+        }
+
+        let target = {
+            let b_guard = session.backend.lock().unwrap();
+            match b_guard.as_ref() {
+                Some(ConnectionBackend::Tcp(stream)) => {
+                    WriteTarget::Tcp(stream.try_clone().map_err(|e| format!("TCP clone failed: {}", e))?)
+                }
+                Some(ConnectionBackend::Udp(socket, remote_opt)) => {
+                    let remote = remote_opt.ok_or_else(|| {
+                        "UDP 尚未收到对端数据；请先让对端向本地监听地址发送一个数据报，再回复该对端".to_string()
+                    })?;
+                    WriteTarget::Udp(socket.try_clone().map_err(|e| format!("UDP clone failed: {}", e))?, remote)
+                }
+                None => return Err(format!("网络连接 {} 未建立", name)),
+            }
+        };
+
+        match target {
+            WriteTarget::Tcp(mut stream) => {
+                for chunk in data.chunks(16 * 1024) {
+                    if !session.is_running.load(Ordering::Relaxed) {
+                        return Err("TCP 连接已关闭，发送中止".into());
+                    }
+                    stream.write_all(chunk).map_err(|e| format!("TCP Write failed: {}", e))?;
+                }
                 stream.flush().map_err(|e| format!("TCP Flush failed: {}", e))?;
                 Ok(data.len())
             }
-            Some(ConnectionBackend::Udp(socket, remote_opt)) => {
-                if let Some(target) = remote_opt {
-                    socket.send_to(data, *target).map_err(|e| format!("UDP Send failed: {}", e))
-                } else {
-                    Err("UDP 尚未收到对端数据；请先让对端向本地监听地址发送一个数据报，再回复该对端".to_string())
-                }
+            WriteTarget::Udp(socket, target_addr) => {
+                socket.send_to(data, target_addr).map_err(|e| format!("UDP Send failed: {}", e))
             }
-            None => Err(format!("网络连接 {} 未建立", name)),
         }
     }
 

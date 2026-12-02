@@ -445,33 +445,35 @@ function getChannelColor(index: number): string {
 }
 
 // --- Data Ingestion ---
-function ingestDataPoint(record: Record<string, number>, timestamp: number) {
-  receivedSamplesCount.value++;
+function ingestDataPoints(records: Record<string, number>[], timestamp: number) {
+  if (records.length === 0) return;
+  receivedSamplesCount.value += records.length;
   lastDataIngestTime = performance.now();
 
-  for (const [key, val] of Object.entries(record)) {
-    let ch = channels.value.find(c => c.name === key);
-    if (!ch) {
-      if (channels.value.length >= 8) continue; // Limit to 8 channels
-      ch = {
-        id: `ch_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-        name: key,
-        color: getChannelColor(channels.value.length),
-        visible: true,
-        points: markRaw([]),
-        lastValue: val,
-        minValue: val,
-        maxValue: val,
-        avgValue: val
-      };
-      channels.value.push(ch);
-    }
+  for (let idx = 0; idx < records.length; idx++) {
+    const record = records[idx]!;
+    for (const [key, val] of Object.entries(record)) {
+      let ch = channels.value.find(c => c.name === key);
+      if (!ch) {
+        if (channels.value.length >= 8) continue; // Limit to 8 channels
+        ch = {
+          id: `ch_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          name: key,
+          color: getChannelColor(channels.value.length),
+          visible: true,
+          points: markRaw([]),
+          lastValue: val,
+          minValue: val,
+          maxValue: val,
+          avgValue: val
+        };
+        channels.value.push(ch);
+      }
 
-    ch.lastValue = val;
-    ch.minValue = Math.min(ch.minValue, val);
-    ch.maxValue = Math.max(ch.maxValue, val);
+      ch.lastValue = val;
+      if (val < ch.minValue) ch.minValue = val;
+      if (val > ch.maxValue) ch.maxValue = val;
 
-    {
       ch.points.push({ t: timestamp, v: val });
       // Batch slice rather than calling shift() on each incoming point (O(1) amortized vs O(N) memory copy)
       if (ch.points.length > MAX_BUFFER_POINTS + 1000) {
@@ -479,6 +481,10 @@ function ingestDataPoint(record: Record<string, number>, timestamp: number) {
       }
     }
   }
+}
+
+function ingestDataPoint(record: Record<string, number>, timestamp: number) {
+  ingestDataPoints([record], timestamp);
 }
 
 // Partial text and binary buffer from serial stream
@@ -550,7 +556,7 @@ const cDemoRawData = `// RawData 纯字节流透传模式:
 function processIncomingBytes(raw: Uint8Array, timestamp?: number) {
   const now = timestamp ?? Date.now();
 
-  // 1. Check for JustFloat binary frame tail: 0x00 0x00 0x80 0x7F
+  // 1. Drain all JustFloat binary frames: float32[N] + 0x00 0x00 0x80 0x7F
   let combined: Uint8Array;
   if (rawByteAccumulator.length > 0) {
     combined = new Uint8Array(rawByteAccumulator.length + raw.length);
@@ -560,30 +566,38 @@ function processIncomingBytes(raw: Uint8Array, timestamp?: number) {
     combined = raw;
   }
 
-  let tailIdx = -1;
-  for (let i = 0; i <= combined.length - 4; i++) {
-    if (combined[i] === 0x00 && combined[i + 1] === 0x00 && combined[i + 2] === 0x80 && combined[i + 3] === 0x7f) {
-      tailIdx = i;
-      break;
-    }
-  }
-
-  if (tailIdx >= 4 && (tailIdx % 4 === 0)) {
-    // Found JustFloat frame!
-    const floatCount = tailIdx / 4;
-    const view = new DataView(combined.buffer, combined.byteOffset, tailIdx);
-    const point: Record<string, number> = {};
-    for (let c = 0; c < floatCount && c < 8; c++) {
-      const fVal = view.getFloat32(c * 4, true); // Little-endian
-      if (!isNaN(fVal) && isFinite(fVal)) {
-        point[`CH${c}`] = parseFloat(fVal.toFixed(3));
+  let cursor = 0;
+  const parsedBatch: Record<string, number>[] = [];
+  while (cursor + 8 <= combined.length) {
+    let tailIdx = -1;
+    for (let i = cursor; i <= combined.length - 4; i++) {
+      if (combined[i] === 0x00 && combined[i + 1] === 0x00 && combined[i + 2] === 0x80 && combined[i + 3] === 0x7f) {
+        tailIdx = i;
+        break;
       }
     }
-    if (Object.keys(point).length > 0) {
-      ingestDataPoint(point, now);
+    if (tailIdx < 0) break;
+    const frameBytes = tailIdx - cursor;
+    if (frameBytes >= 4 && frameBytes % 4 === 0) {
+      const floatCount = frameBytes / 4;
+      const view = new DataView(combined.buffer, combined.byteOffset + cursor, frameBytes);
+      const point: Record<string, number> = {};
+      for (let c = 0; c < floatCount && c < 8; c++) {
+        const fVal = view.getFloat32(c * 4, true);
+        if (!isNaN(fVal) && isFinite(fVal)) {
+          point[`CH${c}`] = parseFloat(fVal.toFixed(3));
+        }
+      }
+      if (Object.keys(point).length > 0) parsedBatch.push(point);
     }
-    // Slice past the tail
-    rawByteAccumulator = new Uint8Array(combined.subarray(tailIdx + 4));
+    cursor = tailIdx + 4;
+  }
+
+  if (parsedBatch.length > 0) {
+    ingestDataPoints(parsedBatch, now);
+    rawByteAccumulator = cursor < combined.length
+      ? new Uint8Array(combined.subarray(cursor))
+      : new Uint8Array(0);
     return;
   }
 
@@ -597,18 +611,21 @@ function processIncomingBytes(raw: Uint8Array, timestamp?: number) {
   // 2. Fall back to ASCII Line-based parsing (FireWater / CSV / Key-Value / JSON)
   const text = new TextDecoder('utf-8', { fatal: false }).decode(raw);
   partialLineBuffer += text;
+  if (partialLineBuffer.length > 65536) {
+    partialLineBuffer = partialLineBuffer.slice(-4096);
+  }
 
   const lines = partialLineBuffer.split('\n');
   partialLineBuffer = lines.pop() || '';
 
+  const textBatch: Record<string, number>[] = [];
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const parsed = parseTelemetryLine(trimmed);
-    if (parsed) {
-      ingestDataPoint(parsed, now);
-    }
+    if (parsed) textBatch.push(parsed);
   }
+  if (textBatch.length > 0) ingestDataPoints(textBatch, now);
 }
 
 // --- Simulation Mode for Regression Verification ---
@@ -1252,10 +1269,7 @@ onMounted(async () => {
           return;
         }
         if (isSimulating.value) return;
-        const now = event.payload.timestamp_ms;
-        for (const pt of event.payload.points) {
-          ingestDataPoint(pt, now);
-        }
+        ingestDataPoints(event.payload.points, event.payload.timestamp_ms);
       });
     } catch (err) {
       console.warn('Failed to listen to serial events in Plotter:', err);

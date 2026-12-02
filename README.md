@@ -2,7 +2,7 @@
 
 本项目是一款基于 **Tauri v2 (Rust)** 与 **Vue 3 + Vite + TailwindCSS** 构建的现代化、极速、低内存消耗的 AI 驱动嵌入式调试工具。
 
-当前版本 **v1.3.6** 集成应用内签名自动升级与 GitHub Actions 原子发布流水线，完成前端按需懒加载与 Rust LTO 体积/功耗优化，并补齐串口会话身份隔离、背压限流与全局非阻塞交互体验。使用方法见 [串口专项审查](docs/SERIAL_ASSISTANT_AUDIT_2026-11.md)、[嵌入式调试状态](docs/EMBEDDED_DEBUG_STATUS.md)、[Rust 迁移说明](docs/RUST_MIGRATION.md) 和 [ABC 调试说明](docs/ABC_DEBUGGING.md)，交付范围见 [发布说明](docs/RELEASE_NOTES_v1.3.6.md)。[HIL runner](docs/HIL_RUNNER.md) 保留 UI、CLI、MCP 共用执行器。真实 MCU、FreeRTOS 端口、功耗仪和电源驱动仍需目标选型与上板验证。
+当前版本 **v1.3.10** 优化了高吞吐串口流与大数据发送的防卡顿能力，并全面升级串口日志交互（无星号纯文本复制、右键/VT100 复制修复、关闭重开串口保留历史及可选项、日志流 ANSI 颜色渲染、Shell/保留双发送模式）。使用方法见 [串口专项审查](docs/SERIAL_ASSISTANT_AUDIT_2026-11.md)、[嵌入式调试状态](docs/EMBEDDED_DEBUG_STATUS.md)、[Rust 迁移说明](docs/RUST_MIGRATION.md) 和 [ABC 调试说明](docs/ABC_DEBUGGING.md)，交付范围见 [发布说明](docs/RELEASE_NOTES_v1.3.10.md)。[HIL runner](docs/HIL_RUNNER.md) 保留 UI、CLI、MCP 共用执行器。真实 MCU、FreeRTOS 端口、功耗仪和电源驱动仍需目标选型与上板验证。
 
 ---
 

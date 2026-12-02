@@ -41,6 +41,7 @@ export interface SerialLogItem {
   timestamp: string;
   text: string;
   type: 'rx' | 'tx' | 'info' | 'error';
+  sessionId?: string;
 }
 
 export interface CoreRegisters {

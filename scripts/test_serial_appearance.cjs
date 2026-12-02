@@ -34,18 +34,25 @@ const sessionFile = 'src/components/SerialTerminalSession.vue';
 const xtermFile = 'src/components/SerialXtermView.vue';
 let passed = 0;
 async function test(name, run) { await run(); passed++; console.log('PASS ' + name); }
-function session() {
+function session(options = {}) {
   const ticks = [];
   const page = { status: { session_id: 'session-1' }, cursor: 1, events: [], gap: false };
   const context = functions(sessionFile, ['renderCaptured', 'redrawCaptured', 'refreshCapture', 'flushLogQueue', 'scrollToBottom'], {
     backendJournal: { value: true }, capturePolling: false, props: { portName: 'COM_TEST' },
-    captureSession: 'session-1', captureCursor: 1, retainedRaw: { value: [] }, logs: { value: [] },
+    captureSession: 'session-1', captureCursor: 1, gapNoticeSession: '', retainedRaw: { value: [] }, logs: { value: [] }, bookmarks: { value: [] },
+    clearOnOpen: { value: options.clearOnOpen ?? false },
     captureDecoder: new TextDecoder(), captureStatus: { value: null }, sessionMode: { value: 'log' },
     viewMode: { value: 'string' }, nextLogId: 1, pendingLogQueue: [], logFlushRafId: null,
     autoScroll: { value: true }, logContainer: { value: { scrollTop: 17, scrollHeight: 900 } },
     nextTick: callback => ticks.push(callback), cancelAnimationFrame: () => {},
-    appendBoundedLog: serialLog.appendBoundedLog, appendLog: () => { throw new Error('Unexpected gap'); },
-    safeInvoke: async command => { assert.equal(command, 'serial_capture_read'); return page; },
+    appendBoundedLog: serialLog.appendBoundedLog, appendBoundedLogBatch: serialLog.appendBoundedLogBatch,
+    hexToBytes: serialLog.hexToBytes, formatHexBytes: serialLog.formatHexBytes,
+    appendLog: () => { throw new Error('Unexpected gap'); },
+    safeInvoke: async (command, args) => {
+      assert.equal(command, 'serial_capture_read');
+      if (options.onInvoke) return options.onInvoke(args);
+      return page;
+    },
     TextDecoder, Uint8Array,
   });
   return { context, page, drain: () => { while (ticks.length) ticks.shift()(); }, ticks };
@@ -156,7 +163,134 @@ function session() {
     assert.match(source(sessionFile), /:auto-scroll="autoScroll"/);
     assert.match(source(sessionFile), /:style="logAppearanceStyle"/);
     assert.match(source(sessionFile), /serialLogColor\(appearance, item.type\)/);
+    assert.doesNotMatch(source(sessionFile), /['"`][★☆]['"`]/);
     assert.doesNotMatch(source(xtermFile), /background-color:.*!important/);
+  });
+  await test('reopening a port preserves history by default and clears only when clearOnOpen is enabled', async () => {
+    for (const clearOnOpen of [false, true]) {
+      let currentSession = 'session-1';
+      const s = session({
+        clearOnOpen,
+        onInvoke: args => {
+          if (currentSession === 'session-1') {
+            return { status: { session_id: 'session-1' }, cursor: 1, gap: false, events: [{ data: '4f4c440a', direction: 'RX', wall_time_ms: 1, session_id: 'session-1' }] };
+          }
+          if (args.after === 0) {
+            return { status: { session_id: 'session-2' }, cursor: 1, gap: false, events: [{ data: '4e45570a', direction: 'RX', wall_time_ms: 2, session_id: 'session-2' }] };
+          }
+          return { status: { session_id: 'session-2' }, cursor: 0, gap: false, events: [] };
+        },
+      });
+      await s.context.refreshCapture(); s.drain();
+      assert.equal(s.context.logs.value.map(l => l.text).join(''), 'OLD\n');
+      s.context.bookmarks.value = [{ ...s.context.logs.value[0] }];
+      currentSession = 'session-2';
+      await s.context.refreshCapture(); s.drain();
+      if (clearOnOpen) {
+        assert.equal(s.context.logs.value.map(l => l.text).join(''), 'NEW\n');
+        assert.equal(s.context.bookmarks.value.length, 0);
+      } else {
+        assert.equal(s.context.logs.value.map(l => l.text).join(''), 'OLD\nNEW\n');
+        assert.equal(s.context.bookmarks.value.length, 1);
+      }
+    }
+  });
+  await test('actual handleSendMessage supports shell clear-on-send and keep-input resend modes', async () => {
+    const sentPayloads = [];
+    let focuses = 0;
+    const ctx = functions(sessionFile, ['handleSendMessage'], {
+      props: { isConnected: true, portName: 'COM3' },
+      serialIdentity: async () => 'sess-1',
+      canSendEmptyShellNewline: { value: true },
+      sendInputMode: { value: 'shell' },
+      inputMode: { value: 'string' },
+      lineEnding: { value: 'crlf' },
+      checksumAlgo: { value: 'none' },
+      inputMessage: { value: 'help' },
+      sendHistory: { value: [] },
+      sendHistoryIndex: { value: 0 },
+      sendDraftBeforeHistory: { value: 'draft' },
+      sendInputRef: { value: { focus: () => { focuses++; } } },
+      localStorage: { setItem: () => {} },
+      guardedSend: async (_port, _id, bytes) => { sentPayloads.push(bytes); return bytes.length; },
+      txBytesCount: { value: 0 },
+      rxBytesCount: { value: 0 },
+      emit: () => {},
+      appendLog: () => {},
+      nextTick: fn => fn(),
+      appendChecksum: async b => b,
+      t: k => k,
+      TextEncoder,
+      Uint8Array,
+    });
+    await ctx.handleSendMessage();
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(ctx.inputMessage.value, '');
+    assert.equal(focuses, 1);
+
+    // Empty Enter in shell mode sends newline without throwing.
+    await ctx.handleSendMessage();
+    assert.equal(JSON.stringify(Array.from(sentPayloads[1])), '[13,10]');
+
+    // Keep mode preserves the send input text after sending.
+    ctx.sendInputMode.value = 'keep';
+    ctx.inputMessage.value = 'status';
+    await ctx.handleSendMessage();
+    assert.equal(sentPayloads.length, 3);
+    assert.equal(ctx.inputMessage.value, 'status');
+    assert.equal(focuses, 3);
+  });
+  await test('guardedSend chunks large TX payloads over 32 KiB without oversized single IPC payloads', async () => {
+    const sentSlices = [];
+    let code = ts.transpileModule(source('src/utils/serialSession.ts'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const exports = {};
+    const ipcStub = {
+      isTauri: () => true,
+      safeInvoke: async (cmd, args) => {
+        assert.equal(cmd, 'serial_send_guarded');
+        sentSlices.push(args.data.length);
+        return args.data.length;
+      },
+    };
+    vm.runInNewContext(code, {
+      exports,
+      require: id => id === './ipc' ? ipcStub : dependencyRequire(id),
+      Uint8Array,
+      Array,
+    });
+    const total = await exports.guardedSend('COM3', 'sid-1', new Uint8Array(70 * 1024));
+    assert.equal(total, 70 * 1024);
+    assert.equal(JSON.stringify(sentSlices), JSON.stringify([32768, 32768, 6144]));
+  });
+  await test('actual copyAllLogs copies clean text in both log and vt100 modes', async () => {
+    const copied = [];
+    const warnings = [];
+    let flushed = 0;
+    const ctx = functions(sessionFile, ['copyAllLogs', 'copyTextWithFeedback'], {
+      sessionMode: { value: 'log' },
+      showTimestamps: { value: false },
+      logs: { value: [{ id: 1, timestamp: '12:00:00', text: '\x1b[32mREADY\x1b[0m\r\n', type: 'rx' }] },
+      visibleLogs: { value: [] },
+      isCopiedAll: { value: false },
+      xtermRef: { value: { getAllText: () => 'vt100 line 1\nvt100 line 2' } },
+      flushLogQueue: () => { flushed++; },
+      formatLogsForCopy: serialLog.formatLogsForCopy,
+      copyToClipboard: async text => { copied.push(text); },
+      notifyWarn: msg => warnings.push(msg),
+      notifySuccess: () => {},
+      notifyError: err => { throw new Error(err); },
+      setTimeout,
+      t: k => k,
+    });
+    await ctx.copyAllLogs(false);
+    assert.equal(flushed, 1);
+    assert.equal(copied[0], 'READY');
+    ctx.sessionMode.value = 'vt100';
+    await ctx.copyAllLogs(false);
+    assert.equal(copied[1], 'vt100 line 1\nvt100 line 2');
+    assert.equal(warnings.length, 0);
   });
   console.log(`Serial appearance/scroll production regression: ${passed} passed`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

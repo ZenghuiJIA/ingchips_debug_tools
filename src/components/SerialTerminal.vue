@@ -147,6 +147,7 @@ function loadSavedTabs(): TerminalSessionTab[] {
 const tabs = ref<TerminalSessionTab[]>(loadSavedTabs());
 const activeTabId = ref<string>(localStorage.getItem(STORAGE_KEY_ACTIVE_TAB) || (tabs.value[0]?.id ?? ''));
 
+let lastSavedTabsJson = '';
 function saveTabsToStorage(newTabs: TerminalSessionTab[]) {
   try {
     const serialized = newTabs.map(t => ({
@@ -161,17 +162,20 @@ function saveTabsToStorage(newTabs: TerminalSessionTab[]) {
       rttRamSize: t.rttRamSize,
       rttBlockAddress: t.rttBlockAddress
     }));
-    localStorage.setItem(STORAGE_KEY_TABS, JSON.stringify(serialized));
+    const json = JSON.stringify(serialized);
+    if (json === lastSavedTabsJson) return;
+    lastSavedTabsJson = json;
+    localStorage.setItem(STORAGE_KEY_TABS, json);
   } catch (e) {
     console.warn('Failed to save tabs to localStorage:', e);
   }
 }
 
-// Watch tabs changes and save to localStorage
+// Persist only configuration fields so high-frequency RX/TX byte counters never trigger sync localStorage writes.
 watch(
-  tabs,
-  (newTabs) => {
-    saveTabsToStorage(newTabs);
+  () => tabs.value.map(t => [t.id, t.alias, t.deviceKey, t.autoReconnect, t.portName, t.baudRate, t.isDaplink, t.rttRamStart, t.rttRamSize, t.rttBlockAddress]),
+  () => {
+    saveTabsToStorage(tabs.value);
   },
   { deep: true }
 );

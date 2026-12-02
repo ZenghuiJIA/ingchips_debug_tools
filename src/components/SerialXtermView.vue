@@ -6,6 +6,7 @@ import '@xterm/xterm/css/xterm.css';
 import { Trash2, Copy, Check } from '@lucide/vue';
 import { safeInvoke } from '../utils/ipc';
 import { t } from '../utils/i18n';
+import { copyToClipboard } from '../utils/serialLog';
 import { serialXtermOptions, writeSerialOutput, type SerialAppearance } from '../utils/serialAppearance';
 
 const props = defineProps<{
@@ -13,6 +14,7 @@ const props = defineProps<{
   isConnected: boolean;
   appearance: SerialAppearance;
   autoScroll: boolean;
+  clearOnOpen?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -121,13 +123,34 @@ function clearTerminal() {
   term?.clear();
 }
 
-function copySelection() {
+function getSelection(): string {
+  return term?.getSelection() || '';
+}
+
+function getAllText(): string {
+  if (!term) return '';
+  const buffer = term.buffer.active;
+  const lines: string[] = [];
+  for (let i = 0; i < buffer.length; i++) {
+    lines.push(buffer.getLine(i)?.translateToString(true) ?? '');
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  return lines.join('\n');
+}
+
+async function copySelection() {
   if (!term) return;
   const selection = term.getSelection();
   if (selection) {
-    navigator.clipboard.writeText(selection);
-    isCopied.value = true;
-    setTimeout(() => isCopied.value = false, 1500);
+    try {
+      await copyToClipboard(selection);
+      isCopied.value = true;
+      setTimeout(() => isCopied.value = false, 1500);
+    } catch {
+      // Ignore clipboard failure here; user can still copy manually via shortcut.
+    }
   }
 }
 
@@ -135,6 +158,8 @@ defineExpose({
   writeRawBytes,
   clearTerminal,
   clear: clearTerminal,
+  getSelection,
+  getAllText,
   fit: () => fitAddon?.fit(),
   focus: () => term?.focus()
 });
@@ -164,6 +189,7 @@ watch(() => props.appearance, value => {
 watch(() => props.isConnected, (connected) => {
   if (term) {
     if (connected) {
+      if (props.clearOnOpen) term.clear();
       term.writeln(`\r\n\x1b[32m>>> ${t('term_xterm_connected', { port: props.portName })} <<<\x1b[0m\r\n`);
     } else {
       term.writeln(`\r\n\x1b[31m>>> ${t('term_xterm_disconnected', { port: props.portName })} <<<\x1b[0m\r\n`);

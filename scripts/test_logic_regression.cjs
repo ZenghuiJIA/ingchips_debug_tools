@@ -85,6 +85,11 @@ const hilPlan = moduleFromSource('src/utils/hilPlan.ts');
       assert.equal(frames.length, 3);
       assert.equal(JSON.stringify(frames.flatMap(f => Array.from(f))), JSON.stringify(input));
     }
+    // Giant 80KB non-HCI noise chunk never causes stack overflow or hangs H4Decoder.
+    const decoder = new H4Decoder();
+    const noise = new Uint8Array(80 * 1024).fill(0x41);
+    assert.equal(decoder.push(noise).length, 0);
+    assert.equal(decoder.push(Uint8Array.from([4, 0x0e, 1, 0xaa])).length, 1);
   });
   await test('16 KB snapshot reads all four pages and rejects short reads', async () => {
     const addresses = [];

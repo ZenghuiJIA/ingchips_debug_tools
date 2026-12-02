@@ -120,19 +120,22 @@ impl SerialSession {
             return Err("Serial disconnected".into());
         }
         let mut port = self.writer.lock().unwrap();
-        let result = port.write_all(data).and_then(|_| port.flush());
+        let result = write_all_abortable(&mut *port, data, &self.running, Duration::from_secs(5));
         match result {
-            Ok(()) => {
-                self.capture.lock().unwrap().append("TX", data, None);
-                Ok(data.len())
+            Ok(written) => {
+                self.capture.lock().unwrap().append("TX", &data[..written], None);
+                Ok(written)
             }
-            Err(e) => {
+            Err((written, e)) => {
+                if written > 0 {
+                    self.capture.lock().unwrap().append("TX", &data[..written], None);
+                }
                 self.capture.lock().unwrap().append(
                     "ERROR",
-                    data,
-                    Some(format!("TX outcome unknown: {e}")),
+                    &data[written..],
+                    Some(format!("TX outcome unknown after {written} bytes: {e}")),
                 );
-                Err(e.to_string())
+                Err(e)
             }
         }
     }
@@ -169,5 +172,100 @@ impl crate::reset::ResetLines for SerialSession {
     }
     fn rts(&self, level: bool) -> Result<(), String> {
         self.set_rts(level)
+    }
+}
+
+fn write_all_abortable(
+    writer: &mut impl Write,
+    data: &[u8],
+    running: &AtomicBool,
+    stall_timeout: Duration,
+) -> Result<usize, (usize, String)> {
+    const CHUNK_SIZE: usize = 4096;
+    let mut total_written = 0usize;
+    for chunk in data.chunks(CHUNK_SIZE) {
+        let mut offset = 0usize;
+        let mut last_progress = Instant::now();
+        while offset < chunk.len() {
+            if !running.load(Ordering::SeqCst) {
+                return Err((total_written, "Serial disconnected (write aborted)".into()));
+            }
+            match writer.write(&chunk[offset..]) {
+                Ok(0) => {
+                    return Err((total_written, "Serial write returned 0 bytes".into()));
+                }
+                Ok(n) => {
+                    offset += n;
+                    total_written += n;
+                    last_progress = Instant::now();
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if last_progress.elapsed() >= stall_timeout {
+                        return Err((
+                            total_written,
+                            "Serial write timed out (flow control or target stalled)".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => {
+                    return Err((total_written, e.to_string()));
+                }
+            }
+        }
+    }
+    if !running.load(Ordering::SeqCst) {
+        return Err((total_written, "Serial disconnected before flush".into()));
+    }
+    writer.flush().map_err(|e| (total_written, e.to_string()))?;
+    Ok(total_written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PartialSlowWriter {
+        chunks: Vec<u8>,
+        max_per_write: usize,
+        would_block_every: usize,
+        calls: usize,
+    }
+
+    impl Write for PartialSlowWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.would_block_every > 0 && self.calls % self.would_block_every == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "simulated timeout"));
+            }
+            let n = buf.len().min(self.max_per_write);
+            self.chunks.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_all_abortable_handles_large_chunked_writes_and_cancellation() {
+        let running = AtomicBool::new(true);
+        let payload = vec![0xA5; 10_000];
+        let mut writer = PartialSlowWriter { chunks: Vec::new(), max_per_write: 512, would_block_every: 3, calls: 0 };
+        let n = write_all_abortable(&mut writer, &payload, &running, Duration::from_secs(2)).unwrap();
+        assert_eq!(n, 10_000);
+        assert_eq!(writer.chunks.len(), 10_000);
+
+        running.store(false, Ordering::SeqCst);
+        let err = write_all_abortable(&mut writer, &payload, &running, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(err.0, 0);
+        assert!(err.1.contains("aborted"));
     }
 }

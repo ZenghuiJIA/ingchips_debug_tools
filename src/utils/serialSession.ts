@@ -44,8 +44,26 @@ export async function serialIdentity(port: string): Promise<string | null> {
   const page = await safeInvoke<CapturePage>('serial_capture_read', { portName: port, after: 0, limit: 1 });
   return page.status.session_id;
 }
-export async function guardedSend(port: string, sessionId: string | null, data: number[]): Promise<number> {
+const TX_CHUNK_SIZE = 32768;
+
+export async function guardedSend(port: string, sessionId: string | null, data: number[] | Uint8Array): Promise<number> {
   if (!isTauri()) throw new Error('浏览器预览不能执行硬件操作');
-  if (sessionId) return safeInvoke('serial_send_guarded', { portName: port, sessionId, data });
-  return safeInvoke('send_serial_data', { portName: port, data });
+  const sendSlice = (chunk: number[]) =>
+    sessionId
+      ? safeInvoke<number>('serial_send_guarded', { portName: port, sessionId, data: chunk })
+      : safeInvoke<number>('send_serial_data', { portName: port, data: chunk });
+
+  if (data.length <= TX_CHUNK_SIZE) {
+    return sendSlice(Array.isArray(data) ? data : Array.from(data));
+  }
+
+  let totalSent = 0;
+  for (let offset = 0; offset < data.length; offset += TX_CHUNK_SIZE) {
+    const end = Math.min(offset + TX_CHUNK_SIZE, data.length);
+    const slice = data instanceof Uint8Array
+      ? Array.from(data.subarray(offset, end))
+      : data.slice(offset, end);
+    totalSent += await sendSlice(slice);
+  }
+  return totalSent;
 }

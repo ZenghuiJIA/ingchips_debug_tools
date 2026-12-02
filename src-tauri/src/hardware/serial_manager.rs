@@ -271,6 +271,56 @@ impl UiBackpressureLimiter {
     }
 }
 
+struct RxEventBatcher {
+    pending_rx: Vec<u8>,
+    pending_points: Vec<HashMap<String, f64>>,
+    last_flush: Instant,
+}
+
+impl RxEventBatcher {
+    fn new() -> Self {
+        Self {
+            pending_rx: Vec::with_capacity(4096),
+            pending_points: Vec::new(),
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, rx: &[u8], points: Vec<HashMap<String, f64>>, force: bool) -> (Vec<u8>, Vec<HashMap<String, f64>>) {
+        const MAX_BUFFERED_RX: usize = 64 * 1024;
+        const MAX_BUFFERED_POINTS: usize = 2048;
+
+        if !rx.is_empty() {
+            let room = MAX_BUFFERED_RX.saturating_sub(self.pending_rx.len());
+            if room > 0 {
+                let take = rx.len().min(room);
+                self.pending_rx.extend_from_slice(&rx[..take]);
+            }
+        }
+        if !points.is_empty() {
+            let room = MAX_BUFFERED_POINTS.saturating_sub(self.pending_points.len());
+            if room > 0 {
+                self.pending_points.extend(points.into_iter().take(room));
+            }
+        }
+
+        let ready = force
+            || self.pending_rx.len() >= 4096
+            || self.pending_points.len() >= 128
+            || ((!self.pending_rx.is_empty() || !self.pending_points.is_empty())
+                && self.last_flush.elapsed() >= Duration::from_millis(20));
+        if ready {
+            self.last_flush = Instant::now();
+            (
+                std::mem::take(&mut self.pending_rx),
+                std::mem::take(&mut self.pending_points),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SerialDisconnectPayload {
     #[serde(default)]
@@ -680,12 +730,14 @@ impl SerialManager {
         let waveform_source_clone = Arc::clone(&self.waveform_source);
         let sessions_clone = Arc::clone(&self.sessions);
 
-        // Background reader thread for RTT TCP stream
         std::thread::spawn(move || {
             let mut reader = reader_stream;
-            let mut batch_buffer: Vec<u8> = Vec::with_capacity(4096);
-            let mut read_buf = [0u8; 1024];
+            let mut batch_buffer: Vec<u8> = Vec::with_capacity(8192);
+            let mut pending_points: Vec<HashMap<String, f64>> = Vec::new();
+            let mut ui_limiter = UiBackpressureLimiter::new(64 * 1024, 512 * 1024);
+            let mut read_buf = [0u8; 4096];
             let mut last_flush = Instant::now();
+            let sid = capture.lock().unwrap().session_id.clone();
 
             while is_running_clone.load(Ordering::SeqCst) {
                 match reader.read(&mut read_buf) {
@@ -712,22 +764,17 @@ impl SerialManager {
                                     }
                                 }
                             }
-                            if !parsed_points.is_empty() {
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_millis() as u64;
-                                let points_payload = WaveformPointsPayload {
-                                    session_id: Some(capture.lock().unwrap().session_id.clone()),
-                                    port: current_port_name.clone(),
-                                    points: parsed_points,
-                                    timestamp_ms: now_ms,
-                                };
-                                let _ = app.emit("waveform-points", points_payload);
+                            if !parsed_points.is_empty() && pending_points.len() < 2048 {
+                                let room = 2048 - pending_points.len();
+                                pending_points.extend(parsed_points.into_iter().take(room));
                             }
                         }
 
-                        batch_buffer.extend_from_slice(incoming);
+                        if batch_buffer.len() < 64 * 1024 {
+                            let room = (64usize * 1024).saturating_sub(batch_buffer.len());
+                            let take = incoming.len().min(room);
+                            batch_buffer.extend_from_slice(&incoming[..take]);
+                        }
                     }
                     Ok(_) => { break; }
                     Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -736,23 +783,31 @@ impl SerialManager {
                     }
                 }
 
-                let should_flush = !batch_buffer.is_empty()
-                    && (batch_buffer.len() >= 2048 || last_flush.elapsed() >= Duration::from_millis(30));
+                let should_flush = (!batch_buffer.is_empty() || !pending_points.is_empty())
+                    && (batch_buffer.len() >= 8192 || pending_points.len() >= 128 || last_flush.elapsed() >= Duration::from_millis(25));
 
                 if should_flush {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-
-                    let payload = SerialRxPayload {
-                        session_id: Some(capture.lock().unwrap().session_id.clone()),
-                        port: current_port_name.clone(),
-                        data: std::mem::take(&mut batch_buffer),
-                        timestamp_ms: now_ms,
-                    };
-
-                    let _ = app.emit("serial-rx", payload);
+                    let now_ms = hil_debug_core::capture::wall_time_ms();
+                    if !pending_points.is_empty() {
+                        let _ = app.emit("waveform-points", WaveformPointsPayload {
+                            session_id: Some(sid.clone()),
+                            port: current_port_name.clone(),
+                            points: std::mem::take(&mut pending_points),
+                            timestamp_ms: now_ms,
+                        });
+                    }
+                    if !batch_buffer.is_empty() {
+                        let raw = std::mem::take(&mut batch_buffer);
+                        let ui_len = ui_limiter.admit(raw.len());
+                        if ui_len > 0 {
+                            let _ = app.emit("serial-rx", SerialRxPayload {
+                                session_id: Some(sid.clone()),
+                                port: current_port_name.clone(),
+                                data: raw[..ui_len].into(),
+                                timestamp_ms: now_ms,
+                            });
+                        }
+                    }
                     last_flush = Instant::now();
                 }
 
@@ -762,9 +817,25 @@ impl SerialManager {
             capture.lock().unwrap().append("INFO", &[], Some("Connection closed".into()));
             let _ = capture.lock().unwrap().stop();
             Self::finish_session(&sessions_clone, &current_port_name, &is_running_clone, "采样/RTT 连接已结束", |payload| {
+                let now_ms = hil_debug_core::capture::wall_time_ms();
+                if !pending_points.is_empty() {
+                    let _ = app.emit("waveform-points", WaveformPointsPayload {
+                        session_id: payload.session_id.clone(),
+                        port: current_port_name.clone(),
+                        points: pending_points,
+                        timestamp_ms: now_ms,
+                    });
+                }
                 if !batch_buffer.is_empty() {
-                    let _ = app.emit("serial-rx", SerialRxPayload { session_id: payload.session_id.clone(), port: current_port_name.clone(), data: batch_buffer,
-                        timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                    let ui_len = ui_limiter.admit(batch_buffer.len());
+                    if ui_len > 0 {
+                        let _ = app.emit("serial-rx", SerialRxPayload {
+                            session_id: payload.session_id.clone(),
+                            port: current_port_name.clone(),
+                            data: batch_buffer[..ui_len].into(),
+                            timestamp_ms: now_ms,
+                        });
+                    }
                 }
                 let _ = app.emit("serial-disconnected", payload);
             });
@@ -787,28 +858,43 @@ impl SerialManager {
         let decoder:Arc<Mutex<Option<Decoder>>>=Arc::new(Mutex::new(None));
         let legacy:Arc<Mutex<Option<ProtocolEngine>>>=Arc::new(Mutex::new(None));
         let capture_slot:Arc<Mutex<Option<Arc<Mutex<Capture>>>>> = Arc::new(Mutex::new(None));
+        let session_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let ui_limiter = Arc::new(Mutex::new(UiBackpressureLimiter::new(64 * 1024, 512 * 1024)));
-        let slot=capture_slot.clone();let d=decoder.clone();let l=legacy.clone();let source=self.waveform_source.clone();
-        let target=port_key.clone();let app_rx=app.clone();
+        let batcher = Arc::new(Mutex::new(RxEventBatcher::new()));
+        let slot=capture_slot.clone();let sid_slot=session_id_slot.clone();let d=decoder.clone();let l=legacy.clone();let source=self.waveform_source.clone();
+        let target=port_key.clone();let app_rx=app.clone();let batch_rx=batcher.clone();
         let native=hil_runtime::serial::SerialSession::open(&port_key,baud_rate,Some(Arc::new(move|bytes,_|{
             let capture=slot.lock().unwrap().clone();
             if let Some(capture)=capture {
                 Self::parse_frames(&app_rx,&target,&d,&capture,bytes);
-                let session_id = capture.lock().unwrap().session_id.clone();
+                let session_id = {
+                    let cached = sid_slot.lock().unwrap().clone();
+                    match cached {
+                        Some(id) => id,
+                        None => capture.lock().unwrap().session_id.clone(),
+                    }
+                };
+                let mut points = Vec::new();
                 let selected=source.lock().unwrap().clone();
                 if selected.as_deref()==Some(target.as_str()) {
                     if let Some(engine)=l.lock().unwrap().as_mut() {
-                        let points=engine.parse_chunk(bytes);
-                        if !points.is_empty(){let _=app_rx.emit("waveform-points",WaveformPointsPayload{session_id:Some(session_id.clone()),port:target.clone(),points,timestamp_ms:hil_debug_core::capture::wall_time_ms()});}
+                        points=engine.parse_chunk(bytes);
                     }
                 }
                 let ui_len = ui_limiter.lock().unwrap().admit(bytes.len());
-                if ui_len > 0 {
-                    let _=app_rx.emit("serial-rx",SerialRxPayload{session_id:Some(session_id),port:target.clone(),data:bytes[..ui_len].into(),timestamp_ms:hil_debug_core::capture::wall_time_ms()});
+                let (flush_rx, flush_points) = batch_rx.lock().unwrap().push(&bytes[..ui_len], points, false);
+                if !flush_points.is_empty() {
+                    let _=app_rx.emit("waveform-points",WaveformPointsPayload{session_id:Some(session_id.clone()),port:target.clone(),points:flush_points,timestamp_ms:hil_debug_core::capture::wall_time_ms()});
+                }
+                if !flush_rx.is_empty() {
+                    let _=app_rx.emit("serial-rx",SerialRxPayload{session_id:Some(session_id),port:target.clone(),data:flush_rx,timestamp_ms:hil_debug_core::capture::wall_time_ms()});
                 }
             }
         })))?;
-        let capture=native.capture.clone();*capture_slot.lock().unwrap()=Some(capture.clone());
+        let capture=native.capture.clone();
+        let capture_sid = capture.lock().unwrap().session_id.clone();
+        *session_id_slot.lock().unwrap()=Some(capture_sid.clone());
+        *capture_slot.lock().unwrap()=Some(capture.clone());
         self.register_capture(&port_key, capture.clone());
         let running=native.running.clone();
         let is_daplink=Self::list_ports().iter().find(|p|p.port_name.eq_ignore_ascii_case(&port_key)).map_or(false,|p|p.is_daplink);
@@ -821,9 +907,25 @@ impl SerialManager {
         self.sessions.lock().unwrap().insert(port_key.clone(),session);
         *self.last_active_port.lock().unwrap()=Some(port_key.clone());
         if self.waveform_source.lock().unwrap().is_none(){*self.waveform_source.lock().unwrap()=Some(port_key.clone());}
-        let sessions=self.sessions.clone();let name=port_key;
+        let sessions=self.sessions.clone();let name=port_key;let batch_mon=batcher;
         std::thread::spawn(move||{
-            while running.load(Ordering::SeqCst){std::thread::sleep(Duration::from_millis(100));}
+            while running.load(Ordering::SeqCst){
+                std::thread::sleep(Duration::from_millis(15));
+                let (flush_rx, flush_points) = batch_mon.lock().unwrap().push(&[], Vec::new(), false);
+                if !flush_points.is_empty() {
+                    let _ = app.emit("waveform-points", WaveformPointsPayload { session_id: Some(capture_sid.clone()), port: name.clone(), points: flush_points, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                }
+                if !flush_rx.is_empty() {
+                    let _ = app.emit("serial-rx", SerialRxPayload { session_id: Some(capture_sid.clone()), port: name.clone(), data: flush_rx, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                }
+            }
+            let (flush_rx, flush_points) = batch_mon.lock().unwrap().push(&[], Vec::new(), true);
+            if !flush_points.is_empty() {
+                let _ = app.emit("waveform-points", WaveformPointsPayload { session_id: Some(capture_sid.clone()), port: name.clone(), points: flush_points, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+            }
+            if !flush_rx.is_empty() {
+                let _ = app.emit("serial-rx", SerialRxPayload { session_id: Some(capture_sid.clone()), port: name.clone(), data: flush_rx, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+            }
             Self::finish_session(&sessions, &name, &running, "串口连接已断开", |payload| {
                 let _ = app.emit("serial-disconnected", payload);
             });
@@ -923,26 +1025,38 @@ impl SerialManager {
         let session_arc = self.resolve_session(port_name)?;
         let transaction=session_arc.lock().unwrap().transaction.clone();
         let _permit=if in_transaction{None}else{Some(transaction.try_lock().map_err(|_|"Port is owned by a command transaction")?)};
-        let mut session = session_arc.lock().unwrap();
-        if let Some(expected) = session_id {
-            if session.capture.lock().unwrap().session_id != expected { return Err("Session changed; stale send rejected".into()); }
+        let (native, capture, is_running, rtt_clone) = {
+            let session = session_arc.lock().unwrap();
+            if let Some(expected) = session_id {
+                if session.capture.lock().unwrap().session_id != expected { return Err("Session changed; stale send rejected".into()); }
+            }
+            if !session.is_running.load(Ordering::SeqCst) { return Err("Session disconnected".into()); }
+            let rtt_clone = match session.rtt_stream {
+                Some(ref stream) => Some(stream.try_clone().map_err(|e| format!("RTT clone failed: {e}"))?),
+                None => None,
+            };
+            (session.native.clone(), session.capture.clone(), session.is_running.clone(), rtt_clone)
+        };
+        if let Some(native) = native {
+            return native.write(data);
         }
-        if !session.is_running.load(Ordering::SeqCst) { return Err("Session disconnected".into()); }
-        if let Some(native)=&session.native{return native.write(data);}
+        if let Some(mut stream) = rtt_clone {
+            for chunk in data.chunks(4096) {
+                if !is_running.load(Ordering::SeqCst) {
+                    return Err("RTT session disconnected during write".into());
+                }
+                stream.write_all(chunk).map_err(|e| format!("RTT Write failed: {}", e))?;
+            }
+            stream.flush().map_err(|e| format!("RTT Flush failed: {}", e))?;
+            capture.lock().unwrap().append("TX", data, None);
+            return Ok(data.len());
+        }
 
+        let mut session = session_arc.lock().unwrap();
         if let Some(ref mut port) = session.port {
             port.write_all(data)
                 .map_err(|e| format!("Write failed: {}", e))?;
             port.flush().map_err(|e| format!("Flush failed: {}", e))?;
-            session.capture.lock().unwrap().append("TX", data, None);
-            return Ok(data.len());
-        }
-
-        if let Some(ref mut stream) = session.rtt_stream {
-            stream
-                .write_all(data)
-                .map_err(|e| format!("RTT Write failed: {}", e))?;
-            stream.flush().map_err(|e| format!("RTT Flush failed: {}", e))?;
             session.capture.lock().unwrap().append("TX", data, None);
             return Ok(data.len());
         }
@@ -1096,5 +1210,16 @@ mod port_and_backpressure_tests {
         assert_eq!(limiter.dropped_bytes.load(Ordering::Relaxed), 40);
         assert_eq!(limiter.admit(10), 0);
         assert_eq!(limiter.dropped_bytes.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn rx_event_batcher_coalesces_small_packets_until_threshold() {
+        let mut batcher = RxEventBatcher::new();
+        let (rx1, _) = batcher.push(b"abc", Vec::new(), false);
+        assert!(rx1.is_empty());
+        let (rx2, _) = batcher.push(&[b'x'; 4096], Vec::new(), false);
+        assert_eq!(rx2.len(), 4099);
+        let (rx3, _) = batcher.push(b"tail", Vec::new(), true);
+        assert_eq!(rx3, b"tail");
     }
 }

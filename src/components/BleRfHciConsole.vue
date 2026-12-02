@@ -1,6 +1,6 @@
 <script setup lang="ts">
 defineOptions({ name: 'BleRfHciConsole' });
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { buildDtmCommand, DTM_TEST_END, H4Decoder } from '../utils/bleProtocol';
 import { safeInvoke, isTauri } from '../utils/ipc';
 import { notifyWarn } from '../utils/notify';
@@ -36,6 +36,7 @@ const availablePorts = ref<PortInfo[]>([]);
 const selectedPort = usePersistentState<string>('hil_ble_port', '');
 const selectedBaud = usePersistentState<number>('hil_ble_baud', 115200);
 const isPortOpen = ref<boolean>(false);
+const isViewActive = ref<boolean>(true);
 
 
 // Active Tab: 'dtm' (Direct Test Mode) | 'hci_trace' (Packet Inspector)
@@ -57,15 +58,21 @@ let dtmPort = '';
 let unlistenDisconnect: UnlistenFn | null = null;
 
 function receiveDtm(data: number[]) {
-  dtmBuffer.push(...data);
-  while (dtmBuffer.length >= 2) {
-    const word = (dtmBuffer.shift()! << 8) | dtmBuffer.shift()!;
+  if (dtmBuffer.length > 4096) dtmBuffer = [];
+  for (let i = 0; i < data.length; i++) {
+    dtmBuffer.push(data[i]!);
+  }
+  let offset = 0;
+  while (offset + 1 < dtmBuffer.length) {
+    const word = (dtmBuffer[offset]! << 8) | dtmBuffer[offset + 1]!;
+    offset += 2;
     if (pendingDtm) {
       clearTimeout(pendingDtm.timer);
       pendingDtm.resolve(word);
       pendingDtm = null;
     }
   }
+  if (offset > 0) dtmBuffer = offset >= dtmBuffer.length ? [] : dtmBuffer.slice(offset);
 }
 
 function sendDtm(data: number[]): Promise<number> {
@@ -333,6 +340,7 @@ onMounted(async () => {
         dtmResultValid.value = false;
       });
       unlistenRx = await listen<SerialRxPayload>('serial-rx', (event) => {
+        if (!isViewActive.value && !isDtmRunning.value && !pendingDtm) return;
         if (selectedPort.value && event.payload.port === selectedPort.value) {
           if (isDtmRunning.value || pendingDtm || activeSubTab.value === 'dtm') receiveDtm(event.payload.data);
           else for (const frame of h4.push(new Uint8Array(event.payload.data))) parseHciChunk(frame);
@@ -342,6 +350,15 @@ onMounted(async () => {
       console.warn('Failed to attach serial rx listener:', e);
     }
   }
+});
+
+onActivated(() => {
+  isViewActive.value = true;
+});
+
+onDeactivated(() => {
+  isViewActive.value = false;
+  h4.reset();
 });
 
 onUnmounted(() => {

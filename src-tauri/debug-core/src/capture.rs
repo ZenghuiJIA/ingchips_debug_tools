@@ -85,8 +85,10 @@ impl Capture {
     }
     pub fn elapsed_ms(&self) -> f64 { self.started.elapsed().as_secs_f64()*1000. }
     pub fn read(&self, after: u64, limit: usize) -> CapturePage {
-        let events: Vec<_> = self.ring.iter().filter(|e| e.seq > after).take(limit.clamp(1, 1000)).cloned().collect();
-        CapturePage { cursor: events.last().map_or(after, |e| e.seq), gap: after.saturating_add(1) < self.status().first_seq,
+        let first_seq = self.ring.front().map_or(self.seq + 1, |e| e.seq);
+        let skip = after.saturating_add(1).saturating_sub(first_seq) as usize;
+        let events: Vec<_> = self.ring.iter().skip(skip).filter(|e| e.seq > after).take(limit.clamp(1, 1000)).cloned().collect();
+        CapturePage { cursor: events.last().map_or(after, |e| e.seq), gap: after.saturating_add(1) < first_seq,
             events, status: self.status() }
     }
     pub fn start(&mut self, root: &Path, rotate_bytes: u64, max_bytes: u64) -> Result<CaptureStatus, String> {

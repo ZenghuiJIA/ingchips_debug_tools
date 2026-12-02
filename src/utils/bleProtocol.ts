@@ -11,22 +11,62 @@ export function buildDtmCommand(mode: 'tx' | 'rx', channel: number, length: numb
 
 export const DTM_TEST_END = [0xc0, 0x00];
 
+const MAX_H4_BUFFER = 65536;
+
 export class H4Decoder {
-  private buffer: number[] = [];
-  reset() { this.buffer = []; }
+  private buffer = new Uint8Array(0);
+  private head = 0;
+
+  reset() {
+    this.buffer = new Uint8Array(0);
+    this.head = 0;
+  }
+
   push(chunk: Uint8Array): Uint8Array[] {
-    this.buffer.push(...chunk);
+    if (chunk.length === 0) return [];
+    const unread = this.buffer.length - this.head;
+    const total = unread + chunk.length;
+    if (total > MAX_H4_BUFFER) {
+      const keepChunk = chunk.length > 8192 ? chunk.subarray(chunk.length - 8192) : chunk;
+      this.buffer = new Uint8Array(keepChunk);
+      this.head = 0;
+    } else {
+      const next = new Uint8Array(total);
+      if (unread > 0) next.set(this.buffer.subarray(this.head), 0);
+      next.set(chunk, unread);
+      this.buffer = next;
+      this.head = 0;
+    }
+
     const frames: Uint8Array[] = [];
-    while (this.buffer.length) {
-      const type = this.buffer[0];
+    while (this.head < this.buffer.length) {
+      const remaining = this.buffer.length - this.head;
+      const type = this.buffer[this.head]!;
       const header = type === 1 ? 4 : type === 2 || type === 5 ? 5 : type === 3 ? 4 : type === 4 ? 3 : 0;
-      if (!header) { this.buffer.shift(); continue; }
-      if (this.buffer.length < header) break;
+      if (!header) {
+        this.head++;
+        continue;
+      }
+      if (remaining < header) break;
       const length = type === 2 || type === 5
-        ? this.buffer[3] | ((this.buffer[4] & (type === 5 ? 0x3f : 0xff)) << 8)
-        : this.buffer[header - 1];
-      if (this.buffer.length < header + length) break;
-      frames.push(Uint8Array.from(this.buffer.splice(0, header + length)));
+        ? this.buffer[this.head + 3]! | ((this.buffer[this.head + 4]! & (type === 5 ? 0x3f : 0xff)) << 8)
+        : this.buffer[this.head + header - 1]!;
+      if (length > MAX_H4_BUFFER) {
+        // Resynchronize instead of waiting forever on a false header in noisy text streams.
+        this.head++;
+        continue;
+      }
+      if (remaining < header + length) break;
+      frames.push(this.buffer.slice(this.head, this.head + header + length));
+      this.head += header + length;
+    }
+
+    if (this.head >= this.buffer.length) {
+      this.buffer = new Uint8Array(0);
+      this.head = 0;
+    } else if (this.head >= 4096) {
+      this.buffer = this.buffer.slice(this.head);
+      this.head = 0;
     }
     return frames;
   }
