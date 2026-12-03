@@ -61,16 +61,21 @@ fn decode_hex_str(s: &str) -> Vec<u8> {
 
 fn parse_hex_strict(s: &str) -> Result<Vec<u8>, String> {
     let mut clean = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_whitespace() || ch == ',' || ch == ':' || ch == '-' {
+    for token in s.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ':' || c == '-') {
+        let token = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if token.is_empty() {
             continue;
         }
-        if !ch.is_ascii_hexdigit() {
-            return Err(format!("Invalid hex character: '{}'", ch));
+        for ch in token.chars() {
+            if !ch.is_ascii_hexdigit() {
+                return Err(format!("Invalid hex character: '{}'", ch));
+            }
+            clean.push(ch);
         }
-        clean.push(ch);
     }
-    let clean = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")).unwrap_or(&clean);
     if clean.len() % 2 != 0 {
         return Err("HEX payload must have an even number of nibbles".into());
     }
@@ -711,5 +716,9 @@ mod tests {
         assert_eq!(locked_reconf["status"], "resource_busy");
         let snap = DesktopBridgeServer::dispatch_action_core(&req("get_serial_snapshot"), &mgr, &cursors);
         assert_eq!(snap["status"], "ok");
+
+        assert_eq!(parse_hex_strict("0xAA 0X55,01:02-03").unwrap(), vec![0xAA, 0x55, 0x01, 0x02, 0x03]);
+        assert!(parse_hex_strict("0xZZ").is_err());
+        assert!(parse_hex_strict("AAA").is_err());
     }
 }

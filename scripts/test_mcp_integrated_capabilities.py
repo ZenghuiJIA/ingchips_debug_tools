@@ -316,7 +316,7 @@ class McpIntegratedCapabilitiesTests(unittest.TestCase):
         """Verify shared serial read(TX+RX), write, DTR/RTS lines, reconfigure, and non-destructive detach."""
         bridge = MockDesktopBridgeServer(collaborative=True)
         try:
-            self._rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.3.11"}})
+            self._rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.3.12"}})
             self._rpc("notifications/initialized", is_notification=True)
 
             attach = self._rpc("tools/call", {"name": "open_serial_port", "arguments": {"port_name": "COM3", "baudrate": 115200, "access_mode": "control"}})
