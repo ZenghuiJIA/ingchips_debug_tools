@@ -982,7 +982,7 @@ defineExpose({
           <span class="text-zinc-500 break-all">[{{ log.rawHex }}]</span>
         </div>
         <div v-if="trafficLogs.length === 0" class="text-center text-zinc-700 py-3">
-          暂无报文交互
+          {{ t('modbus_no_traffic') }}
         </div>
       </div>
     </div>

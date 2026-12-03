@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import { t } from '../../utils/i18n';
 
 const props = withDefaults(
   defineProps<{
@@ -10,7 +11,7 @@ const props = withDefaults(
   }>(),
   {
     disabled: false,
-    label: 'CPU 主频:',
+    label: '',
     presets: () => [16, 24, 32, 48, 64, 80, 96, 120, 168, 216]
   }
 );
@@ -52,18 +53,18 @@ function handleCustomApply() {
 
 <template>
   <div class="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-xs font-mono">
-    <span v-if="label" class="text-zinc-500">{{ label }}</span>
+    <span class="text-zinc-500">{{ label || t('cpu_freq_label') }}</span>
     <select
       :value="isCustom ? 'custom' : modelValue"
       :disabled="disabled"
       @change="(e: any) => handleSelectChange(e.target.value)"
       class="bg-transparent text-amber-400 font-bold outline-none cursor-pointer disabled:opacity-50"
-      title="选择或自定义设置 MCU 当前运行主频"
+      :title="t('cpu_freq_select_title')"
     >
       <option v-for="f in presets" :key="f" :value="f" class="bg-zinc-900 text-zinc-100">
         {{ f }} MHz
       </option>
-      <option value="custom" class="bg-zinc-900 text-amber-300">自定义主频...</option>
+      <option value="custom" class="bg-zinc-900 text-amber-300">{{ t('cpu_freq_custom_opt') }}</option>
     </select>
     <input
       v-if="isCustom"
@@ -74,7 +75,7 @@ function handleCustomApply() {
       @keyup.enter="handleCustomApply"
       @blur="handleCustomApply"
       class="w-16 bg-zinc-900 border border-amber-500/80 rounded px-1 text-amber-300 font-bold outline-none text-center"
-      title="输入自定义 CPU 主频 (MHz) 并回车"
+      :title="t('cpu_freq_custom_title')"
     />
   </div>
 </template>

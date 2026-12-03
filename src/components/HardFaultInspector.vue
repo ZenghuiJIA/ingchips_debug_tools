@@ -86,45 +86,45 @@ function toggleDisasm(key: string) {
 }
 
 function copyDiagnosticReport() {
-  const parts: string[] = ['=== ARM Cortex-M HardFault 智能诊断报告 ==='];
+  const parts: string[] = [t('hf_rep_title')];
   if (deepAnalysis.value) {
-    parts.push(`\n[异常栈模式分析]`);
-    parts.push(`当前异常压栈指针: ${deepAnalysis.value.active_sp_name} (${deepAnalysis.value.active_sp_val})`);
+    parts.push(t('hf_rep_stack_mode'));
+    parts.push(t('hf_rep_active_sp', { name: deepAnalysis.value.active_sp_name, val: deepAnalysis.value.active_sp_val }));
     parts.push(`EXC_RETURN: ${deepAnalysis.value.exc_return.raw_hex} (${deepAnalysis.value.exc_return.description})`);
-    parts.push(`真实崩溃指令 (Stacked PC): ${deepAnalysis.value.exception_frame.pc} (${deepAnalysis.value.crash_location.func_name}${deepAnalysis.value.crash_location.offset_str})`);
+    parts.push(t('hf_rep_stacked_pc', { pc: deepAnalysis.value.exception_frame.pc, fn: deepAnalysis.value.crash_location.func_name, off: deepAnalysis.value.crash_location.offset_str }));
     if (deepAnalysis.value.crash_location.file_name && deepAnalysis.value.crash_location.line) {
-      parts.push(`源码位置: ${deepAnalysis.value.crash_location.file_name}:${deepAnalysis.value.crash_location.line}`);
+      parts.push(t('hf_rep_src_loc', { file: deepAnalysis.value.crash_location.file_name, line: deepAnalysis.value.crash_location.line }));
     }
   }
   if (faultRegisters.value) {
-    parts.push('\n[SCB 故障寄存器]');
+    parts.push(t('hf_rep_scb_regs'));
     parts.push(`CFSR: ${faultRegisters.value.CFSR}`);
     parts.push(`HFSR: ${faultRegisters.value.HFSR}`);
     parts.push(`BFAR: ${faultRegisters.value.BFAR}`);
     parts.push(`MMFAR: ${faultRegisters.value.MMFAR}`);
   }
   if (cfsrDecoded.value && cfsrDecoded.value.flags.length > 0) {
-    parts.push('\n[故障标志位]');
+    parts.push(t('hf_rep_flags'));
     parts.push(cfsrDecoded.value.flags.join(', '));
-    parts.push('\n[原因解析]');
+    parts.push(t('hf_rep_reasons'));
     parts.push(cfsrDecoded.value.explanations.join('\n'));
   }
   if (coreRegisters.value) {
-    parts.push('\n[核心寄存器现场]');
+    parts.push(t('hf_rep_core_regs'));
     for (const [k, v] of Object.entries(coreRegisters.value)) {
       parts.push(`${k}: ${v}`);
     }
   }
   if (deepAnalysis.value) {
     if (deepAnalysis.value.psp_call_stack.length > 0) {
-      parts.push('\n[PSP 调用栈回溯]');
+      parts.push(t('hf_rep_psp_stack'));
       deepAnalysis.value.psp_call_stack.forEach(f => {
         const src = f.source_info.file_name ? ` (${f.source_info.file_name}:${f.source_info.line})` : '';
         parts.push(`  #${f.frame_index} ${f.return_address} in ${f.source_info.func_name}${f.source_info.offset_str}${src}`);
       });
     }
     if (deepAnalysis.value.msp_call_stack.length > 0) {
-      parts.push('\n[MSP 调用栈回溯]');
+      parts.push(t('hf_rep_msp_stack'));
       deepAnalysis.value.msp_call_stack.forEach(f => {
         const src = f.source_info.file_name ? ` (${f.source_info.file_name}:${f.source_info.line})` : '';
         parts.push(`  #${f.frame_index} ${f.return_address} in ${f.source_info.func_name}${f.source_info.offset_str}${src}`);
@@ -132,7 +132,7 @@ function copyDiagnosticReport() {
     }
   }
   if (aiRecommendations.value.length > 0) {
-    parts.push('\n[排查建议]');
+    parts.push(t('hf_rep_recs'));
     aiRecommendations.value.forEach((rec, idx) => parts.push(`${idx + 1}. ${rec}`));
   }
 
@@ -242,7 +242,7 @@ function formatHexGrid(bytes: number[], startAddr: number) {
 
 <template>
   <div class="h-full flex flex-col p-4 bg-zinc-950 text-zinc-100 text-xs overflow-y-auto space-y-4">
-    <button @click="embeddedDebugOpen=true" class="bg-sky-900 rounded p-2 self-start">历史崩溃证据包 / 离线分析</button>
+    <button @click="embeddedDebugOpen=true" class="bg-sky-900 rounded p-2 self-start">{{ t('hf_btn_offline_bundle') }}</button>
     <EmbeddedDebugPanel v-if="embeddedDebugOpen" @close="embeddedDebugOpen=false" />
     <!-- Top Action Bar -->
     <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">

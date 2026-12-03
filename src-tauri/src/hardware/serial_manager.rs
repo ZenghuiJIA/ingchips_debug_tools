@@ -21,7 +21,7 @@ fn values_equal(a:&serde_json::Value,b:&serde_json::Value)->bool { match (a.as_f
         let manager=Arc::new(SerialManager::new());let capture=manager.new_capture("TEST");let id=capture.lock().unwrap().session_id.clone();
         manager.sessions.lock().unwrap().insert("TEST".into(),Arc::new(Mutex::new(PortSession{
             native:None,capture,decoder:Arc::new(Mutex::new(None)),legacy:Arc::new(Mutex::new(None)),transaction:Arc::new(Mutex::new(())),uncertain:false,used_requests:std::collections::HashSet::new(),request_cancel:Arc::new(AtomicBool::new(false)),request_id:None,
-            port_name:"TEST".into(),baud_rate:115200,port:None,rtt_stream:Some(stream),is_daplink:false,is_running:Arc::new(AtomicBool::new(true)),dtr_state:Arc::new(AtomicBool::new(false)),rts_state:Arc::new(AtomicBool::new(false)),
+            port_name:"TEST".into(),baud_rate:115200,data_bits:8,stop_bits:1,parity:"N".into(),port:None,rtt_stream:Some(stream),is_daplink:false,is_running:Arc::new(AtomicBool::new(true)),dtr_state:Arc::new(AtomicBool::new(false)),rts_state:Arc::new(AtomicBool::new(false)),ui_attached:true,mcp_attached:false,
         })));
         (manager,id,listener)
     }
@@ -189,6 +189,97 @@ fn values_equal(a:&serde_json::Value,b:&serde_json::Value)->bool { match (a.as_f
     }
 }
 
+#[cfg(test)]
+impl SerialManager {
+    pub(crate) fn bridge_test_fixture() -> (
+        Arc<Self>,
+        Arc<Mutex<Vec<u8>>>,
+        Arc<Mutex<Vec<(char, bool)>>>,
+        std::net::TcpListener,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let captured_tx = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+
+        #[derive(Clone)]
+        struct BridgeMockPort {
+            tx: Arc<Mutex<Vec<u8>>>,
+            lines: Arc<Mutex<Vec<(char, bool)>>>,
+        }
+        impl Read for BridgeMockPort {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Ok(0) }
+        }
+        impl Write for BridgeMockPort {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.tx.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        impl SerialPort for BridgeMockPort {
+            fn name(&self) -> Option<String> { Some("TEST".into()) }
+            fn baud_rate(&self) -> serialport::Result<u32> { Ok(115200) }
+            fn data_bits(&self) -> serialport::Result<serialport::DataBits> { Ok(serialport::DataBits::Eight) }
+            fn flow_control(&self) -> serialport::Result<serialport::FlowControl> { Ok(serialport::FlowControl::None) }
+            fn parity(&self) -> serialport::Result<serialport::Parity> { Ok(serialport::Parity::None) }
+            fn stop_bits(&self) -> serialport::Result<serialport::StopBits> { Ok(serialport::StopBits::One) }
+            fn timeout(&self) -> Duration { Duration::from_millis(20) }
+            fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> { Ok(()) }
+            fn set_data_bits(&mut self, _: serialport::DataBits) -> serialport::Result<()> { Ok(()) }
+            fn set_flow_control(&mut self, _: serialport::FlowControl) -> serialport::Result<()> { Ok(()) }
+            fn set_parity(&mut self, _: serialport::Parity) -> serialport::Result<()> { Ok(()) }
+            fn set_stop_bits(&mut self, _: serialport::StopBits) -> serialport::Result<()> { Ok(()) }
+            fn set_timeout(&mut self, _: Duration) -> serialport::Result<()> { Ok(()) }
+            fn write_request_to_send(&mut self, level: bool) -> serialport::Result<()> {
+                self.lines.lock().unwrap().push(('R', level));
+                Ok(())
+            }
+            fn write_data_terminal_ready(&mut self, level: bool) -> serialport::Result<()> {
+                self.lines.lock().unwrap().push(('D', level));
+                Ok(())
+            }
+            fn read_clear_to_send(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_data_set_ready(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_ring_indicator(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn read_carrier_detect(&mut self) -> serialport::Result<bool> { Ok(false) }
+            fn bytes_to_read(&self) -> serialport::Result<u32> { Ok(0) }
+            fn bytes_to_write(&self) -> serialport::Result<u32> { Ok(0) }
+            fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> { Ok(()) }
+            fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> { Ok(Box::new(self.clone())) }
+            fn set_break(&self) -> serialport::Result<()> { Ok(()) }
+            fn clear_break(&self) -> serialport::Result<()> { Ok(()) }
+        }
+
+        let manager = Arc::new(Self::new());
+        let capture = manager.new_capture("TEST");
+        manager.sessions.lock().unwrap().insert("TEST".into(), Arc::new(Mutex::new(PortSession {
+            native: None,
+            capture,
+            decoder: Arc::new(Mutex::new(None)),
+            legacy: Arc::new(Mutex::new(None)),
+            transaction: Arc::new(Mutex::new(())),
+            uncertain: false,
+            used_requests: std::collections::HashSet::new(),
+            request_cancel: Arc::new(AtomicBool::new(false)),
+            request_id: None,
+            port_name: "TEST".into(),
+            baud_rate: 115200,
+            data_bits: 8,
+            stop_bits: 1,
+            parity: "N".into(),
+            port: Some(Box::new(BridgeMockPort { tx: captured_tx.clone(), lines: lines.clone() })),
+            rtt_stream: None,
+            is_daplink: true,
+            is_running: Arc::new(AtomicBool::new(true)),
+            dtr_state: Arc::new(AtomicBool::new(false)),
+            rts_state: Arc::new(AtomicBool::new(false)),
+            ui_attached: true,
+            mcp_attached: false,
+        })));
+        (manager, captured_tx, lines, listener)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortInfo {
     pub port_name: String,
@@ -220,6 +311,50 @@ pub struct WaveformPointsPayload {
     pub port: String,
     pub points: Vec<HashMap<String, f64>>,
     pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialTxPayload {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub port: String,
+    pub data: Vec<u8>,
+    pub source: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialLinesPayload {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub port: String,
+    pub dtr: bool,
+    pub rts: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialParamsPayload {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub port: String,
+    pub baudrate: u32,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SerialSessionOpenedPayload {
+    pub session_id: String,
+    pub port: String,
+    pub baudrate: u32,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: String,
+    pub is_daplink: bool,
+    pub source: String,
 }
 
 /// Normalize COM port aliases (`com3`, `\\.\com3`, `COM3`) to `COM3` while preserving network/RTT/test keys.
@@ -349,12 +484,17 @@ pub struct PortSession {
     pub request_id: Option<String>,
     pub port_name: String,
     pub baud_rate: u32,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: String,
     pub port: Option<Box<dyn SerialPort>>,
     pub rtt_stream: Option<TcpStream>,
     pub is_daplink: bool,
     pub is_running: Arc<AtomicBool>,
     pub dtr_state: Arc<AtomicBool>,
     pub rts_state: Arc<AtomicBool>,
+    pub ui_attached: bool,
+    pub mcp_attached: bool,
 }
 
 impl PortSession {
@@ -375,6 +515,8 @@ pub struct SerialManager {
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<PortSession>>>>>,
     last_active_port: Arc<Mutex<Option<String>>>,
     pub waveform_source: Arc<Mutex<Option<String>>>,
+    app_handle: Mutex<Option<AppHandle>>,
+    mcp_control_enabled: AtomicBool,
 }
 
 impl SerialManager {
@@ -386,7 +528,33 @@ impl SerialManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             last_active_port: Arc::new(Mutex::new(None)),
             waveform_source: Arc::new(Mutex::new(None)),
+            app_handle: Mutex::new(None),
+            mcp_control_enabled: AtomicBool::new(true),
         }
+    }
+
+    pub fn set_app_handle(&self, app: AppHandle) {
+        *self.app_handle.lock().unwrap() = Some(app);
+    }
+
+    pub fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Some(app) = self.app_handle.lock().unwrap().clone() {
+            let _ = app.emit(event, payload);
+        }
+    }
+
+    pub fn is_mcp_control_enabled(&self) -> bool {
+        self.mcp_control_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_mcp_control_enabled(&self, enabled: bool) -> serde_json::Value {
+        self.mcp_control_enabled.store(enabled, Ordering::SeqCst);
+        let payload = serde_json::json!({
+            "enabled": enabled,
+            "mode": if enabled { "shared" } else { "ui_locked" },
+        });
+        self.emit_event("mcp-bridge-state", payload.clone());
+        payload
     }
 
     pub fn set_protocol_config(&self, config_json: &str) -> Result<(), String> {
@@ -641,6 +809,7 @@ impl SerialManager {
     /// agents may inspect this state without acquiring the session transaction
     /// or changing the UI-owned connection.
     pub fn session_snapshots(&self) -> Vec<serde_json::Value> {
+        let mcp_control = self.is_mcp_control_enabled();
         let sessions = self.sessions.lock().unwrap();
         sessions.iter().map(|(port, session_arc)| {
             let session = session_arc.lock().unwrap();
@@ -648,8 +817,15 @@ impl SerialManager {
             serde_json::json!({
                 "port": port,
                 "owner": "desktop-ui",
+                "ui_attached": session.ui_attached,
+                "mcp_attached": session.mcp_attached,
+                "control_mode": if mcp_control { "shared" } else { "ui_locked" },
+                "mcp_control_enabled": mcp_control,
                 "session_id": status.session_id,
                 "baudrate": session.baud_rate,
+                "data_bits": session.data_bits,
+                "stop_bits": session.stop_bits,
+                "parity": session.parity,
                 "is_running": session.is_running.load(Ordering::SeqCst),
                 "dtr": session.dtr_state.load(Ordering::SeqCst),
                 "rts": session.rts_state.load(Ordering::SeqCst),
@@ -693,6 +869,7 @@ impl SerialManager {
 
         let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
 
+        self.set_app_handle(app.clone());
         let is_running = Arc::new(AtomicBool::new(true));
         let capture = self.new_capture(port_name);
         let decoder = Arc::new(Mutex::new(None));
@@ -704,12 +881,17 @@ impl SerialManager {
             capture: capture.clone(),
             port_name: port_name.to_string(),
             baud_rate: 115200,
+            data_bits: 8,
+            stop_bits: 1,
+            parity: "N".into(),
             port: None,
             rtt_stream: Some(stream),
             is_daplink: false,
             is_running: Arc::clone(&is_running),
             dtr_state: Arc::new(AtomicBool::new(false)),
             rts_state: Arc::new(AtomicBool::new(false)),
+            ui_attached: true,
+            mcp_attached: false,
         }));
 
         {
@@ -845,28 +1027,87 @@ impl SerialManager {
     }
 
     pub fn open(&self, app: AppHandle, port_name: &str, baud_rate: u32) -> Result<(), String> {
+        self.set_app_handle(app.clone());
+        self.open_core(Some(app), port_name, baud_rate, None, None, None, true, false).map(|_| ())
+    }
+
+    pub fn open_for_mcp(
+        &self,
+        port_name: &str,
+        baud_rate: u32,
+        data_bits: Option<u64>,
+        stop_bits: Option<f64>,
+        parity: Option<&str>,
+    ) -> Result<(bool, serde_json::Value), String> {
+        let app = self.app_handle.lock().unwrap().clone();
+        self.open_core(app, port_name, baud_rate, data_bits, stop_bits, parity, false, true)
+    }
+
+    fn open_core(
+        &self,
+        app: Option<AppHandle>,
+        port_name: &str,
+        baud_rate: u32,
+        data_bits: Option<u64>,
+        stop_bits: Option<f64>,
+        parity: Option<&str>,
+        ui_owner: bool,
+        mcp_owner: bool,
+    ) -> Result<(bool, serde_json::Value), String> {
         let _lifecycle = self.lifecycle.lock().unwrap();
         let port_key = normalize_port_key(port_name);
         if super::ing_flasher::FLASH_PORT.lock().unwrap().as_deref() == Some(port_key.as_str()) { return Err("串口正在用于烧录".into()); }
-        if let Some(existing)=self.sessions.lock().unwrap().get(&port_key) {
-            let s=existing.lock().unwrap();
+        if let Some(existing) = self.sessions.lock().unwrap().get(&port_key) {
+            let mut s = existing.lock().unwrap();
             if s.is_running.load(Ordering::SeqCst) {
-                return if s.baud_rate==baud_rate { Ok(()) } else { Err("串口以不同波特率使用，请先断开".into()) };
+                if s.baud_rate == baud_rate {
+                    if ui_owner { s.ui_attached = true; }
+                    if mcp_owner { s.mcp_attached = true; }
+                    let snap = s.capture.lock().unwrap().status();
+                    let snapshot = serde_json::json!({
+                        "port": port_key,
+                        "owner": "desktop-ui",
+                        "ui_attached": s.ui_attached,
+                        "mcp_attached": s.mcp_attached,
+                        "session_id": snap.session_id,
+                        "baudrate": s.baud_rate,
+                        "data_bits": s.data_bits,
+                        "stop_bits": s.stop_bits,
+                        "parity": s.parity,
+                        "dtr": s.dtr_state.load(Ordering::SeqCst),
+                        "rts": s.rts_state.load(Ordering::SeqCst),
+                        "is_daplink": s.is_daplink,
+                        "latest_seq": snap.latest_seq,
+                    });
+                    return Ok((true, snapshot));
+                } else {
+                    return Err(format!("串口已以 {} 波特率打开；若需在线修改参数请使用 reconfigure_serial，或先断开重连", s.baud_rate));
+                }
             }
         }
-        let _=self.close_inner(Some(&port_key));
-        let decoder:Arc<Mutex<Option<Decoder>>>=Arc::new(Mutex::new(None));
-        let legacy:Arc<Mutex<Option<ProtocolEngine>>>=Arc::new(Mutex::new(None));
-        let capture_slot:Arc<Mutex<Option<Arc<Mutex<Capture>>>>> = Arc::new(Mutex::new(None));
+        let _ = self.close_inner(Some(&port_key));
+        let decoder: Arc<Mutex<Option<Decoder>>> = Arc::new(Mutex::new(None));
+        let legacy: Arc<Mutex<Option<ProtocolEngine>>> = Arc::new(Mutex::new(None));
+        let capture_slot: Arc<Mutex<Option<Arc<Mutex<Capture>>>>> = Arc::new(Mutex::new(None));
         let session_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let ui_limiter = Arc::new(Mutex::new(UiBackpressureLimiter::new(64 * 1024, 512 * 1024)));
         let batcher = Arc::new(Mutex::new(RxEventBatcher::new()));
-        let slot=capture_slot.clone();let sid_slot=session_id_slot.clone();let d=decoder.clone();let l=legacy.clone();let source=self.waveform_source.clone();
-        let target=port_key.clone();let app_rx=app.clone();let batch_rx=batcher.clone();
-        let native=hil_runtime::serial::SerialSession::open(&port_key,baud_rate,Some(Arc::new(move|bytes,_|{
-            let capture=slot.lock().unwrap().clone();
-            if let Some(capture)=capture {
-                Self::parse_frames(&app_rx,&target,&d,&capture,bytes);
+        let slot = capture_slot.clone();
+        let sid_slot = session_id_slot.clone();
+        let d = decoder.clone();
+        let l = legacy.clone();
+        let source = self.waveform_source.clone();
+        let target = port_key.clone();
+        let app_rx = app.clone();
+        let batch_rx = batcher.clone();
+        let open_opts = serde_json::json!({
+            "data_bits": data_bits.unwrap_or(8),
+            "stop_bits": stop_bits.unwrap_or(1.0),
+            "parity": parity.unwrap_or("N"),
+        });
+        let native = hil_runtime::serial::SerialSession::open_options(&port_key, baud_rate, Some(Arc::new(move |bytes, _| {
+            let capture = slot.lock().unwrap().clone();
+            if let Some(capture) = capture {
                 let session_id = {
                     let cached = sid_slot.lock().unwrap().clone();
                     match cached {
@@ -874,63 +1115,171 @@ impl SerialManager {
                         None => capture.lock().unwrap().session_id.clone(),
                     }
                 };
-                let mut points = Vec::new();
-                let selected=source.lock().unwrap().clone();
-                if selected.as_deref()==Some(target.as_str()) {
-                    if let Some(engine)=l.lock().unwrap().as_mut() {
-                        points=engine.parse_chunk(bytes);
+                if let Some(ref app_handle) = app_rx {
+                    Self::parse_frames(app_handle, &target, &d, &capture, bytes);
+                    let mut points = Vec::new();
+                    let selected = source.lock().unwrap().clone();
+                    if selected.as_deref() == Some(target.as_str()) {
+                        if let Some(engine) = l.lock().unwrap().as_mut() {
+                            points = engine.parse_chunk(bytes);
+                        }
+                    }
+                    let ui_len = ui_limiter.lock().unwrap().admit(bytes.len());
+                    let (flush_rx, flush_points) = batch_rx.lock().unwrap().push(&bytes[..ui_len], points, false);
+                    if !flush_points.is_empty() {
+                        let _ = app_handle.emit("waveform-points", WaveformPointsPayload {
+                            session_id: Some(session_id.clone()),
+                            port: target.clone(),
+                            points: flush_points,
+                            timestamp_ms: hil_debug_core::capture::wall_time_ms(),
+                        });
+                    }
+                    if !flush_rx.is_empty() {
+                        let _ = app_handle.emit("serial-rx", SerialRxPayload {
+                            session_id: Some(session_id),
+                            port: target.clone(),
+                            data: flush_rx,
+                            timestamp_ms: hil_debug_core::capture::wall_time_ms(),
+                        });
                     }
                 }
-                let ui_len = ui_limiter.lock().unwrap().admit(bytes.len());
-                let (flush_rx, flush_points) = batch_rx.lock().unwrap().push(&bytes[..ui_len], points, false);
-                if !flush_points.is_empty() {
-                    let _=app_rx.emit("waveform-points",WaveformPointsPayload{session_id:Some(session_id.clone()),port:target.clone(),points:flush_points,timestamp_ms:hil_debug_core::capture::wall_time_ms()});
-                }
-                if !flush_rx.is_empty() {
-                    let _=app_rx.emit("serial-rx",SerialRxPayload{session_id:Some(session_id),port:target.clone(),data:flush_rx,timestamp_ms:hil_debug_core::capture::wall_time_ms()});
-                }
             }
-        })))?;
-        let capture=native.capture.clone();
+        })), &open_opts)?;
+        let cfg = native.config_snapshot();
+        let capture = native.capture.clone();
         let capture_sid = capture.lock().unwrap().session_id.clone();
-        *session_id_slot.lock().unwrap()=Some(capture_sid.clone());
-        *capture_slot.lock().unwrap()=Some(capture.clone());
+        *session_id_slot.lock().unwrap() = Some(capture_sid.clone());
+        *capture_slot.lock().unwrap() = Some(capture.clone());
         self.register_capture(&port_key, capture.clone());
-        let running=native.running.clone();
-        let is_daplink=Self::list_ports().iter().find(|p|p.port_name.eq_ignore_ascii_case(&port_key)).map_or(false,|p|p.is_daplink);
-        let session=Arc::new(Mutex::new(PortSession{
-            native:Some(native),capture,decoder,legacy,transaction:Arc::new(Mutex::new(())),uncertain:false,
-            used_requests:std::collections::HashSet::new(),request_cancel:Arc::new(AtomicBool::new(false)),request_id:None,
-            port_name:port_key.clone(),baud_rate,port:None,rtt_stream:None,is_daplink,is_running:running.clone(),
-            dtr_state:Arc::new(AtomicBool::new(false)),rts_state:Arc::new(AtomicBool::new(false)),
+        let running = native.running.clone();
+        let session_id = capture.lock().unwrap().session_id.clone();
+        let is_daplink = Self::list_ports().iter().find(|p| p.port_name.eq_ignore_ascii_case(&port_key)).map_or(false, |p| p.is_daplink);
+        let session = Arc::new(Mutex::new(PortSession {
+            native: Some(native),
+            capture,
+            decoder,
+            legacy,
+            transaction: Arc::new(Mutex::new(())),
+            uncertain: false,
+            used_requests: std::collections::HashSet::new(),
+            request_cancel: Arc::new(AtomicBool::new(false)),
+            request_id: None,
+            port_name: port_key.clone(),
+            baud_rate: cfg.baudrate,
+            data_bits: cfg.data_bits,
+            stop_bits: cfg.stop_bits,
+            parity: cfg.parity.clone(),
+            port: None,
+            rtt_stream: None,
+            is_daplink,
+            is_running: running.clone(),
+            dtr_state: Arc::new(AtomicBool::new(cfg.dtr)),
+            rts_state: Arc::new(AtomicBool::new(cfg.rts)),
+            ui_attached: ui_owner,
+            mcp_attached: mcp_owner,
         }));
-        self.sessions.lock().unwrap().insert(port_key.clone(),session);
-        *self.last_active_port.lock().unwrap()=Some(port_key.clone());
-        if self.waveform_source.lock().unwrap().is_none(){*self.waveform_source.lock().unwrap()=Some(port_key.clone());}
-        let sessions=self.sessions.clone();let name=port_key;let batch_mon=batcher;
-        std::thread::spawn(move||{
-            while running.load(Ordering::SeqCst){
+        self.sessions.lock().unwrap().insert(port_key.clone(), session);
+        *self.last_active_port.lock().unwrap() = Some(port_key.clone());
+        if self.waveform_source.lock().unwrap().is_none() {
+            *self.waveform_source.lock().unwrap() = Some(port_key.clone());
+        }
+        if mcp_owner {
+            if let Some(ref app_handle) = app {
+                let _ = app_handle.emit("serial-session-opened", SerialSessionOpenedPayload {
+                    session_id: session_id.clone(),
+                    port: port_key.clone(),
+                    baudrate: cfg.baudrate,
+                    data_bits: cfg.data_bits,
+                    stop_bits: cfg.stop_bits,
+                    parity: cfg.parity.clone(),
+                    is_daplink,
+                    source: "mcp".into(),
+                });
+            }
+        }
+        let sessions = self.sessions.clone();
+        let name = port_key.clone();
+        let batch_mon = batcher;
+        std::thread::spawn(move || {
+            while running.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(15));
                 let (flush_rx, flush_points) = batch_mon.lock().unwrap().push(&[], Vec::new(), false);
-                if !flush_points.is_empty() {
-                    let _ = app.emit("waveform-points", WaveformPointsPayload { session_id: Some(capture_sid.clone()), port: name.clone(), points: flush_points, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
-                }
-                if !flush_rx.is_empty() {
-                    let _ = app.emit("serial-rx", SerialRxPayload { session_id: Some(capture_sid.clone()), port: name.clone(), data: flush_rx, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                if let Some(ref app_handle) = app {
+                    if !flush_points.is_empty() {
+                        let _ = app_handle.emit("waveform-points", WaveformPointsPayload { session_id: Some(capture_sid.clone()), port: name.clone(), points: flush_points, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                    }
+                    if !flush_rx.is_empty() {
+                        let _ = app_handle.emit("serial-rx", SerialRxPayload { session_id: Some(capture_sid.clone()), port: name.clone(), data: flush_rx, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                    }
                 }
             }
             let (flush_rx, flush_points) = batch_mon.lock().unwrap().push(&[], Vec::new(), true);
-            if !flush_points.is_empty() {
-                let _ = app.emit("waveform-points", WaveformPointsPayload { session_id: Some(capture_sid.clone()), port: name.clone(), points: flush_points, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
-            }
-            if !flush_rx.is_empty() {
-                let _ = app.emit("serial-rx", SerialRxPayload { session_id: Some(capture_sid.clone()), port: name.clone(), data: flush_rx, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+            if let Some(ref app_handle) = app {
+                if !flush_points.is_empty() {
+                    let _ = app_handle.emit("waveform-points", WaveformPointsPayload { session_id: Some(capture_sid.clone()), port: name.clone(), points: flush_points, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                }
+                if !flush_rx.is_empty() {
+                    let _ = app_handle.emit("serial-rx", SerialRxPayload { session_id: Some(capture_sid.clone()), port: name.clone(), data: flush_rx, timestamp_ms: hil_debug_core::capture::wall_time_ms() });
+                }
             }
             Self::finish_session(&sessions, &name, &running, "串口连接已断开", |payload| {
-                let _ = app.emit("serial-disconnected", payload);
+                if let Some(ref app_handle) = app {
+                    let _ = app_handle.emit("serial-disconnected", payload);
+                }
             });
         });
-        Ok(())
+        Ok((false, serde_json::json!({
+            "port": port_key,
+            "owner": "desktop-ui",
+            "ui_attached": ui_owner,
+            "mcp_attached": mcp_owner,
+            "session_id": session_id,
+            "baudrate": cfg.baudrate,
+            "data_bits": cfg.data_bits,
+            "stop_bits": cfg.stop_bits,
+            "parity": cfg.parity,
+            "dtr": cfg.dtr,
+            "rts": cfg.rts,
+            "is_daplink": is_daplink,
+            "latest_seq": 0,
+        })))
+    }
+
+    pub fn close_for_mcp(&self, port_name: Option<&str>) -> Result<(bool, Option<String>), String> {
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let resolved_key = {
+            let sessions = self.sessions.lock().unwrap();
+            if let Some(p) = port_name {
+                let key = normalize_port_key(p);
+                if sessions.contains_key(&key) { Some(key) } else { None }
+            } else {
+                self.last_active_port.lock().unwrap().clone().filter(|k| sessions.contains_key(k))
+                    .or_else(|| sessions.keys().next().cloned())
+            }
+        };
+        let Some(target) = resolved_key else {
+            return Ok((false, port_name.map(normalize_port_key)));
+        };
+        let ui_still_needs = {
+            let sessions = self.sessions.lock().unwrap();
+            if let Some(sess_arc) = sessions.get(&target) {
+                let mut s = sess_arc.lock().unwrap();
+                s.mcp_attached = false;
+                s.ui_attached
+            } else {
+                return Ok((false, Some(target)));
+            }
+        };
+        if ui_still_needs {
+            return Ok((false, Some(target)));
+        }
+        let app = self.app_handle.lock().unwrap().clone();
+        self.close_inner_with_notify(Some(&target), "连接已关闭", |payload| {
+            if let Some(ref app_handle) = app {
+                let _ = app_handle.emit("serial-disconnected", payload);
+            }
+        })?;
+        Ok((true, Some(target)))
     }
 
     // Identity check, map removal and event enqueue form one critical section.
@@ -1019,26 +1368,42 @@ impl SerialManager {
         self.write_guarded(data, port_name, None)
     }
     pub fn write_guarded(&self, data: &[u8], port_name: Option<&str>, session_id: Option<&str>) -> Result<usize, String> {
-        self.write_core(data,port_name,session_id,false)
+        self.write_core(data, port_name, session_id, false)
     }
-    fn write_core(&self, data: &[u8], port_name: Option<&str>, session_id: Option<&str>, in_transaction:bool) -> Result<usize, String> {
+    pub fn write_from_mcp(&self, data: &[u8], port_name: Option<&str>) -> Result<(usize, String, String), String> {
+        let (written, resolved_port, session_id) = self.write_core_detailed(data, port_name, None, false)?;
+        self.emit_event("serial-tx", SerialTxPayload {
+            session_id: Some(session_id.clone()),
+            port: resolved_port.clone(),
+            data: data.to_vec(),
+            source: "mcp".into(),
+            timestamp_ms: hil_debug_core::capture::wall_time_ms(),
+        });
+        Ok((written, resolved_port, session_id))
+    }
+    fn write_core(&self, data: &[u8], port_name: Option<&str>, session_id: Option<&str>, in_transaction: bool) -> Result<usize, String> {
+        self.write_core_detailed(data, port_name, session_id, in_transaction).map(|(n, _, _)| n)
+    }
+    fn write_core_detailed(&self, data: &[u8], port_name: Option<&str>, session_id: Option<&str>, in_transaction: bool) -> Result<(usize, String, String), String> {
         let session_arc = self.resolve_session(port_name)?;
-        let transaction=session_arc.lock().unwrap().transaction.clone();
-        let _permit=if in_transaction{None}else{Some(transaction.try_lock().map_err(|_|"Port is owned by a command transaction")?)};
-        let (native, capture, is_running, rtt_clone) = {
+        let transaction = session_arc.lock().unwrap().transaction.clone();
+        let _permit = if in_transaction { None } else { Some(transaction.try_lock().map_err(|_| "Port is owned by a command transaction")?) };
+        let (native, capture, is_running, rtt_clone, resolved_port, active_session_id) = {
             let session = session_arc.lock().unwrap();
+            let active_session_id = session.capture.lock().unwrap().session_id.clone();
             if let Some(expected) = session_id {
-                if session.capture.lock().unwrap().session_id != expected { return Err("Session changed; stale send rejected".into()); }
+                if active_session_id != expected { return Err("Session changed; stale send rejected".into()); }
             }
             if !session.is_running.load(Ordering::SeqCst) { return Err("Session disconnected".into()); }
             let rtt_clone = match session.rtt_stream {
                 Some(ref stream) => Some(stream.try_clone().map_err(|e| format!("RTT clone failed: {e}"))?),
                 None => None,
             };
-            (session.native.clone(), session.capture.clone(), session.is_running.clone(), rtt_clone)
+            (session.native.clone(), session.capture.clone(), session.is_running.clone(), rtt_clone, session.port_name.clone(), active_session_id)
         };
         if let Some(native) = native {
-            return native.write(data);
+            let written = native.write(data)?;
+            return Ok((written, resolved_port, active_session_id));
         }
         if let Some(mut stream) = rtt_clone {
             for chunk in data.chunks(4096) {
@@ -1049,7 +1414,7 @@ impl SerialManager {
             }
             stream.flush().map_err(|e| format!("RTT Flush failed: {}", e))?;
             capture.lock().unwrap().append("TX", data, None);
-            return Ok(data.len());
+            return Ok((data.len(), resolved_port, active_session_id));
         }
 
         let mut session = session_arc.lock().unwrap();
@@ -1058,7 +1423,7 @@ impl SerialManager {
                 .map_err(|e| format!("Write failed: {}", e))?;
             port.flush().map_err(|e| format!("Flush failed: {}", e))?;
             session.capture.lock().unwrap().append("TX", data, None);
-            return Ok(data.len());
+            return Ok((data.len(), resolved_port, active_session_id));
         }
 
         Err("目标端口未处于连接状态".to_string())
@@ -1082,11 +1447,40 @@ impl SerialManager {
         Ok(())
     }
 
-    fn set_line(&self, dtr: bool, level: bool, port_name: Option<&str>) -> Result<(), String> {
-        let session = self.resolve_session(port_name)?;
-        let transaction = session.lock().unwrap().transaction.clone();
+    pub fn set_lines_with_source(&self, port_name: Option<&str>, dtr: Option<bool>, rts: Option<bool>, source: &str) -> Result<serde_json::Value, String> {
+        if dtr.is_none() && rts.is_none() {
+            return Err("At least one of dtr or rts must be specified".into());
+        }
+        let session_arc = self.resolve_session(port_name)?;
+        let transaction = session_arc.lock().unwrap().transaction.clone();
         let _permit = transaction.try_lock().map_err(|_| "Port is owned by a command transaction or reset")?;
-        Self::set_session_line(&session, dtr, level)
+        if let Some(level) = dtr {
+            Self::set_session_line(&session_arc, true, level)?;
+        }
+        if let Some(level) = rts {
+            Self::set_session_line(&session_arc, false, level)?;
+        }
+        let payload = {
+            let s = session_arc.lock().unwrap();
+            let sid = s.capture.lock().unwrap().session_id.clone();
+            SerialLinesPayload {
+                session_id: Some(sid),
+                port: s.port_name.clone(),
+                dtr: s.dtr_state.load(Ordering::SeqCst),
+                rts: s.rts_state.load(Ordering::SeqCst),
+                source: source.into(),
+            }
+        };
+        self.emit_event("serial-lines-changed", payload.clone());
+        Ok(serde_json::to_value(payload).unwrap_or_default())
+    }
+
+    fn set_line(&self, dtr: bool, level: bool, port_name: Option<&str>) -> Result<(), String> {
+        if dtr {
+            self.set_lines_with_source(port_name, Some(level), None, "ui").map(|_| ())
+        } else {
+            self.set_lines_with_source(port_name, None, Some(level), "ui").map(|_| ())
+        }
     }
 
     pub fn set_dtr(&self, level: bool, port_name: Option<&str>) -> Result<(), String> {
@@ -1097,11 +1491,108 @@ impl SerialManager {
         self.set_line(false, level, port_name)
     }
 
-    pub fn execute_reset(&self, is_bootloader: bool, port_name: Option<&str>) -> Result<(), String> {
-        self.execute_reset_with_wait(is_bootloader, port_name, std::thread::sleep)
+    pub fn reconfigure_with_source(
+        &self,
+        port_name: Option<&str>,
+        baudrate: Option<u32>,
+        data_bits: Option<u64>,
+        stop_bits: Option<f64>,
+        parity: Option<&str>,
+        source: &str,
+    ) -> Result<serde_json::Value, String> {
+        let parsed = hil_runtime::serial::ValidatedSerialReconfigure::parse(baudrate, data_bits, stop_bits, parity)?;
+        let session_arc = self.resolve_session(port_name)?;
+        let transaction = session_arc.lock().unwrap().transaction.clone();
+        let _permit = transaction.try_lock().map_err(|_| "Port is owned by a command transaction or reset")?;
+        let (payload, dtr_val, rts_val, is_daplink) = {
+            let mut s = session_arc.lock().unwrap();
+            if !s.is_running.load(Ordering::SeqCst) {
+                return Err("Session disconnected".into());
+            }
+            if let Some(native) = &s.native {
+                let snap = native.reconfigure(baudrate, data_bits, stop_bits, parity)?;
+                s.baud_rate = snap.baudrate;
+                s.data_bits = snap.data_bits;
+                s.stop_bits = snap.stop_bits;
+                s.parity = snap.parity;
+            } else if let Some(port) = s.port.as_mut() {
+                if let Some(b) = parsed.baudrate {
+                    port.set_baud_rate(b).map_err(|e| e.to_string())?;
+                }
+                if let Some((_, db)) = parsed.data_bits {
+                    port.set_data_bits(db).map_err(|e| e.to_string())?;
+                }
+                if let Some((_, par)) = parsed.parity.as_ref() {
+                    port.set_parity(*par).map_err(|e| e.to_string())?;
+                }
+                if let Some((_, sb)) = parsed.stop_bits {
+                    port.set_stop_bits(sb).map_err(|e| e.to_string())?;
+                }
+                let _ = port;
+                if let Some(b) = parsed.baudrate {
+                    s.baud_rate = b;
+                }
+                if let Some((num, _)) = parsed.data_bits {
+                    s.data_bits = num;
+                }
+                if let Some((sym, _)) = parsed.parity {
+                    s.parity = sym;
+                }
+                if let Some((num, _)) = parsed.stop_bits {
+                    s.stop_bits = num;
+                }
+            } else {
+                return Err("RTT or virtual stream cannot reconfigure serial line framing".into());
+            }
+            let sid = s.capture.lock().unwrap().session_id.clone();
+            let note = format!(
+                "Serial reconfigured ({}) to {} {}{}{}",
+                source, s.baud_rate, s.data_bits, s.parity, s.stop_bits
+            );
+            s.capture.lock().unwrap().append("INFO", &[], Some(note));
+            (
+                SerialParamsPayload {
+                    session_id: Some(sid),
+                    port: s.port_name.clone(),
+                    baudrate: s.baud_rate,
+                    data_bits: s.data_bits,
+                    stop_bits: s.stop_bits,
+                    parity: s.parity.clone(),
+                    source: source.into(),
+                },
+                s.dtr_state.load(Ordering::SeqCst),
+                s.rts_state.load(Ordering::SeqCst),
+                s.is_daplink,
+            )
+        };
+        self.emit_event("serial-params-changed", payload.clone());
+        Ok(serde_json::json!({
+            "port": payload.port,
+            "session_id": payload.session_id,
+            "baudrate": payload.baudrate,
+            "data_bits": payload.data_bits,
+            "stop_bits": payload.stop_bits,
+            "parity": payload.parity,
+            "dtr": dtr_val,
+            "rts": rts_val,
+            "is_daplink": is_daplink,
+        }))
     }
 
-    fn execute_reset_with_wait(&self, is_bootloader: bool, port_name: Option<&str>, mut wait: impl FnMut(Duration)) -> Result<(), String> {
+    pub fn execute_reset(&self, is_bootloader: bool, port_name: Option<&str>) -> Result<(), String> {
+        self.execute_reset_from(is_bootloader, port_name, "ui")
+    }
+
+    pub fn execute_reset_from(&self, is_bootloader: bool, port_name: Option<&str>, source: &str) -> Result<(), String> {
+        self.execute_reset_with_wait_source(is_bootloader, port_name, source, std::thread::sleep)
+    }
+
+    #[cfg(test)]
+    fn execute_reset_with_wait(&self, is_bootloader: bool, port_name: Option<&str>, wait: impl FnMut(Duration)) -> Result<(), String> {
+        self.execute_reset_with_wait_source(is_bootloader, port_name, "ui", wait)
+    }
+
+    fn execute_reset_with_wait_source(&self, is_bootloader: bool, port_name: Option<&str>, source: &str, mut wait: impl FnMut(Duration)) -> Result<(), String> {
         let session = self.resolve_session(port_name)?;
         let transaction = session.lock().unwrap().transaction.clone();
         let _permit = transaction.try_lock().map_err(|_| "Port is owned by a command transaction or reset")?;
@@ -1119,6 +1610,18 @@ impl SerialManager {
             wait(Duration::from_millis(100));
             Self::set_session_line(&session, true, false)
         })();
+        let lines_payload = {
+            let s = session.lock().unwrap();
+            let sid = s.capture.lock().unwrap().session_id.clone();
+            SerialLinesPayload {
+                session_id: Some(sid),
+                port: s.port_name.clone(),
+                dtr: s.dtr_state.load(Ordering::SeqCst),
+                rts: s.rts_state.load(Ordering::SeqCst),
+                source: source.into(),
+            }
+        };
+        self.emit_event("serial-lines-changed", lines_payload);
         if let Err(error) = result {
             // Best-effort release only on the original session, never a new
             // connection with the same name. Preserve unknown cleanup outcomes.

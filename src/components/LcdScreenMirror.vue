@@ -34,7 +34,7 @@ async function handleSniffFromFirmware() {
   sniffNotice.value = '';
   try {
     const file: string | null = await safeInvoke('pick_firmware_file', {
-      title: '选择包含 LCD 显存变量的固件符号文件 (.axf / .elf)'
+      title: t('lcd_pick_elf_title')
     });
     if (file) {
       const res: any = await safeInvoke('detect_lcd_framebuffer_symbol', {
@@ -46,13 +46,18 @@ async function handleSniffFromFirmware() {
         fbWidth.value = best.suggested_width;
         fbHeight.value = best.suggested_height;
         pixelFormat.value = best.suggested_format;
-        sniffNotice.value = `已自动匹配显存变量: ${best.name} -> 基地址: ${best.address} (${best.suggested_width}×${best.suggested_height})`;
+        sniffNotice.value = t('lcd_sniff_ok', {
+          name: best.name,
+          addr: best.address,
+          w: best.suggested_width,
+          h: best.suggested_height,
+        });
       } else {
-        sniffNotice.value = '未从符号表中识别到包含 lcd/disp/framebuffer 的大块内存变量，请手动输入显存基地址。';
+        sniffNotice.value = t('lcd_sniff_none');
       }
     }
   } catch (e: any) {
-    sniffNotice.value = `扫描显存符号异常: ${e}`;
+    sniffNotice.value = t('lcd_sniff_err', { err: String(e) });
   } finally {
     isSniffing.value = false;
   }
@@ -157,9 +162,9 @@ onUnmounted(() => {
         @click="handleSniffFromFirmware"
         :disabled="isSniffing"
         class="flex items-center gap-1 px-2 py-1 bg-zinc-900 hover:bg-zinc-800 text-purple-300 border border-purple-800/60 rounded text-xs transition-colors shrink-0"
-        title="导入工程编译生成的 .axf / .elf 文件，自动嗅探 LCD 显存变量并填充基地址"
+        :title="t('lcd_sniff_btn_title')"
       >
-        <span>{{ isSniffing ? '嗅探中...' : '🔍 嗅探 ELF 显存变量' }}</span>
+        <span>{{ isSniffing ? t('lcd_sniff_busy') : t('lcd_sniff_btn') }}</span>
       </button>
 
       <!-- Parameters Config -->

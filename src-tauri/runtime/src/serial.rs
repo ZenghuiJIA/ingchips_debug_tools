@@ -8,9 +8,94 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 pub type Observer = Arc<dyn Fn(&[u8], f64) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SerialConfigSnapshot {
+    pub baudrate: u32,
+    pub data_bits: u8,
+    pub stop_bits: u8,
+    pub parity: String,
+    pub dtr: bool,
+    pub rts: bool,
+}
+
+fn validate_baudrate(baud: u32) -> Result<u32, String> {
+    if baud < 300 || baud > 4_000_000 {
+        return Err("Invalid serial baudrate (expected 300..=4000000)".into());
+    }
+    Ok(baud)
+}
+
+fn parse_data_bits(val: u64) -> Result<(u8, serialport::DataBits), String> {
+    match val {
+        5 => Ok((5, serialport::DataBits::Five)),
+        6 => Ok((6, serialport::DataBits::Six)),
+        7 => Ok((7, serialport::DataBits::Seven)),
+        8 => Ok((8, serialport::DataBits::Eight)),
+        _ => Err("data_bits must be 5..8".into()),
+    }
+}
+
+fn parse_parity(val: &str) -> Result<(String, serialport::Parity), String> {
+    match val.trim().to_uppercase().as_str() {
+        "N" | "NONE" => Ok(("N".into(), serialport::Parity::None)),
+        "E" | "EVEN" => Ok(("E".into(), serialport::Parity::Even)),
+        "O" | "ODD" => Ok(("O".into(), serialport::Parity::Odd)),
+        _ => Err("Native serial parity supports N/E/O; mark/space unsupported".into()),
+    }
+}
+
+fn parse_stop_bits(val: f64) -> Result<(u8, serialport::StopBits), String> {
+    if val == 1.0 {
+        Ok((1, serialport::StopBits::One))
+    } else if val == 2.0 {
+        Ok((2, serialport::StopBits::Two))
+    } else {
+        Err("Native serial stop_bits supports 1/2".into())
+    }
+}
+
+pub struct ValidatedSerialReconfigure {
+    pub baudrate: Option<u32>,
+    pub data_bits: Option<(u8, serialport::DataBits)>,
+    pub stop_bits: Option<(u8, serialport::StopBits)>,
+    pub parity: Option<(String, serialport::Parity)>,
+}
+
+impl ValidatedSerialReconfigure {
+    pub fn parse(
+        baudrate: Option<u32>,
+        data_bits: Option<u64>,
+        stop_bits: Option<f64>,
+        parity: Option<&str>,
+    ) -> Result<Self, String> {
+        if baudrate.is_none() && data_bits.is_none() && stop_bits.is_none() && parity.is_none() {
+            return Err("At least one parameter (baudrate, data_bits, stop_bits, parity) is required".into());
+        }
+        Ok(Self {
+            baudrate: match baudrate {
+                Some(b) => Some(validate_baudrate(b)?),
+                None => None,
+            },
+            data_bits: match data_bits {
+                Some(bits) => Some(parse_data_bits(bits)?),
+                None => None,
+            },
+            stop_bits: match stop_bits {
+                Some(stop) => Some(parse_stop_bits(stop)?),
+                None => None,
+            },
+            parity: match parity {
+                Some(p) => Some(parse_parity(p)?),
+                None => None,
+            },
+        })
+    }
+}
+
 pub struct SerialSession {
     pub port_name: String,
-    pub baudrate: u32,
+    config: Mutex<SerialConfigSnapshot>,
     pub capture: Arc<Mutex<Capture>>,
     pub journal: Arc<Mutex<Journal>>,
     pub running: Arc<AtomicBool>,
@@ -28,32 +113,15 @@ impl SerialSession {
         observer: Option<Observer>,
         options: &serde_json::Value,
     ) -> Result<Arc<Self>, String> {
-        if port.is_empty() || baud < 300 || baud > 4_000_000 {
+        if port.is_empty() {
             return Err("Invalid serial configuration".into());
         }
-        let bits = match options["data_bits"].as_u64().unwrap_or(8) {
-            5 => serialport::DataBits::Five,
-            6 => serialport::DataBits::Six,
-            7 => serialport::DataBits::Seven,
-            8 => serialport::DataBits::Eight,
-            _ => return Err("data_bits must be 5..8".into()),
-        };
-        let parity = match options["parity"]
-            .as_str()
-            .unwrap_or("N")
-            .to_uppercase()
-            .as_str()
-        {
-            "N" => serialport::Parity::None,
-            "E" => serialport::Parity::Even,
-            "O" => serialport::Parity::Odd,
-            _ => return Err("Native serial parity supports N/E/O; mark/space unsupported".into()),
-        };
-        let stop = match options["stop_bits"].as_f64().unwrap_or(1.) {
-            1. => serialport::StopBits::One,
-            2. => serialport::StopBits::Two,
-            _ => return Err("Native serial stop_bits supports 1/2".into()),
-        };
+        validate_baudrate(baud).map_err(|_| "Invalid serial configuration".to_string())?;
+        let (data_bits_num, bits) = parse_data_bits(options["data_bits"].as_u64().unwrap_or(8))?;
+        let (parity_str, parity) = parse_parity(options["parity"].as_str().unwrap_or("N"))?;
+        let (stop_bits_num, stop) = parse_stop_bits(options["stop_bits"].as_f64().unwrap_or(1.))?;
+        let initial_dtr = options["initial_dtr"].as_bool().unwrap_or(false);
+        let initial_rts = options["initial_rts"].as_bool().unwrap_or(false);
         let mut writer = serialport::new(port, baud)
             .data_bits(bits)
             .parity(parity)
@@ -62,10 +130,10 @@ impl SerialSession {
             .open()
             .map_err(|e| e.to_string())?;
         writer
-            .write_data_terminal_ready(options["initial_dtr"].as_bool().unwrap_or(false))
+            .write_data_terminal_ready(initial_dtr)
             .map_err(|e| e.to_string())?;
         writer
-            .write_request_to_send(options["initial_rts"].as_bool().unwrap_or(false))
+            .write_request_to_send(initial_rts)
             .map_err(|e| e.to_string())?;
         let mut reader = writer.try_clone().map_err(|e| e.to_string())?;
         let capture = Arc::new(Mutex::new(Capture::new(port)));
@@ -74,7 +142,14 @@ impl SerialSession {
         let started = Instant::now();
         let session = Arc::new(Self {
             port_name: port.into(),
-            baudrate: baud,
+            config: Mutex::new(SerialConfigSnapshot {
+                baudrate: baud,
+                data_bits: data_bits_num,
+                stop_bits: stop_bits_num,
+                parity: parity_str,
+                dtr: initial_dtr,
+                rts: initial_rts,
+            }),
             capture: capture.clone(),
             journal: journal.clone(),
             running: running.clone(),
@@ -139,19 +214,55 @@ impl SerialSession {
             }
         }
     }
+    pub fn baudrate(&self) -> u32 {
+        self.config.lock().unwrap().baudrate
+    }
+    pub fn config_snapshot(&self) -> SerialConfigSnapshot {
+        self.config.lock().unwrap().clone()
+    }
+    pub fn reconfigure(
+        &self,
+        baudrate: Option<u32>,
+        data_bits: Option<u64>,
+        stop_bits: Option<f64>,
+        parity: Option<&str>,
+    ) -> Result<SerialConfigSnapshot, String> {
+        let parsed = ValidatedSerialReconfigure::parse(baudrate, data_bits, stop_bits, parity)?;
+        if !self.running.load(Ordering::SeqCst) {
+            return Err("Serial disconnected".into());
+        }
+        let mut port = self.writer.lock().unwrap();
+        if let Some(b) = parsed.baudrate {
+            port.set_baud_rate(b).map_err(|e| e.to_string())?;
+            self.config.lock().unwrap().baudrate = b;
+        }
+        if let Some((num, db)) = parsed.data_bits {
+            port.set_data_bits(db).map_err(|e| e.to_string())?;
+            self.config.lock().unwrap().data_bits = num;
+        }
+        if let Some((sym, par)) = parsed.parity {
+            port.set_parity(par).map_err(|e| e.to_string())?;
+            self.config.lock().unwrap().parity = sym;
+        }
+        if let Some((num, sb)) = parsed.stop_bits {
+            port.set_stop_bits(sb).map_err(|e| e.to_string())?;
+            self.config.lock().unwrap().stop_bits = num;
+        }
+        Ok(self.config.lock().unwrap().clone())
+    }
     pub fn set_dtr(&self, level: bool) -> Result<(), String> {
-        self.writer
-            .lock()
-            .unwrap()
-            .write_data_terminal_ready(level)
-            .map_err(|e| e.to_string())
+        let mut port = self.writer.lock().unwrap();
+        port.write_data_terminal_ready(level)
+            .map_err(|e| e.to_string())?;
+        self.config.lock().unwrap().dtr = level;
+        Ok(())
     }
     pub fn set_rts(&self, level: bool) -> Result<(), String> {
-        self.writer
-            .lock()
-            .unwrap()
-            .write_request_to_send(level)
-            .map_err(|e| e.to_string())
+        let mut port = self.writer.lock().unwrap();
+        port.write_request_to_send(level)
+            .map_err(|e| e.to_string())?;
+        self.config.lock().unwrap().rts = level;
+        Ok(())
     }
     pub fn close(&self) -> Result<(), String> {
         self.running.store(false, Ordering::SeqCst);
@@ -267,5 +378,19 @@ mod tests {
         let err = write_all_abortable(&mut writer, &payload, &running, Duration::from_secs(2)).unwrap_err();
         assert_eq!(err.0, 0);
         assert!(err.1.contains("aborted"));
+    }
+
+    #[test]
+    fn serial_reconfigure_validation_rejects_invalid_options() {
+        assert!(ValidatedSerialReconfigure::parse(None, None, None, None).is_err());
+        assert!(ValidatedSerialReconfigure::parse(Some(100), None, None, None).is_err());
+        assert!(ValidatedSerialReconfigure::parse(Some(115200), Some(9), None, None).is_err());
+        assert!(ValidatedSerialReconfigure::parse(Some(115200), None, Some(1.5), None).is_err());
+        assert!(ValidatedSerialReconfigure::parse(Some(115200), None, None, Some("M")).is_err());
+        let ok = ValidatedSerialReconfigure::parse(Some(921600), Some(8), Some(1.0), Some("even")).unwrap();
+        assert_eq!(ok.baudrate, Some(921600));
+        assert_eq!(ok.data_bits.unwrap().0, 8);
+        assert_eq!(ok.stop_bits.unwrap().0, 1);
+        assert_eq!(ok.parity.unwrap().0, "E");
     }
 }

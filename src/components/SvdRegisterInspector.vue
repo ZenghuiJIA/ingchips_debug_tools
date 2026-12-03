@@ -302,7 +302,7 @@ async function confirmWriteRegister() {
     } else {
       val = parseInt(raw, 10);
     }
-    if (!Number.isSafeInteger(val) || val < 0 || val >= 2 ** editingRegister.value.size) throw new Error('数值超出寄存器宽度');
+    if (!Number.isSafeInteger(val) || val < 0 || val >= 2 ** editingRegister.value.size) throw new Error(t('svd_err_reg_width'));
   } catch (e: any) {
     setStatus(e.message, 'error');
     isSubmittingReg.value = false;
@@ -371,7 +371,7 @@ async function submitWriteField(reg: SvdRegister, field: SvdField, directVal?: n
 
   isSubmittingField.value = true;
   try {
-    if (!Number.isSafeInteger(val) || val < 0 || val >= 2 ** field.bit_width) throw new Error('数值超出位域宽度');
+    if (!Number.isSafeInteger(val) || val < 0 || val >= 2 ** field.bit_width) throw new Error(t('svd_err_field_width'));
     const res: any = await safeInvoke('svd_write_field', {
       address: reg.address,
       bitOffset: field.bit_offset,
@@ -800,7 +800,7 @@ onMounted(() => {
                             @click="toggleBitField(reg, field)"
                             class="px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition"
                             :class="field.value === 1 ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'"
-                            :title="t('svd_tip_toggle_bit', { val: field.value ?? 0, default: `快速切换位状态 (当前为 ${field.value ?? 0})` })"
+                            :title="t('svd_tip_toggle_bit', { val: field.value ?? 0 })"
                           >
                             {{ field.value === 1 ? t('svd_bit_on') : t('svd_bit_off') }}
                           </button>

@@ -930,7 +930,7 @@
     },
     {
       "name": "reset_serial",
-      "description": "请求串口 RTS/DTR 复位；桌面 UI 持有串口时返回 resource_busy，不会抢占",
+      "description": "请求串口 RTS/DTR 复位；在桌面协作模式下安全复用桌面已打开会话并同步引脚状态，若 UI 已开启只读保护锁则返回 resource_busy",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -949,8 +949,58 @@
       }
     },
     {
+      "name": "set_serial_lines",
+      "description": "控制共享串口或独立串口的 DTR / RTS 信号线电平，并实时同步回桌面 UI 按钮状态",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "port_name": {
+            "type": "string",
+            "description": "目标串口号 (单串口或桌面已连接时可选)"
+          },
+          "dtr": {
+            "type": "boolean",
+            "description": "目标 DTR 电平 (true=拉高/置位, false=释放)"
+          },
+          "rts": {
+            "type": "boolean",
+            "description": "目标 RTS 电平 (true=拉高/置位, false=释放)"
+          }
+        }
+      }
+    },
+    {
+      "name": "reconfigure_serial",
+      "description": "在不关闭串口、不断开 UI 标签页的情况下实时调整当前串口的波特率、数据位、停止位和校验位",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "port_name": {
+            "type": "string",
+            "description": "目标串口号 (单串口或桌面已连接时可选)"
+          },
+          "baudrate": {
+            "type": "integer",
+            "description": "新波特率 (300..4000000)"
+          },
+          "data_bits": {
+            "type": "integer",
+            "description": "数据位 (5, 6, 7, 8)"
+          },
+          "stop_bits": {
+            "type": "number",
+            "description": "停止位 (1, 2)"
+          },
+          "parity": {
+            "type": "string",
+            "description": "校验位 ('N', 'E', 'O')"
+          }
+        }
+      }
+    },
+    {
       "name": "list_serial_ports",
-      "description": "列出系统当前所有可用的物理与虚拟串口设备及其打开状态和默认/活跃标识",
+      "description": "列出系统当前所有可用的物理与虚拟串口设备及其打开状态、协同桥接权限和默认/活跃标识",
       "inputSchema": {
         "type": "object",
         "properties": {}
@@ -958,7 +1008,7 @@
     },
     {
       "name": "open_serial_port",
-      "description": "打开指定的串口进行通信（支持波特率、数据位、停止位、校验位配置，支持多串口并行会话）",
+      "description": "打开指定串口，或以共享协同/只读观测模式挂载桌面 UI 已打开的串口（支持波特率、数据位、停止位、校验位配置）",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -995,10 +1045,11 @@
             "type": "string",
             "enum": [
               "observe",
-              "control"
+              "control",
+              "shared"
             ],
             "default": "observe",
-            "description": "observe 只共享现有 UI 会话；control 仅适用于无 UI bridge 的独立 daemon"
+            "description": "observe 只读共享现有 UI 会话；control/shared 与桌面共享读写及引脚控制（仅当 UI 锁为只读时返回 resource_busy）"
           }
         },
         "required": [
@@ -1008,20 +1059,20 @@
     },
     {
       "name": "close_serial_port",
-      "description": "关闭指定串口释放系统句柄。若系统当前仅打开了一个串口，可不传 port_name 自动关闭该串口",
+      "description": "关闭 MCP 独立打开的串口；若端口由桌面 UI 持有，则仅从 MCP 侧分离而保持 UI 连接不中断",
       "inputSchema": {
         "type": "object",
         "properties": {
           "port_name": {
             "type": "string",
-            "description": "要关闭的串口端口号（如 COM3，单串口时可选）"
+            "description": "要关闭或分离的串口端口号（如 COM3，单串口时可选）"
           }
         }
       }
     },
     {
       "name": "send_serial_data",
-      "description": "向串口发送数据（支持文本字符串与 HEX 十六进制字节串）。若系统仅打开一个串口，无需指定 port_name 自动智能发送；若打开多个串口支持指定 port_name 或默认使用最近活跃串口",
+      "description": "向串口发送数据（支持文本或 HEX；若桌面 UI 已打开且允许协同控制，则直接通过桌面桥接发送并实时回显到 UI 日志）",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1051,7 +1102,7 @@
     },
     {
       "name": "read_serial_data",
-      "description": "从串口接收缓存区读取最新数据。若系统仅打开一个串口，无需指定 port_name 自动智能读取；若打开多个串口支持指定 port_name",
+      "description": "从串口共享环形捕获缓冲读取最新数据；支持文本/HEX 格式及可选同步返回 TX 记录与结构化事件",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1077,6 +1128,11 @@
           "clear_buffer": {
             "type": "boolean",
             "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 false)",
+            "default": false
+          },
+          "include_tx": {
+            "type": "boolean",
+            "description": "是否在返回数据与事件列表中同时包含 TX 发送记录 (默认 false，仅读 RX)",
             "default": false
           }
         }

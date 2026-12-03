@@ -32,37 +32,17 @@
           <label class="block font-medium text-zinc-300">{{ t('settings_language') }}</label>
           <div class="grid grid-cols-3 gap-2">
             <button
+              v-for="loc in LOCALE_DISPLAY_ORDER"
+              :key="loc.code"
               type="button"
-              @click="changeLocale('zh')"
+              @click="changeLocale(loc.code)"
               class="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg border text-xs font-medium transition-all"
-              :class="currentLocale === 'zh'
+              :class="currentLocale === loc.code
                 ? 'bg-blue-600/20 border-blue-500 text-blue-300'
                 : 'bg-zinc-800/50 border-zinc-700/60 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'"
             >
-              <span>🇨🇳</span>
-              <span>简体中文</span>
-            </button>
-            <button
-              type="button"
-              @click="changeLocale('zh-TW')"
-              class="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg border text-xs font-medium transition-all"
-              :class="currentLocale === 'zh-TW'
-                ? 'bg-blue-600/20 border-blue-500 text-blue-300'
-                : 'bg-zinc-800/50 border-zinc-700/60 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'"
-            >
-              <span>🇭🇰</span>
-              <span>繁體中文</span>
-            </button>
-            <button
-              type="button"
-              @click="changeLocale('en')"
-              class="flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg border text-xs font-medium transition-all"
-              :class="currentLocale === 'en'
-                ? 'bg-blue-600/20 border-blue-500 text-blue-300'
-                : 'bg-zinc-800/50 border-zinc-700/60 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200'"
-            >
-              <span>🇺🇸</span>
-              <span>English</span>
+              <span>{{ loc.flag }}</span>
+              <span>{{ loc.nativeName }}</span>
             </button>
           </div>
         </div>
@@ -112,9 +92,9 @@
             >
               <!-- Triple color swatch strip -->
               <div class="flex items-center gap-1.5 w-full mb-2">
-                <div class="w-3.5 h-3.5 rounded-full border border-white/20 shadow-xs" :style="{ backgroundColor: preset.accentColor }" :title="t('settings_accent_color', { default: '强调色' })"></div>
-                <div class="w-3 h-3 rounded-md border border-white/10" :style="{ backgroundColor: preset.cardColor }" :title="t('settings_card_color', { default: '卡片色' })"></div>
-                <div class="w-3 h-3 rounded-md border border-white/10" :style="{ backgroundColor: preset.bgColor }" :title="t('settings_bg_color', { default: '背景色' })"></div>
+                <div class="w-3.5 h-3.5 rounded-full border border-white/20 shadow-xs" :style="{ backgroundColor: preset.accentColor }" :title="t('settings_accent_color')"></div>
+                <div class="w-3 h-3 rounded-md border border-white/10" :style="{ backgroundColor: preset.cardColor }" :title="t('settings_card_color')"></div>
+                <div class="w-3 h-3 rounded-md border border-white/10" :style="{ backgroundColor: preset.bgColor }" :title="t('settings_bg_color')"></div>
                 <span class="ml-auto text-[9.5px] px-1 py-0.2 rounded font-mono font-medium" :class="preset.mode === 'dark' ? 'bg-zinc-900 text-zinc-400' : 'bg-zinc-200 text-zinc-700'">
                   {{ preset.mode === 'dark' ? 'DARK' : 'LIGHT' }}
                 </span>
@@ -135,7 +115,7 @@
               class="w-full bg-zinc-950/70 border border-zinc-700 rounded-lg px-3 py-2 text-zinc-200 text-xs focus:outline-none focus:border-blue-500 transition-colors cursor-pointer appearance-none"
             >
               <option v-for="font in fontPresets" :key="font.id" :value="font.id">
-                {{ font.label }}
+                {{ t(font.labelKey) }}
               </option>
             </select>
             <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-zinc-400">
@@ -204,7 +184,14 @@ import {
   type ThemeId,
   type ThemeMode
 } from '../utils/themeManager';
-import { currentLocale, setLocale, t, type LocaleType } from '../utils/i18n';
+import {
+  LOCALE_DISPLAY_ORDER,
+  currentLocale,
+  detectSystemLocale,
+  setLocale,
+  t,
+  type LocaleType,
+} from '../utils/i18n';
 
 defineProps<{
   isOpen: boolean;
@@ -256,6 +243,6 @@ function resetDefaults() {
   applyTheme('dark-slate');
   applyFontFamily('default');
   applyFontSize(13);
-  setLocale('zh');
+  setLocale(detectSystemLocale());
 }
 </script>

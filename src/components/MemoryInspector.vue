@@ -111,7 +111,7 @@ async function handleReadMemory() {
       probeId: selectedProbeId.value || null,
       frequency: swdFrequencyHz.value || 4000000,
     };
-    if (!target.probeId) throw new Error('请明确选择探针后读取内存');
+    if (!target.probeId) throw new Error(t('mem_err_need_probe'));
     const res: any = await safeInvoke('pyocd_read_memory', {
       address: `0x${target.address.toString(16)}`,
       count: Number(byteCount.value) || 256,
@@ -247,9 +247,9 @@ async function commitEditChunk() {
   try {
     const target = snapshot.value && { ...snapshot.value };
     if (!target || target.address !== parseHexUint(addressInput.value) || target.probeId !== (selectedProbeId.value || null)) {
-      throw new Error('地址或探针已改变，请重新读取内存后编辑');
+      throw new Error(t('mem_err_target_changed'));
     }
-    if (startIdx + size > memoryBytes.value.length) throw new Error('写入超出快照范围');
+    if (startIdx + size > memoryBytes.value.length) throw new Error(t('mem_err_write_bounds'));
     // Parse Little-Endian: rawHex has MSB first, so chunk[0] is the last 2 hex chars
     for (let i = 0; i < size; i++) {
       const hexByte = rawHex.slice((size - 1 - i) * 2, (size - i) * 2);
@@ -660,10 +660,10 @@ function isChunkChanged(startIdx: number, size: number): boolean {
           @click="isDiffMode = !isDiffMode"
           class="px-2.5 py-1 rounded text-xs flex items-center gap-1.5 transition-colors border font-semibold"
           :class="isDiffMode ? 'bg-amber-600 hover:bg-amber-500 text-zinc-950 border-amber-500' : 'bg-zinc-800 hover:bg-zinc-700 text-amber-300 border-amber-800/80'"
-          title="切换至双栏内存转储差异对比视图"
+          :title="t('mem_diff_btn_title')"
         >
           <Layers class="w-3.5 h-3.5" />
-          <span>{{ isDiffMode ? '退出 Diff 视图' : '内存差异 Diff' }}</span>
+          <span>{{ isDiffMode ? t('mem_diff_exit') : t('mem_diff_enter') }}</span>
         </button>
       </div>
     </div>

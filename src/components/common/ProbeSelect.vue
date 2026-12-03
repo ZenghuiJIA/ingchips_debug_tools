@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue';
 import { RefreshCw } from '@lucide/vue';
 import { safeInvoke } from '../../utils/ipc';
+import { t } from '../../utils/i18n';
 
 
 export interface DebugProbeItem {
@@ -78,10 +79,10 @@ onMounted(() => {
       @change="(e: any) => handleSelectChange(e.target.value)"
       class="bg-transparent text-xs text-zinc-300 font-mono outline-none cursor-pointer truncate disabled:opacity-50"
       :style="{ maxWidth }"
-      title="选择调试探针 (DAPLink / J-Link)"
+      :title="t('probe_select_title')"
     >
       <option value="" class="bg-zinc-900 text-zinc-300">
-        {{ probes.length === 0 ? '未检测到调试设备' : '默认调试器 (自动识别)' }}
+        {{ probes.length === 0 ? t('probe_none_detected') : t('probe_default_auto') }}
       </option>
       <option
         v-for="p in probes"
@@ -96,7 +97,7 @@ onMounted(() => {
       @click="scanProbes"
       :disabled="isScanning || disabled"
       class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200 transition-colors disabled:opacity-50"
-      title="刷新调试设备"
+      :title="t('probe_refresh_title')"
     >
       <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': isScanning }" />
     </button>

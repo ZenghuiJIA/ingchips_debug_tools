@@ -6,6 +6,7 @@ import ProbeSelect from './common/ProbeSelect.vue';
 import SwdClockSelect from './common/SwdClockSelect.vue';
 import CpuFreqSelect from './common/CpuFreqSelect.vue';
 import EmbeddedDebugPanel from './EmbeddedDebugPanel.vue';
+import { t } from '../utils/i18n';
 
 import {
   Play,
@@ -53,20 +54,20 @@ const parseStatusMsg = ref<string>('');
 async function handlePickSymbolFile() {
   try {
     const file: string | null = await safeInvoke('pick_firmware_file', {
-      title: '导入目标固件符号文件 (.axf / .elf / 任意ELF二进制)'
+      title: t('prof_pick_elf_title')
     });
     if (file) {
       symbolFilePath.value = file;
       await parseSymbolsFromFile(file);
     }
   } catch (err) {
-    parseStatusMsg.value = `选择文件失败: ${err}`;
+    parseStatusMsg.value = t('prof_err_pick_file', { err: String(err) });
   }
 }
 
 async function parseSymbolsFromFile(path: string) {
   isParsingSymbols.value = true;
-  parseStatusMsg.value = '正在解析 ELF / AXF 符号表函数...';
+  parseStatusMsg.value = t('prof_status_parsing');
   try {
     const res: any = await safeInvoke('parse_firmware_functions', {
       filePath: path,
@@ -101,12 +102,12 @@ async function parseSymbolsFromFile(path: string) {
           histogram: []
         };
       });
-      parseStatusMsg.value = `成功解析导入 ${res.functions.length} 个函数符号 (${path.split(/[\/\\]/).pop()})`;
+      parseStatusMsg.value = t('prof_status_parsed', { count: res.functions.length, name: path.split(/[\/\\]/).pop() || '' });
     } else {
-      parseStatusMsg.value = '未从该文件中解析出函数符号，请确认是否包含调试符号表。';
+      parseStatusMsg.value = t('prof_status_no_syms');
     }
   } catch (err: any) {
-    parseStatusMsg.value = `解析符号失败: ${err}`;
+    parseStatusMsg.value = t('prof_err_parse', { err: String(err) });
   } finally {
     isParsingSymbols.value = false;
   }
@@ -245,7 +246,7 @@ function analyzeSamplesBuffer() {
   const top = Object.values(stats).sort((a, b) => b.count - a.count)[0];
   if (maxConsecutive >= 25 || (top && top.percent >= 80)) {
     isLoopDetected.value = true;
-    loopWarningMsg.value = `检测到高频自旋/死循环特征！函数 [${top?.name || 'Unknown'}] 占用了高达 ${top?.percent || 0}% 的执行时间 (PC: ${top?.addr})`;
+    loopWarningMsg.value = t('prof_warn_loop', { name: top?.name || 'Unknown', percent: top?.percent || 0, addr: top?.addr || '' });
   } else {
     isLoopDetected.value = false;
   }
@@ -301,10 +302,10 @@ async function runBurstSampling() {
       rawPcTraceList.value = items;
       analyzeSamplesBuffer();
     } else {
-      pcSamplingError.value = res?.message || '采样 PC 失败，请检查探针连接';
+      pcSamplingError.value = res?.message || t('prof_err_pc_fail');
     }
   } catch (err: any) {
-    pcSamplingError.value = `执行 PC 抓取失败: ${err}`;
+    pcSamplingError.value = t('prof_err_pc_exec', { err: String(err) });
   } finally {
     isSamplingPc.value = false;
   }
@@ -331,7 +332,7 @@ async function handleChooseDiskTraceFile() {
       diskWriteError.value = '';
     }
   } catch (err: any) {
-    diskWriteError.value = `选择路径失败: ${err}`;
+    diskWriteError.value = t('prof_err_choose_path', { err: String(err) });
   }
 }
 
@@ -344,7 +345,7 @@ async function handleLoadOfflineTraceFile() {
     // 读取二进制文件并反序列化
     const rawBytes: any = await safeInvoke('read_local_binary_file', { filePath: chosen });
     if (!rawBytes || !rawBytes.length) {
-      pcSamplingError.value = 'Trace 文件为空或无法读取';
+      pcSamplingError.value = t('prof_err_trace_empty');
       return;
     }
 
@@ -383,10 +384,10 @@ async function handleLoadOfflineTraceFile() {
       replayFileName.value = chosen.split(/[\/\\]/).pop() || chosen;
       analyzeSamplesBuffer();
     } else {
-      pcSamplingError.value = '文件非有效的 .hiltrace 格式';
+      pcSamplingError.value = t('prof_err_trace_magic');
     }
   } catch (err: any) {
-    pcSamplingError.value = `加载离线 Trace 失败: ${err}`;
+    pcSamplingError.value = t('prof_err_trace_load', { err: String(err) });
   }
 }
 
@@ -457,7 +458,7 @@ async function fetchContinuousBatch() {
             diskWrittenBytes.value = newLen;
           }
         } catch (wErr: any) {
-          diskWriteError.value = `流式写盘失败: ${wErr}`;
+          diskWriteError.value = t('prof_err_disk_write', { err: String(wErr) });
         }
       }
 
@@ -474,7 +475,7 @@ async function fetchContinuousBatch() {
       // 异常现场自动冻结触发器 (HardFault / Exception / Crash)
       if (isAutoFreezeOnException.value && res.exception_detected) {
         isLoopDetected.value = true;
-        loopWarningMsg.value = `⚡ 自动抓取到异常现场！${res.exception_desc || '系统进入 HardFault/异常中断'}。现场已自动冻结！`;
+        loopWarningMsg.value = t('prof_warn_exception_freeze', { desc: res.exception_desc || t('prof_default_exc_desc') });
         // 自动停止采样并冻结分析现场
         toggleContinuousSampling();
         return;
@@ -483,7 +484,7 @@ async function fetchContinuousBatch() {
       pcSamplingError.value = res.message;
     }
   } catch (err: any) {
-    pcSamplingError.value = `连续采集异常: ${err}`;
+    pcSamplingError.value = t('prof_err_cont_fail', { err: String(err) });
     isContinuousRunning.value = false;
     if (continuousTimer) clearInterval(continuousTimer);
     continuousTimer = null;
@@ -539,7 +540,7 @@ async function toggleContinuousSampling() {
         });
         diskWrittenBytes.value = 16;
       } catch (err: any) {
-        diskWriteError.value = `创建 Trace 文件失败: ${err}`;
+        diskWriteError.value = t('prof_err_create_trace', { err: String(err) });
       }
     }
 
@@ -571,7 +572,7 @@ let timer: any = null;
 
 // Start / Stop Hardware DWT Profiling
 async function toggleProfiling() {
-  parseStatusMsg.value = '尚未接入函数入口/出口追踪，不能测量函数耗时与调用次数。请使用 PC 采样查看统计分布。';
+  parseStatusMsg.value = t('prof_msg_no_dwt_entry');
 }
 
 function resetStatistics() {
@@ -589,7 +590,7 @@ onDeactivated(() => {
   }
   if (isContinuousRunning.value) {
     isContinuousRunning.value = false;
-    parseStatusMsg.value = '已切离页面，自动暂停持续 SWD PC 采样以释放探针';
+    parseStatusMsg.value = t('prof_msg_paused_on_leave');
   }
 });
 
@@ -604,15 +605,15 @@ onUnmounted(() => {
   <div class="h-full flex flex-col bg-zinc-950 text-zinc-100 font-sans select-none overflow-hidden">
     <!-- Header Controls Toolbar -->
     <div class="bg-zinc-900 border-b border-zinc-800 p-3 flex items-center justify-between gap-3 shrink-0">
-      <button @click="embeddedDebugOpen = true" class="px-2 py-1 bg-sky-900 rounded text-xs">嵌入式离线分析</button>
+      <button @click="embeddedDebugOpen = true" class="px-2 py-1 bg-sky-900 rounded text-xs">{{ t('ca_btn_embedded') }}</button>
       <div class="flex items-center gap-2.5">
         <div class="p-1.5 rounded bg-amber-950/60 border border-amber-800/40 text-amber-400">
           <Activity class="w-4 h-4" />
         </div>
         <div>
-          <span class="font-bold text-xs text-zinc-100 font-sans">MCU 实时性能与耗时统计分析器 (DWT Runtime Profiler)</span>
+          <span class="font-bold text-xs text-zinc-100 font-sans">{{ t('prof_title') }}</span>
           <p class="text-[10.5px] text-zinc-400 font-sans">
-            PC 统计采样需要目标支持 DWT_PCSR；函数耗时、调用次数和 CPU 负载采集尚未接入。
+            {{ t('prof_subtitle') }}
           </p>
         </div>
       </div>
@@ -635,16 +636,16 @@ onUnmounted(() => {
             @click="handlePickSymbolFile"
             :disabled="isParsingSymbols"
             class="flex items-center gap-1 px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 text-purple-300 border border-purple-800/60 rounded text-xs transition-colors"
-            title="导入工程编译生成的 .axf / .elf 文件以提取真实函数符号表"
+            :title="t('prof_btn_import_title')"
           >
             <FolderOpen class="w-3.5 h-3.5 text-purple-400" />
-            <span>{{ isParsingSymbols ? '解析中...' : '导入固件符号 (.axf/.elf)' }}</span>
+            <span>{{ isParsingSymbols ? t('prof_btn_parsing') : t('prof_btn_import') }}</span>
           </button>
         </div>
 
         <!-- Alert Threshold -->
         <div class="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs font-mono">
-          <span class="text-zinc-500">超时告警:</span>
+          <span class="text-zinc-500">{{ t('prof_threshold_label') }}</span>
           <input
             type="number"
             v-model.number="alertThresholdUs"
@@ -657,18 +658,18 @@ onUnmounted(() => {
           @click="resetStatistics"
           class="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 rounded text-xs transition-colors"
         >
-          重置统计
+          {{ t('prof_btn_reset_stats') }}
         </button>
 
         <button
           @click="toggleProfiling"
           :disabled="true"
-          title="尚未接入函数入口/出口追踪"
+          :title="t('prof_btn_fn_unavail')"
           class="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold shadow-sm transition-all"
           :class="isProfiling ? 'bg-rose-600 hover:bg-rose-500 text-zinc-100 animate-pulse' : 'bg-emerald-600 hover:bg-emerald-500 text-zinc-950'"
         >
           <component :is="isProfiling ? Square : Play" class="w-3.5 h-3.5 fill-current" />
-          <span>函数耗时采集未接入</span>
+          <span>{{ t('prof_btn_fn_unavail') }}</span>
         </button>
       </div>
     </div>
@@ -688,31 +689,31 @@ onUnmounted(() => {
     <!-- Live Performance Dashboard Cards -->
     <div class="bg-zinc-900/40 border-b border-zinc-800 p-3 grid grid-cols-4 gap-3 shrink-0">
       <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-        <div class="text-[11px] text-zinc-400">综合 CPU 负载率（未接入）</div>
+        <div class="text-[11px] text-zinc-400">{{ t('prof_card_cpu_load') }}</div>
         <div class="text-xl font-bold font-mono text-emerald-400 mt-1 flex items-baseline gap-2">
-          <span>未测量</span>
-          <span class="text-[10px] text-zinc-500 font-normal">基于 {{ cpuFreqMhz }}MHz</span>
+          <span>{{ t('prof_not_measured') }}</span>
+          <span class="text-[10px] text-zinc-500 font-normal">{{ t('prof_based_on_mhz', { mhz: cpuFreqMhz }) }}</span>
         </div>
       </div>
 
       <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-        <div class="text-[11px] text-zinc-400">DWT 计数器分辨率</div>
+        <div class="text-[11px] text-zinc-400">{{ t('prof_card_dwt_res') }}</div>
         <div class="text-xl font-bold font-mono text-cyan-400 mt-1">
           {{ (1000 / cpuFreqMhz).toFixed(1) }} ns
         </div>
       </div>
 
       <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-        <div class="text-[11px] text-zinc-400">当前活跃跟踪函数</div>
+        <div class="text-[11px] text-zinc-400">{{ t('prof_card_active_fns') }}</div>
         <div class="text-xl font-bold font-mono text-amber-400 mt-1">
-          {{ functionsList.length }} 个符号
+          {{ t('prof_symbols_count', { count: functionsList.length }) }}
         </div>
       </div>
 
       <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-        <div class="text-[11px] text-zinc-400">超限抖动事件 (Jitter)</div>
+        <div class="text-[11px] text-zinc-400">{{ t('prof_card_jitter') }}</div>
         <div class="text-xl font-bold font-mono text-rose-400 mt-1 flex items-baseline gap-1.5">
-          <span>未测量</span>
+          <span>{{ t('prof_not_measured') }}</span>
           <span class="text-[10px] text-zinc-500 font-normal">&gt;{{ alertThresholdUs }}µs</span>
         </div>
       </div>
@@ -727,7 +728,7 @@ onUnmounted(() => {
           :class="activeSubView === 'pc_trace' ? 'bg-amber-950 text-amber-300 border border-amber-800/80 shadow-xs' : 'text-zinc-400 hover:text-zinc-200'"
         >
           <Activity class="w-3.5 h-3.5 text-amber-400" />
-          <span>🚀 PC 指令流统计追踪 (Statistical PC Trace)</span>
+          <span>{{ t('prof_tab_pc_trace') }}</span>
         </button>
         <button
           @click="activeSubView = 'profiler'"
@@ -735,7 +736,7 @@ onUnmounted(() => {
           :class="activeSubView === 'profiler' ? 'bg-cyan-950 text-cyan-300 border border-cyan-800/80 shadow-xs' : 'text-zinc-400 hover:text-zinc-200'"
         >
           <Gauge class="w-3.5 h-3.5 text-cyan-400" />
-          <span>⏱️ DWT 周期耗时统计看板</span>
+          <span>{{ t('prof_tab_dwt') }}</span>
         </button>
       </div>
 
@@ -743,88 +744,87 @@ onUnmounted(() => {
       <div v-if="activeSubView === 'pc_trace'" class="flex items-center gap-2.5">
         <!-- Mode Switch: Burst vs Continuous -->
         <div class="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
-          <span class="text-zinc-500 text-[11px]">模式:</span>
+          <span class="text-zinc-500 text-[11px]">{{ t('prof_mode_label') }}</span>
           <select
             v-model="traceMode"
             :disabled="isContinuousRunning"
             class="bg-transparent text-amber-300 font-bold text-xs outline-none cursor-pointer"
-            title="选择单次突发抓取或连续长时间采样模式"
+            :title="t('prof_mode_title')"
           >
-            <option value="continuous">连续采样 (手动停止并分析)</option>
-            <option value="burst">单次突发 (Burst)</option>
+            <option value="continuous">{{ t('prof_mode_cont') }}</option>
+            <option value="burst">{{ t('prof_mode_burst') }}</option>
           </select>
         </div>
 
         <!-- Buffer Limit (Ring Buffer Size) -->
         <div v-if="traceMode === 'continuous'" class="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
-          <span class="text-zinc-500 text-[11px]" title="限制最大缓存点数以避免占用过大内存">环形缓冲上限:</span>
+          <span class="text-zinc-500 text-[11px]" :title="t('prof_ring_limit_title')">{{ t('prof_ring_limit_label') }}</span>
           <select
             :value="isCustomBufferLimit ? 'custom' : maxBufferLimit"
             @change="(e: any) => handleBufferLimitChange(e.target.value)"
             :disabled="isContinuousRunning"
             class="bg-transparent text-cyan-300 text-xs font-mono outline-none cursor-pointer"
           >
-            <option :value="2000">2,000 点 (~200KB)</option>
-            <option :value="5000">5,000 点 (~500KB)</option>
-            <option :value="10000">10,000 点 (~1MB)</option>
-            <option :value="30000">30,000 点 (~3MB)</option>
-            <option :value="50000">50,000 点 (~5MB)</option>
-            <option value="custom">自定义容量...</option>
+            <option :value="2000">{{ t('prof_pts_2k') }}</option>
+            <option :value="5000">{{ t('prof_pts_5k') }}</option>
+            <option :value="10000">{{ t('prof_pts_10k') }}</option>
+            <option :value="30000">{{ t('prof_pts_30k') }}</option>
+            <option :value="50000">{{ t('prof_pts_50k') }}</option>
+            <option value="custom">{{ t('prof_pts_custom') }}</option>
           </select>
           <input
             v-if="isCustomBufferLimit"
             v-model.number="customBufferInput"
             type="number"
             :disabled="isContinuousRunning"
-            placeholder="点数"
+            :placeholder="t('prof_pts_placeholder')"
             @keyup.enter="handleCustomBufferApply"
             @blur="handleCustomBufferApply"
             class="w-16 bg-zinc-900 border border-cyan-500/80 rounded px-1 text-cyan-300 font-bold text-xs outline-none text-center"
-            title="输入自定义最大点数上限 (100 ~ 200,000)"
+            :title="t('prof_pts_custom_title')"
           />
         </div>
 
         <!-- Trace Depth / Batch Size -->
         <div v-if="traceMode === 'burst'" class="flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5">
-          <span class="text-zinc-500 text-[11px]">采样深度:</span>
+          <span class="text-zinc-500 text-[11px]">{{ t('prof_depth_label') }}</span>
           <select
             v-model.number="traceDepth"
             class="bg-transparent text-zinc-200 font-mono outline-none text-xs"
           >
-            <option :value="100">100 点 (超快)</option>
-            <option :value="500">500 点 (均衡推荐)</option>
-            <option :value="1000">1000 点 (高精度)</option>
-            <option :value="2000">2000 点 (深度扫描)</option>
+            <option :value="100">{{ t('prof_depth_100') }}</option>
+            <option :value="500">{{ t('prof_depth_500') }}</option>
+            <option :value="1000">{{ t('prof_depth_1000') }}</option>
+            <option :value="2000">{{ t('prof_depth_2000') }}</option>
           </select>
         </div>
 
         <!-- Fast PC Only vs PC + Caller -->
-        <label class="flex items-center gap-1.5 text-zinc-300 cursor-pointer text-xs" title="勾选后同时抓取 LR 寄存器推导上级调用者；不勾选则只抓 PC，速度翻倍">
-          <input type="checkbox" v-model="traceCaller" disabled title="运行中不能通过核心寄存器读取可靠的 LR" class="accent-amber-500 rounded cursor-pointer" />
-          <span>捕获 LR 调用者</span>
+        <label class="flex items-center gap-1.5 text-zinc-300 cursor-pointer text-xs" :title="t('prof_lr_title')">
+          <input type="checkbox" v-model="traceCaller" disabled :title="t('prof_lr_title')" class="accent-amber-500 rounded cursor-pointer" />
+          <span>{{ t('prof_lr_label') }}</span>
         </label>
 
         <!-- Stream to Disk Toggle -->
         <div class="flex items-center gap-1.5 pl-1 border-l border-zinc-800">
-          <label class="flex items-center gap-1.5 text-xs cursor-pointer" :class="isDiskPersistenceEnabled ? 'text-amber-300 font-semibold' : 'text-zinc-400'" title="长时间挂机抓现场时，将海量 Trace 异步流式写入硬盘二进制文件 (.hiltrace)，避免爆内存">
+          <label class="flex items-center gap-1.5 text-xs cursor-pointer" :class="isDiskPersistenceEnabled ? 'text-amber-300 font-semibold' : 'text-zinc-400'" :title="t('prof_disk_title')">
             <input type="checkbox" v-model="isDiskPersistenceEnabled" :disabled="isContinuousRunning" class="accent-amber-500 rounded cursor-pointer" />
-            <span>💾 流式落盘</span>
+            <span>{{ t('prof_disk_label') }}</span>
           </label>
           <button
             v-if="isDiskPersistenceEnabled"
             @click="handleChooseDiskTraceFile"
             :disabled="isContinuousRunning"
             class="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 text-[11px]"
-            title="选择持久化保存路径"
           >
-            {{ diskTraceFilePath ? '已设路径' : '指定文件...' }}
+            {{ diskTraceFilePath ? t('prof_disk_path_set') : t('prof_disk_path_pick') }}
           </button>
         </div>
 
         <!-- Auto-Freeze on Exception Toggle -->
-        <label class="flex items-center gap-1.5 text-xs text-rose-300 cursor-pointer" title="当检测到 HardFault / 异常中断 / 跑飞时，自动停止采样并冻结当前黑匣子执行轨迹">
-          <input type="checkbox" v-model="isAutoFreezeOnException" disabled title="需要可靠的异常追踪数据，当前未接入" class="accent-rose-500 rounded cursor-pointer" />
-          <span>⚡ 异常自动冻结</span>
+        <label class="flex items-center gap-1.5 text-xs text-rose-300 cursor-pointer" :title="t('prof_freeze_title')">
+          <input type="checkbox" v-model="isAutoFreezeOnException" disabled :title="t('prof_freeze_title')" class="accent-rose-500 rounded cursor-pointer" />
+          <span>{{ t('prof_freeze_label') }}</span>
         </label>
 
         <!-- Load Offline Trace File -->
@@ -832,10 +832,10 @@ onUnmounted(() => {
           @click="handleLoadOfflineTraceFile"
           :disabled="isContinuousRunning"
           class="flex items-center gap-1 px-2 py-1 rounded bg-zinc-900 hover:bg-zinc-800 text-purple-300 border border-purple-800/60 text-xs transition-colors"
-          title="加载历史保存的 .hiltrace 文件进行离线分析"
+          :title="t('prof_open_offline_title')"
         >
           <FolderOpen class="w-3.5 h-3.5 text-purple-400" />
-          <span>打开离线日志...</span>
+          <span>{{ t('prof_open_offline') }}</span>
         </button>
 
         <!-- Main Trigger Button -->
@@ -847,7 +847,7 @@ onUnmounted(() => {
         >
           <component :is="isContinuousRunning ? Square : isSamplingPc ? RefreshCw : Play" class="w-3.5 h-3.5" :class="{ 'animate-spin': isSamplingPc && traceMode === 'burst', 'fill-current': isContinuousRunning }" />
           <span>
-            {{ isContinuousRunning ? '停止连续采样并分析' : (traceMode === 'burst' ? (isSamplingPc ? '突发采集中...' : '开始突发抓取 PC') : '开始连续持续采样') }}
+            {{ isContinuousRunning ? t('prof_btn_stop_cont') : (traceMode === 'burst' ? (isSamplingPc ? t('prof_btn_burst_busy') : t('prof_btn_burst_start')) : t('prof_btn_cont_start')) }}
           </span>
         </button>
       </div>
@@ -859,12 +859,12 @@ onUnmounted(() => {
       class="bg-purple-950/70 border-b border-purple-800 text-purple-200 px-4 py-1.5 text-xs flex items-center justify-between font-mono"
     >
       <div class="flex items-center gap-2">
-        <span>📼 当前正在回放离线 Trace 日志:</span>
+        <span>{{ t('prof_replay_banner') }}</span>
         <span class="font-bold text-amber-300">{{ replayFileName }}</span>
-        <span>(共 {{ rawPcTraceList.length }} 帧样本)</span>
+        <span>{{ t('prof_replay_frames', { count: rawPcTraceList.length }) }}</span>
       </div>
       <button @click="exitReplayMode" class="px-2 py-0.5 rounded bg-purple-900 hover:bg-purple-800 text-purple-100 text-xs border border-purple-700">
-        退出回放
+        {{ t('prof_btn_exit_replay') }}
       </button>
     </div>
 
@@ -903,14 +903,14 @@ onUnmounted(() => {
       <!-- Left: Hotspot Functions Ranking -->
       <div class="w-96 border-r border-zinc-800 flex flex-col bg-zinc-950/60 overflow-hidden shrink-0">
         <div class="p-2.5 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between text-xs font-mono">
-          <span class="font-bold text-amber-400">🔥 CPU 热点函数占比榜 (Top Hotspots)</span>
-          <span class="text-[10px] text-zinc-500">{{ hotspotList.length }} 个活跃函数</span>
+          <span class="font-bold text-amber-400">{{ t('prof_hotspots_title') }}</span>
+          <span class="text-[10px] text-zinc-500">{{ t('prof_hotspots_count', { count: hotspotList.length }) }}</span>
         </div>
 
         <div class="flex-1 overflow-y-auto p-2 space-y-2">
           <div v-if="hotspotList.length === 0" class="h-full flex flex-col items-center justify-center text-zinc-600 text-xs p-6 text-center">
-            <span>暂无采样数据</span>
-            <span class="text-[11px] text-zinc-500 mt-1">点击右上角「开始抓取当前 PC 轨迹」查看 CPU 正在哪个函数执行</span>
+            <span>{{ t('prof_no_samples') }}</span>
+            <span class="text-[11px] text-zinc-500 mt-1">{{ t('prof_no_samples_hint') }}</span>
           </div>
 
           <div
@@ -931,8 +931,8 @@ onUnmounted(() => {
               ></div>
             </div>
             <div class="flex items-center justify-between text-[10px] text-zinc-500 font-mono">
-              <span>地址: {{ h.addr }}</span>
-              <span>命中: {{ h.count }} 次采样</span>
+              <span>{{ t('prof_addr_label', { addr: h.addr }) }}</span>
+              <span>{{ t('prof_hits_label', { count: h.count }) }}</span>
             </div>
           </div>
         </div>
@@ -942,36 +942,36 @@ onUnmounted(() => {
       <div class="flex-1 flex flex-col overflow-hidden bg-zinc-950">
         <div class="p-2.5 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between text-xs font-mono">
           <div class="flex items-center gap-3">
-            <span class="font-bold text-zinc-200">PC 指令流抓取记录 (Raw PC Samples)</span>
+            <span class="font-bold text-zinc-200">{{ t('prof_raw_stream_title') }}</span>
             <span v-if="pcSampleRate > 0" class="text-[10px] text-emerald-400">
-              采样速率: {{ pcSampleRate }} 点/秒 | 单批耗时: {{ pcSampleDurationMs }}ms
+              {{ t('prof_rate_info', { rate: pcSampleRate, ms: pcSampleDurationMs }) }}
             </span>
           </div>
           <div class="flex items-center gap-2 text-[10px] text-zinc-400">
             <span v-if="isDiskPersistenceEnabled && diskWrittenBytes > 0" class="text-emerald-400 font-mono">
-              💾 已落盘: {{ (diskWrittenBytes / (1024 * 1024)).toFixed(2) }} MB
+              {{ t('prof_disk_written', { mb: (diskWrittenBytes / (1024 * 1024)).toFixed(2) }) }}
             </span>
             <span v-if="isContinuousRunning" class="text-amber-400 flex items-center gap-1">
               <span class="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
-              采样中 (累计 {{ totalCollectedSamplesCount }} 点)
+              {{ t('prof_sampling_count', { count: totalCollectedSamplesCount }) }}
             </span>
-            <span>当前缓冲: {{ rawPcTraceList.length }} / {{ maxBufferLimit }} 帧</span>
+            <span>{{ t('prof_buffer_status', { curr: rawPcTraceList.length, max: maxBufferLimit }) }}</span>
           </div>
         </div>
 
         <div class="flex-1 overflow-y-auto font-mono text-xs p-2">
           <div v-if="rawPcTraceList.length === 0" class="h-full flex items-center justify-center text-zinc-600 text-xs">
-            暂无采集样本
+            {{ t('prof_no_raw_samples') }}
           </div>
           <table v-else class="w-full text-left border-collapse">
             <thead class="text-zinc-500 text-[10.5px] border-b border-zinc-800 sticky top-0 bg-zinc-950">
               <tr>
                 <th class="p-1.5 w-14">#</th>
-                <th class="p-1.5 w-28">当前 PC 地址</th>
-                <th class="p-1.5">命中函数名称</th>
-                <th v-if="traceCaller" class="p-1.5 w-28">返回 LR 地址</th>
-                <th v-if="traceCaller" class="p-1.5">上级调用者 (Caller)</th>
-                <th class="p-1.5 w-20">分类</th>
+                <th class="p-1.5 w-28">{{ t('prof_col_pc') }}</th>
+                <th class="p-1.5">{{ t('prof_col_fn') }}</th>
+                <th v-if="traceCaller" class="p-1.5 w-28">{{ t('prof_col_lr') }}</th>
+                <th v-if="traceCaller" class="p-1.5">{{ t('prof_col_caller') }}</th>
+                <th class="p-1.5 w-20">{{ t('prof_col_cat') }}</th>
               </tr>
             </thead>
             <tbody>
@@ -1002,23 +1002,23 @@ onUnmounted(() => {
       <!-- Left: Function Performance Table -->
       <div class="flex-1 flex flex-col border-r border-zinc-800 overflow-hidden">
         <div class="p-2.5 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between text-xs">
-          <span class="font-bold text-zinc-200">函数与中断服务耗时排名列表 (按 Max 倒序)</span>
-          <span class="text-[11px] text-zinc-500">点击选中行查看右侧耗时分布正态直方图</span>
+          <span class="font-bold text-zinc-200">{{ t('prof_dwt_list_title') }}</span>
+          <span class="text-[11px] text-zinc-500">{{ t('prof_dwt_list_hint') }}</span>
         </div>
 
         <div class="flex-1 overflow-y-auto">
           <table class="w-full text-left text-xs border-collapse">
             <thead class="bg-zinc-900/90 text-zinc-400 text-[11px] font-mono sticky top-0 border-b border-zinc-800 select-none">
               <tr>
-                <th class="p-2">函数 / 中断名称</th>
-                <th class="p-2">分类</th>
-                <th class="p-2 text-right">调用次数</th>
-                <th class="p-2 text-right">当前 (µs)</th>
-                <th class="p-2 text-right">最小 (µs)</th>
-                <th class="p-2 text-right">最大 (µs)</th>
-                <th class="p-2 text-right">平均 (µs)</th>
+                <th class="p-2">{{ t('prof_dwt_col_fn') }}</th>
+                <th class="p-2">{{ t('prof_col_cat') }}</th>
+                <th class="p-2 text-right">{{ t('prof_dwt_col_calls') }}</th>
+                <th class="p-2 text-right">{{ t('prof_dwt_col_curr') }}</th>
+                <th class="p-2 text-right">{{ t('prof_dwt_col_min') }}</th>
+                <th class="p-2 text-right">{{ t('prof_dwt_col_max') }}</th>
+                <th class="p-2 text-right">{{ t('prof_dwt_col_avg') }}</th>
                 <th class="p-2 text-right">P95 (µs)</th>
-                <th class="p-2 text-right w-24">CPU 占比</th>
+                <th class="p-2 text-right w-24">{{ t('prof_dwt_col_cpu') }}</th>
               </tr>
             </thead>
             <tbody class="font-mono text-[11.5px] divide-y divide-zinc-900">
@@ -1033,7 +1033,7 @@ onUnmounted(() => {
                   <span
                     v-if="item.maxUs > alertThresholdUs"
                     class="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping"
-                    title="存在超限耗时抖动"
+                    :title="t('prof_dwt_jitter_title')"
                   ></span>
                   <span>{{ item.name }}</span>
                 </td>
@@ -1067,26 +1067,26 @@ onUnmounted(() => {
       <!-- Right: Detailed Histogram & Distribution Panel -->
       <div v-if="selectedFunction" class="w-80 border-l border-zinc-800 bg-zinc-900/40 p-4 flex flex-col shrink-0 text-xs overflow-y-auto">
         <div class="font-bold text-xs text-zinc-200 pb-2 border-b border-zinc-800 flex items-center justify-between">
-          <span>耗时分布直方图 (Histogram)</span>
+          <span>{{ t('prof_hist_title') }}</span>
           <span class="text-amber-400 font-mono">{{ selectedFunction.name }}</span>
         </div>
 
         <!-- Metric Details -->
         <div class="grid grid-cols-2 gap-2 my-3 font-mono text-[11px]">
           <div class="p-2 bg-zinc-900 border border-zinc-800 rounded">
-            <span class="text-zinc-500 block text-[10px]">Min 耗时</span>
+            <span class="text-zinc-500 block text-[10px]">{{ t('prof_hist_min') }}</span>
             <span class="text-emerald-400 font-bold text-sm">— µs</span>
           </div>
           <div class="p-2 bg-zinc-900 border border-zinc-800 rounded">
-            <span class="text-zinc-500 block text-[10px]">Max 耗时</span>
+            <span class="text-zinc-500 block text-[10px]">{{ t('prof_hist_max') }}</span>
             <span class="text-rose-400 font-bold text-sm">— µs</span>
           </div>
           <div class="p-2 bg-zinc-900 border border-zinc-800 rounded">
-            <span class="text-zinc-500 block text-[10px]">Avg 耗时</span>
+            <span class="text-zinc-500 block text-[10px]">{{ t('prof_hist_avg') }}</span>
             <span class="text-cyan-400 font-bold text-sm">— µs</span>
           </div>
           <div class="p-2 bg-zinc-900 border border-zinc-800 rounded">
-            <span class="text-zinc-500 block text-[10px]">P95 耗时</span>
+            <span class="text-zinc-500 block text-[10px]">{{ t('prof_hist_p95') }}</span>
             <span class="text-amber-400 font-bold text-sm">— µs</span>
           </div>
         </div>
@@ -1094,8 +1094,8 @@ onUnmounted(() => {
         <!-- Histogram Bars Visualization -->
         <div class="flex-1 flex flex-col justify-end pt-4 border-t border-zinc-800">
           <div class="text-[11px] text-zinc-400 font-sans mb-3 flex items-center justify-between">
-            <span>采样频次分布 (正态分布区间)</span>
-            <span class="text-zinc-500 font-mono text-[10px]">10 阶区间</span>
+            <span>{{ t('prof_hist_dist') }}</span>
+            <span class="text-zinc-500 font-mono text-[10px]">{{ t('prof_hist_bins') }}</span>
           </div>
 
           <div class="h-44 flex items-end gap-1.5 bg-zinc-950 p-2.5 rounded-lg border border-zinc-800/80">
@@ -1112,7 +1112,7 @@ onUnmounted(() => {
 
               <!-- Tooltip -->
               <div class="opacity-0 group-hover:opacity-100 absolute -top-8 bg-zinc-800 text-zinc-200 text-[10px] px-1.5 py-0.5 rounded shadow pointer-events-none transition-opacity font-mono z-10 whitespace-nowrap">
-                {{ count }} 次
+                {{ t('prof_hist_count_unit', { count }) }}
               </div>
             </div>
           </div>
@@ -1126,12 +1126,12 @@ onUnmounted(() => {
 
         <!-- Optimization Suggestion -->
         <div class="mt-4 p-2.5 bg-zinc-900 border border-zinc-800 rounded-lg text-[11px] text-zinc-400 leading-relaxed font-sans">
-          <span class="text-amber-400 font-semibold block mb-0.5">性能优化建议:</span>
+          <span class="text-amber-400 font-semibold block mb-0.5">{{ t('prof_opt_title') }}</span>
           <span v-if="selectedFunction.maxUs > alertThresholdUs">
-            函数最大耗时已超过 {{ alertThresholdUs }}µs 阈值，需排查其内部是否存在死循环、阻塞等待外设标志位或长中断嵌套。
+            {{ t('prof_opt_over_thresh', { us: alertThresholdUs }) }}
           </span>
           <span v-else>
-            尚无实测耗时数据，无法判断该函数的耗时或抖动。
+            {{ t('prof_opt_no_data') }}
           </span>
         </div>
       </div>

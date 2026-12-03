@@ -54,10 +54,10 @@ const autoSendOnChange = ref<boolean>(false);
 
 // 2. 字段列表
 const fields = ref<ProtocolField[]>([
-  { id: 'f_cmd', name: '功能码(CMD)', type: 'uint8', widget: 'fixed', min: 0, max: 255, step: 1, value: 0x01 },
-  { id: 'f_pwm', name: 'PWM输出/占空比', type: 'uint16', widget: 'slider', min: 0, max: 1000, step: 10, value: 350, unit: '‰' },
-  { id: 'f_led', name: '继电器/LED开关', type: 'bool', widget: 'switch', min: 0, max: 1, step: 1, value: 1 },
-  { id: 'f_target', name: '设定目标值', type: 'int16', widget: 'number', min: -5000, max: 5000, step: 50, value: 1200, unit: 'rpm' }
+  { id: 'f_cmd', name: t('proto_field_cmd'), type: 'uint8', widget: 'fixed', min: 0, max: 255, step: 1, value: 0x01 },
+  { id: 'f_pwm', name: t('proto_field_pwm'), type: 'uint16', widget: 'slider', min: 0, max: 1000, step: 10, value: 350, unit: '‰' },
+  { id: 'f_led', name: t('proto_field_led'), type: 'bool', widget: 'switch', min: 0, max: 1, step: 1, value: 1 },
+  { id: 'f_target', name: t('proto_field_target'), type: 'int16', widget: 'number', min: -5000, max: 5000, step: 50, value: 1200, unit: 'rpm' }
 ]);
 
 // 载入本地缓存配置
@@ -91,7 +91,7 @@ watch([fields, headerHex, tailOption, customTailHex, checksumType, autoSendOnCha
 // 解析帧头字节
 function parseHexBytes(hexStr: string): number[] {
   const clean = hexStr.replace(/\s/g, '');
-  if (clean.length % 2 || !/^[0-9a-fA-F]*$/.test(clean)) throw new Error('HEX 必须由完整字节组成');
+  if (clean.length % 2 || !/^[0-9a-fA-F]*$/.test(clean)) throw new Error(t('proto_err_hex_bytes'));
   const res: number[] = [];
   for (let i = 0; i < clean.length; i += 2) {
     res.push(parseInt(clean.substring(i, i + 2), 16));
@@ -124,7 +124,7 @@ function getFieldHexBytes(f: ProtocolField): number[] {
   const bytes: number[] = [];
   const v = Math.round(f.value);
   const bounds: Record<string, [number,number]> = { uint8:[0,255],uint16:[0,65535],uint32:[0,4294967295],int16:[-32768,32767],bool:[0,1] };
-  if (!Number.isInteger(f.value) || !bounds[f.type] || v < bounds[f.type]![0] || v > bounds[f.type]![1]) throw new Error('字段超出类型范围: ' + f.name);
+  if (!Number.isInteger(f.value) || !bounds[f.type] || v < bounds[f.type]![0] || v > bounds[f.type]![1]) throw new Error(t('proto_err_field_bounds', { name: f.name }));
   if (f.type === 'uint8' || f.type === 'bool') {
     bytes.push(v & 0xFF);
   } else if (f.type === 'uint16' || f.type === 'int16') {
@@ -243,7 +243,7 @@ function addQuickWidget(type: 'slider' | 'switch' | 'button' | 'number') {
   if (type === 'slider') {
     fields.value.push({
       id: 'f_' + now,
-      name: '调节滑块',
+      name: t('proto_widget_slider'),
       type: 'uint16',
       widget: 'slider',
       min: 0,
@@ -255,7 +255,7 @@ function addQuickWidget(type: 'slider' | 'switch' | 'button' | 'number') {
   } else if (type === 'switch') {
     fields.value.push({
       id: 'f_' + now,
-      name: '开关控制',
+      name: t('proto_widget_switch'),
       type: 'bool',
       widget: 'switch',
       min: 0,
@@ -266,7 +266,7 @@ function addQuickWidget(type: 'slider' | 'switch' | 'button' | 'number') {
   } else if (type === 'button') {
     fields.value.push({
       id: 'f_' + now,
-      name: '触发按键',
+      name: t('proto_widget_button'),
       type: 'uint8',
       widget: 'button',
       min: 0,
@@ -277,7 +277,7 @@ function addQuickWidget(type: 'slider' | 'switch' | 'button' | 'number') {
   } else {
     fields.value.push({
       id: 'f_' + now,
-      name: '数值参数',
+      name: t('proto_widget_number'),
       type: 'int16',
       widget: 'number',
       min: 0,
@@ -375,14 +375,14 @@ function moveFieldDown(idx: number) {
 
 <template>
   <div class="w-full h-full bg-zinc-900 border-l border-zinc-800 flex flex-col font-mono text-xs select-none">
-    <div class="flex gap-2 px-3 py-2 border-b border-zinc-800"><button @click="workbench = true" :class="workbench ? 'text-emerald-300' : ''">协议工作台</button><button @click="workbench = false" :class="!workbench ? 'text-emerald-300' : ''">原有控件调试</button><button class="ml-auto" @click="emit('close')">关闭</button></div>
+    <div class="flex gap-2 px-3 py-2 border-b border-zinc-800"><button @click="workbench = true" :class="workbench ? 'text-emerald-300' : ''">{{ t('proto_tab_workbench') }}</button><button @click="workbench = false" :class="!workbench ? 'text-emerald-300' : ''">{{ t('proto_tab_legacy') }}</button><button class="ml-auto" @click="emit('close')">{{ t('common_close') }}</button></div>
     <ProtocolWorkbench v-if="workbench" :port-name="portName" :baud-rate="baudRate" :is-connected="isConnected" />
     <template v-else>
     <!-- Header -->
     <div class="px-3 py-2 border-b border-zinc-800 flex items-center justify-between bg-zinc-900/90 shrink-0">
       <div class="flex items-center gap-1.5 font-semibold text-emerald-400">
         <Sliders class="w-4 h-4 text-emerald-400" />
-        <span>自定义交互控制台 (Protocol Dashboard)</span>
+        <span>{{ t('proto_title') }}</span>
       </div>
       <button
         @click="emit('close')"
@@ -397,33 +397,33 @@ function moveFieldDown(idx: number) {
       <div class="flex items-center justify-between text-[11px] font-bold text-zinc-300">
         <span class="flex items-center gap-1 text-emerald-400">
           <Sparkles class="w-3.5 h-3.5" />
-          <span>通信规约流水线 (Frame Pipeline)</span>
+          <span>{{ t('proto_pipeline_title') }}</span>
         </span>
-        <span class="text-[10px] text-zinc-500">共 {{ framePreview.totalLength }} 字节</span>
+        <span class="text-[10px] text-zinc-500">{{ t('proto_total_bytes', { count: framePreview.totalLength }) }}</span>
       </div>
 
       <!-- 流水线输入框组 -->
       <div class="grid grid-cols-3 gap-1.5 text-[11px]">
         <!-- 帧头 Header -->
         <div>
-          <label class="block text-[10px] text-cyan-400 font-semibold mb-0.5">1. 帧头 (Header)</label>
+          <label class="block text-[10px] text-cyan-400 font-semibold mb-0.5">{{ t('proto_header_label') }}</label>
           <input
             v-model="headerHex"
             type="text"
             placeholder="AA 55"
             class="w-full bg-zinc-900 border border-zinc-700/80 rounded px-1.5 py-1 text-cyan-300 focus:border-cyan-500 outline-none uppercase font-mono text-center font-bold"
-            title="输入 16 进制帧头 (如 AA 55)"
+            :title="t('proto_header_title')"
           />
         </div>
 
         <!-- 校验 Checksum -->
         <div>
-          <label class="block text-[10px] text-sky-400 font-semibold mb-0.5">2. 校验算法</label>
+          <label class="block text-[10px] text-sky-400 font-semibold mb-0.5">{{ t('proto_checksum_label') }}</label>
           <select
             v-model="checksumType"
             class="w-full bg-zinc-900 border border-zinc-700/80 rounded px-1 py-1 text-sky-300 focus:border-sky-500 outline-none text-[10.5px] cursor-pointer"
           >
-            <option value="none">无校验</option>
+            <option value="none">{{ t('proto_checksum_none') }}</option>
             <option value="modbus_crc16">CRC16-Modbus</option>
             <option value="crc16_ccitt">CRC16-CCITT</option>
             <option value="checksum8">CheckSum8</option>
@@ -433,25 +433,25 @@ function moveFieldDown(idx: number) {
 
         <!-- 帧尾 Tail / Suffix (新增) -->
         <div>
-          <label class="block text-[10px] text-purple-400 font-semibold mb-0.5">3. 帧尾 (Tail)</label>
+          <label class="block text-[10px] text-purple-400 font-semibold mb-0.5">{{ t('proto_tail_label') }}</label>
           <select
             v-model="tailOption"
             class="w-full bg-zinc-900 border border-zinc-700/80 rounded px-1 py-1 text-purple-300 focus:border-purple-500 outline-none text-[10.5px] cursor-pointer"
-            title="选择报文帧尾格式"
+            :title="t('proto_tail_title')"
           >
-            <option value="none">无帧尾</option>
+            <option value="none">{{ t('proto_tail_none') }}</option>
             <option value="crlf">\r\n (0D 0A)</option>
             <option value="lf">\n (0A)</option>
             <option value="55aa">55 AA</option>
             <option value="ffff">FF FF</option>
-            <option value="custom">自定义 HEX</option>
+            <option value="custom">{{ t('proto_tail_custom') }}</option>
           </select>
         </div>
       </div>
 
       <!-- 自定义帧尾输入 -->
       <div v-if="tailOption === 'custom'" class="flex items-center gap-1.5 bg-zinc-900/80 p-1 rounded border border-purple-900/60">
-        <span class="text-[10px] text-purple-300">自定义帧尾 HEX:</span>
+        <span class="text-[10px] text-purple-300">{{ t('proto_custom_tail_label') }}</span>
         <input
           v-model="customTailHex"
           placeholder="0D 0A"
@@ -462,12 +462,12 @@ function moveFieldDown(idx: number) {
       <!-- 报文积木实时可视化着色预览 (直观看到控件改变的数据位置) -->
       <div class="bg-zinc-950 border border-zinc-800 rounded p-2 text-[10.5px] space-y-1">
         <div class="flex items-center justify-between text-zinc-400 text-[10px]">
-          <span>实时期望报文透视预览:</span>
-          <span>按字节着色</span>
+          <span>{{ t('proto_preview_title') }}</span>
+          <span>{{ t('proto_preview_colored') }}</span>
         </div>
         <div class="flex items-center flex-wrap gap-1 font-mono text-xs leading-relaxed bg-zinc-900/60 p-1.5 rounded border border-zinc-800/80">
           <!-- 帧头 -->
-          <span v-if="framePreview.header" class="px-1 py-0.2 rounded bg-cyan-950/80 border border-cyan-800 text-cyan-300 font-bold" title="[帧头 Header]">
+          <span v-if="framePreview.header" class="px-1 py-0.2 rounded bg-cyan-950/80 border border-cyan-800 text-cyan-300 font-bold" :title="t('proto_tag_header')">
             {{ framePreview.header }}
           </span>
           <span v-if="framePreview.header" class="text-zinc-600 text-[10px]">➔</span>
@@ -476,7 +476,7 @@ function moveFieldDown(idx: number) {
           <template v-for="(f, i) in framePreview.fields" :key="i">
             <span
               class="px-1 py-0.2 rounded bg-amber-950/80 border border-amber-800/80 text-amber-300 font-bold"
-              :title="`[变量: ${f.name}]`"
+              :title="t('proto_tag_var', { name: f.name })"
             >
               {{ f.hex || '00' }}
             </span>
@@ -486,7 +486,7 @@ function moveFieldDown(idx: number) {
           <!-- 校验 -->
           <template v-if="framePreview.checksum">
             <span class="text-zinc-600 text-[10px]">➔</span>
-            <span class="px-1 py-0.2 rounded bg-sky-950/80 border border-sky-800 text-sky-300 font-bold" title="[自动计算的校验码]">
+            <span class="px-1 py-0.2 rounded bg-sky-950/80 border border-sky-800 text-sky-300 font-bold" :title="t('proto_tag_checksum')">
               {{ framePreview.checksum }}
             </span>
           </template>
@@ -494,7 +494,7 @@ function moveFieldDown(idx: number) {
           <!-- 帧尾 -->
           <template v-if="framePreview.tail">
             <span class="text-zinc-600 text-[10px]">➔</span>
-            <span class="px-1 py-0.2 rounded bg-purple-950/80 border border-purple-800 text-purple-300 font-bold" title="[帧尾 Tail]">
+            <span class="px-1 py-0.2 rounded bg-purple-950/80 border border-purple-800 text-purple-300 font-bold" :title="t('proto_tag_tail')">
               {{ framePreview.tail }}
             </span>
           </template>
@@ -503,14 +503,14 @@ function moveFieldDown(idx: number) {
 
       <!-- 发送控制行 -->
       <div class="flex items-center justify-between pt-0.5">
-        <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer" title="滑动或点击任何控件时自动立即发送">
+        <label class="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer" :title="t('proto_auto_send_title')">
           <input
             type="checkbox"
             v-model="autoSendOnChange"
             class="rounded bg-zinc-800 border-zinc-700 text-emerald-500 focus:ring-0"
           />
           <Zap class="w-3.5 h-3.5 text-amber-400" />
-          <span>数值变动实时下发</span>
+          <span>{{ t('proto_auto_send') }}</span>
         </label>
 
         <button
@@ -519,42 +519,42 @@ function moveFieldDown(idx: number) {
           class="flex items-center gap-1 px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-medium transition-colors disabled:opacity-40"
         >
           <Send class="w-3 h-3" />
-          <span>立即发送此帧</span>
+          <span>{{ t('proto_send_now') }}</span>
         </button>
       </div>
     </div>
 
     <!-- 2. 便捷控件库快捷托盘 (一键添加控件) -->
     <div class="px-3 py-2 bg-zinc-950/30 border-b border-zinc-800 flex items-center justify-between shrink-0">
-      <span class="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">快速添加控件:</span>
+      <span class="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">{{ t('proto_quick_add') }}</span>
       <div class="flex items-center gap-1">
         <button
           @click="addQuickWidget('slider')"
           class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-amber-950/60 hover:text-amber-300 text-zinc-300 border border-zinc-700 text-[10.5px] transition-colors"
-          title="添加数值滑块 (用于调PWM/调速)"
+          :title="t('proto_add_slider_title')"
         >
-          + 滑块
+          {{ t('proto_add_slider') }}
         </button>
         <button
           @click="addQuickWidget('switch')"
           class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-emerald-950/60 hover:text-emerald-300 text-zinc-300 border border-zinc-700 text-[10.5px] transition-colors"
-          title="添加通断开关 (用于开关灯/使能)"
+          :title="t('proto_add_switch_title')"
         >
-          + 开关
+          {{ t('proto_add_switch') }}
         </button>
         <button
           @click="addQuickWidget('button')"
           class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-cyan-950/60 hover:text-cyan-300 text-zinc-300 border border-zinc-700 text-[10.5px] transition-colors"
-          title="添加触发按键 (点击发送单脉冲指令)"
+          :title="t('proto_add_button_title')"
         >
-          + 按键
+          {{ t('proto_add_button') }}
         </button>
         <button
           @click="addQuickWidget('number')"
           class="px-2 py-0.5 rounded bg-zinc-800 hover:bg-purple-950/60 hover:text-purple-300 text-zinc-300 border border-zinc-700 text-[10.5px] transition-colors"
-          title="添加参数输入框"
+          :title="t('proto_add_param_title')"
         >
-          + 参数
+          {{ t('proto_add_param') }}
         </button>
       </div>
     </div>
@@ -562,8 +562,8 @@ function moveFieldDown(idx: number) {
     <!-- 3. 控件列表容器 -->
     <div class="flex-1 overflow-auto p-3 space-y-3 min-h-0">
       <div v-if="fields.length === 0" class="h-32 flex flex-col items-center justify-center text-zinc-500 text-xs text-center border border-dashed border-zinc-800 rounded-lg">
-        <span>当前无控制控件</span>
-        <span class="text-[10px] text-zinc-600 mt-1">点击上方「+ 滑块 / 开关 / 按键」快速添加</span>
+        <span>{{ t('proto_empty_widgets') }}</span>
+        <span class="text-[10px] text-zinc-600 mt-1">{{ t('proto_empty_hint') }}</span>
       </div>
 
       <div
@@ -581,7 +581,7 @@ function moveFieldDown(idx: number) {
           <div
             @pointerdown="onGripPointerDown(idx, $event)"
             class="flex items-center gap-1 cursor-grab active:cursor-grabbing text-zinc-500 hover:text-amber-400 p-0.5 rounded hover:bg-zinc-800/60 transition-colors select-none shrink-0 touch-none"
-            title="按住鼠标拖拽实时调换前后顺序"
+            :title="t('proto_grip_title')"
           >
             <GripVertical class="w-4 h-4 pointer-events-none" />
             <span class="text-[9.5px] font-mono text-zinc-400 font-semibold bg-zinc-900 border border-zinc-800 px-1 rounded pointer-events-none">#{{ idx + 1 }}</span>
@@ -590,7 +590,7 @@ function moveFieldDown(idx: number) {
           <input
             v-model="f.name"
             class="bg-transparent text-zinc-200 font-bold border-b border-transparent hover:border-zinc-700 focus:border-amber-500 outline-none px-0.5 text-xs flex-1 truncate"
-            title="点击修改控件标签名"
+            :title="t('proto_rename_title')"
           />
 
           <!-- 字节长度/数据类型 -->
@@ -598,13 +598,13 @@ function moveFieldDown(idx: number) {
             v-model="f.type"
             @change="onWidgetChanged"
             class="bg-zinc-900 border border-zinc-800 text-[10px] text-amber-300 rounded px-1 py-0.5 outline-none shrink-0"
-            title="选择该变量占用的字节大小"
+            :title="t('proto_type_title')"
           >
-            <option value="uint8">1 字节 (uint8)</option>
-            <option value="uint16">2 字节 (uint16)</option>
-            <option value="int16">2 字节 (int16)</option>
-            <option value="uint32">4 字节 (uint32)</option>
-            <option value="bool">1 字节 (bool)</option>
+            <option value="uint8">{{ t('proto_type_uint8') }}</option>
+            <option value="uint16">{{ t('proto_type_uint16') }}</option>
+            <option value="int16">{{ t('proto_type_int16') }}</option>
+            <option value="uint32">{{ t('proto_type_uint32') }}</option>
+            <option value="bool">{{ t('proto_type_bool') }}</option>
           </select>
 
           <!-- 控件表现形式 -->
@@ -612,11 +612,11 @@ function moveFieldDown(idx: number) {
             v-model="f.widget"
             class="bg-zinc-900 border border-zinc-800 text-[10px] text-zinc-300 rounded px-1 py-0.5 outline-none shrink-0"
           >
-            <option value="slider">滑块</option>
-            <option value="switch">开关</option>
-            <option value="button">按键</option>
-            <option value="number">输入框</option>
-            <option value="fixed">固定值</option>
+            <option value="slider">{{ t('proto_widget_type_slider') }}</option>
+            <option value="switch">{{ t('proto_widget_type_switch') }}</option>
+            <option value="button">{{ t('proto_widget_type_button') }}</option>
+            <option value="number">{{ t('proto_widget_type_number') }}</option>
+            <option value="fixed">{{ t('proto_widget_type_fixed') }}</option>
           </select>
 
           <!-- 快速上移/下移与删除 -->
@@ -625,7 +625,7 @@ function moveFieldDown(idx: number) {
               @click="moveFieldUp(idx)"
               :disabled="idx === 0"
               class="text-zinc-600 hover:text-zinc-200 disabled:opacity-20 transition-colors p-0.5"
-              title="向上移动一位"
+              :title="t('proto_move_up')"
             >
               <ArrowUp class="w-3.5 h-3.5" />
             </button>
@@ -633,14 +633,14 @@ function moveFieldDown(idx: number) {
               @click="moveFieldDown(idx)"
               :disabled="idx === fields.length - 1"
               class="text-zinc-600 hover:text-zinc-200 disabled:opacity-20 transition-colors p-0.5"
-              title="向下移动一位"
+              :title="t('proto_move_down')"
             >
               <ArrowDown class="w-3.5 h-3.5" />
             </button>
             <button
               @click="removeField(idx)"
               class="text-zinc-600 hover:text-rose-400 transition-colors p-0.5 ml-0.5"
-              title="删除此控件"
+              :title="t('proto_delete_widget')"
             >
               <Trash2 class="w-3.5 h-3.5" />
             </button>
@@ -666,7 +666,7 @@ function moveFieldDown(idx: number) {
             class="w-full accent-amber-500 cursor-pointer"
           />
           <div class="flex items-center gap-2 pt-1 text-[10px] text-zinc-500">
-            <span>范围:</span>
+            <span>{{ t('proto_range_label') }}</span>
             <input v-model.number="f.min" type="number" class="w-12 bg-zinc-950 border border-zinc-800 rounded px-1 text-zinc-300 outline-none text-center" />
             <span>~</span>
             <input v-model.number="f.max" type="number" class="w-12 bg-zinc-950 border border-zinc-800 rounded px-1 text-zinc-300 outline-none text-center" />
@@ -676,7 +676,7 @@ function moveFieldDown(idx: number) {
         <!-- 控件交互区: Switch (拨码开关) -->
         <div v-else-if="f.widget === 'switch'" class="flex items-center justify-between p-1.5 bg-zinc-900/40 rounded border border-zinc-800/40">
           <span class="text-[11px] text-zinc-400">
-            状态: <strong :class="f.value ? 'text-emerald-400' : 'text-zinc-500'">{{ f.value ? '已接通 (1)' : '已断开 (0)' }}</strong>
+            {{ t('proto_state_label') }} <strong :class="f.value ? 'text-emerald-400' : 'text-zinc-500'">{{ f.value ? t('proto_state_on') : t('proto_state_off') }}</strong>
           </span>
           <button
             @click="f.value = f.value ? 0 : 1; onWidgetChanged()"
@@ -690,19 +690,19 @@ function moveFieldDown(idx: number) {
 
         <!-- 控件交互区: Button (单发脉冲按键) -->
         <div v-else-if="f.widget === 'button'" class="flex items-center justify-between p-1.5 bg-zinc-900/40 rounded border border-zinc-800/40">
-          <span class="text-[11px] text-zinc-400">发送此键值: {{ f.value }}</span>
+          <span class="text-[11px] text-zinc-400">{{ t('proto_btn_value_label', { val: f.value }) }}</span>
           <button
             @click="onWidgetChanged()"
             class="flex items-center gap-1 px-3 py-1 bg-cyan-700 hover:bg-cyan-600 text-zinc-100 rounded text-xs font-semibold shadow-xs transition-colors"
           >
             <Send class="w-3 h-3" />
-            <span>立即触发</span>
+            <span>{{ t('proto_trigger_now') }}</span>
           </button>
         </div>
 
         <!-- 控件交互区: Number Input (参数输入框) -->
         <div v-else class="flex items-center gap-2 p-1.5 bg-zinc-900/40 rounded border border-zinc-800/40">
-          <span class="text-zinc-400 text-[10px]">值:</span>
+          <span class="text-zinc-400 text-[10px]">{{ t('proto_val_label') }}</span>
           <input
             v-model.number="f.value"
             type="number"

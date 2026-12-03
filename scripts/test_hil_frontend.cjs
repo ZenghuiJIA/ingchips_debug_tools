@@ -32,9 +32,15 @@ const ref = value => ({ value });
 function document() { return { schema_version: 2, name: 'plan', version: '2', loop_count: 1, stop_on_error: true, bench: {}, steps: [{ id: 'send', name: 'send', action: 'serial_send', enabled: true, params: { port_name: 'COM_EXPLICIT', send_data: 'QUERY', character_delay_ms: 15 } }] }; }
 function harness(names, overrides = {}) {
   const logs = [], timers = [], stored = new Map();
+  const zh = JSON.parse(source('src/locales/zh.json'));
+  const t = (key, params = {}) => {
+    let text = zh[key] || key;
+    for (const [k, v] of Object.entries(params)) text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+    return text;
+  };
   const generation = new plan.HilRunGeneration(); generation.next();
   const context = {
-    ...plan, pipeline: ref(document()), selectedStep: ref(null), selectedStepId: ref(null),
+    ...plan, pipeline: ref(document()), selectedStep: ref(null), selectedStepId: ref(null), t,
     isSubmitting: ref(false), isRunning: ref(false), isStopping: ref(false), disposed: false,
     runId: ref(''), runState: ref(''), cancellationDetail: ref(''), reportDir: ref(''), activeStepId: ref(''),
     stepResults: ref({}), executionReport: ref(null), isReportModalOpen: ref(false),
@@ -200,7 +206,13 @@ async function test(name, run) { await run(); console.log('PASS ' + name); passe
     assert.match(source(file), /onMounted\(async \(\) => \{\s*if \(runId.value\) restoreStoredRun\(\);\s*await refreshPorts/);
   });
   await test('actual source/file import exposes validation errors and never replaces document on failure', async () => {
-    const h = harness(['applySource', 'importPipelineText'], { sourceText: ref(JSON.stringify(document())), sourceError: ref(''), sourceVisible: ref(true), sourceApplying: ref(false), importError: ref(''), isImporting: ref(false), hilCall: async () => { throw new Error('unsupported field'); } });
+    const zh = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'src', 'locales', 'zh.json'), 'utf8'));
+    const tFn = (key, params = {}) => {
+      let s = zh[key] || key;
+      for (const [k, v] of Object.entries(params)) s = s.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+      return s;
+    };
+    const h = harness(['applySource', 'importPipelineText'], { t: tFn, sourceText: ref(JSON.stringify(document())), sourceError: ref(''), sourceVisible: ref(true), sourceApplying: ref(false), importError: ref(''), isImporting: ref(false), hilCall: async () => { throw new Error('unsupported field'); } });
     const original = h.context.pipeline.value;
     await h.context.applySource();
     assert.equal(h.context.sourceVisible.value, true); assert.match(h.context.sourceError.value, /unsupported field/);

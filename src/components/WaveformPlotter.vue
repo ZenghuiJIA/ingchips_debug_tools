@@ -172,7 +172,7 @@ const jscopeError = ref<string>('');
 const selectedCoreTarget = ref<string>('cortex_m');
 
 const coreTargetOptions = computed(() => [
-  { label: t('plot_target_cortex_m_rec', { default: '通用 ARM Cortex-M (PyOCD cortex_m/推荐)' }), value: 'cortex_m' },
+  { label: t('plot_target_cortex_m_rec'), value: 'cortex_m' },
   { label: 'Cortex-M4 (STM32F4/GD32F4/nRF52)', value: 'cortex_m4' },
   { label: 'Cortex-M3 (STM32F1/GD32F1)', value: 'cortex_m3' },
   { label: 'Cortex-M0 / M0+ (STM32F0/RP2040)', value: 'cortex_m0' },
@@ -548,8 +548,8 @@ void Send_Waveform_JustFloat(float ch0, float ch1, float ch2, float ch3) {
 }
 `;
 
-const cDemoRawData = `// RawData 纯字节流透传模式:
-// 不做波形数学解析，直接在终端中显示原始 HEX 字节或 ASCII 打印。
+const cDemoRawData = `// RawData 纯字节流透传模式: // i18n-ignore
+// 不做波形数学解析，直接在终端中显示原始 HEX 字节或 ASCII 打印。 // i18n-ignore
 `;
 
 // Handle raw bytes coming from Serial (Supports ASCII FireWater & Binary JustFloat)
@@ -1242,7 +1242,7 @@ onMounted(async () => {
       };
       unlistenDisconnect = await listen<{port: string; session_id?: string | null}>('serial-disconnected', event => {
         recordClosedSession(event.payload.session_id);
-        if (event.payload.port === 'JScope 变量采样') isSampling.value = false;
+        if (event.payload.port === 'JScope 变量采样') isSampling.value = false; // i18n-ignore
         refreshActivePortList();
       });
       unlistenRx = await listen<SerialRxPayload>('serial-rx', (event) => {
@@ -1330,9 +1330,9 @@ onUnmounted(() => {
   <div class="h-full flex flex-col bg-zinc-950 text-zinc-100 font-mono text-xs overflow-hidden select-none">
     <CaptureAnalysis v-if="analysisOpen" @close="analysisOpen = false" />
     <div class="px-4 py-1.5 flex flex-wrap gap-3 items-center bg-zinc-900 border-b border-zinc-800">
-      <button @click="analysisOpen = true" class="px-2 py-1 bg-sky-900 rounded">记录回放与分析</button>
-      <span class="text-amber-300">暂停仅冻结显示，采集继续；时间为主机接收时间</span>
-      <details><summary>原始样本区间统计</summary><div class="flex gap-2"><label>开始 ms <input type="number" v-model.number="statsFrom" class="w-32 bg-zinc-950" /></label><label>结束 ms <input type="number" v-model.number="statsTo" class="w-32 bg-zinc-950" /></label></div><pre class="select-text max-h-32 overflow-auto">{{ regionStats }}</pre></details>
+      <button @click="analysisOpen = true" class="px-2 py-1 bg-sky-900 rounded">{{ t('plot_btn_replay') }}</button>
+      <span class="text-amber-300">{{ t('plot_pause_hint') }}</span>
+      <details><summary>{{ t('plot_region_stats_summary') }}</summary><div class="flex gap-2"><label>{{ t('ca_from_ms') }} <input type="number" v-model.number="statsFrom" class="w-32 bg-zinc-950" /></label><label>{{ t('ca_to_ms') }} <input type="number" v-model.number="statsTo" class="w-32 bg-zinc-950" /></label></div><pre class="select-text max-h-32 overflow-auto">{{ regionStats }}</pre></details>
     </div>
     <!-- Top Plotter Control Toolbar -->
     <div class="bg-zinc-900 border-b border-zinc-800 px-4 py-2 flex items-center justify-between gap-3 shrink-0">
@@ -1709,7 +1709,7 @@ onUnmounted(() => {
         <div class="px-5 py-3.5 border-b border-zinc-800 flex items-center justify-between bg-zinc-950/60">
           <div class="flex items-center gap-2 text-zinc-100 font-bold text-sm">
             <Crosshair class="w-4 h-4 text-purple-400" />
-            <span>{{ t('plot_jscope_dialog_title', { default: '变量自动捕获设置 (SWD 硬件实时变量监视)' }) }}</span>
+            <span>{{ t('plot_jscope_dialog_title') }}</span>
           </div>
           <button
             @click="isJScopeModalOpen = false"
@@ -1724,7 +1724,7 @@ onUnmounted(() => {
           <!-- Target Core / Architecture Selection -->
           <div class="space-y-1.5">
             <label class="block text-[11px] text-zinc-400 font-medium flex items-center justify-between">
-              <span>{{ t('plot_jscope_target_core_label', { default: '目标单片机内核架构 (自动兼容 Generic Cortex-M 调度):' }) }}</span>
+              <span>{{ t('plot_jscope_target_core_label') }}</span>
               <span class="text-purple-400 text-[10px]">{{ t("plot_auto_target_mcu") }}</span>
             </label>
             <select

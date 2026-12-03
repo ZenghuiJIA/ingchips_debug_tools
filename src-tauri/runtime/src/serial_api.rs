@@ -47,7 +47,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             )? as u32;
             let mut ports = registry().lock().unwrap();
             if let Some((s, _)) = ports.get(&port) {
-                if s.baudrate != baud {
+                if s.baudrate() != baud {
                     return Err("Port already open at another baud rate".into());
                 }
                 return Ok(json!({"status":"already_open","port":port,"baudrate":baud}));
@@ -84,6 +84,76 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             }
             let n = s.write(&bytes)?;
             Ok(json!({"status":"sent","port":port,"bytes_sent":n}))
+        }
+        "set_serial_lines" => {
+            let port = resolve(args)?;
+            let dtr = args.get("dtr").and_then(|v| v.as_bool());
+            let rts = args.get("rts").and_then(|v| v.as_bool());
+            if dtr.is_none() && rts.is_none() {
+                return Err("At least one of dtr or rts must be specified".into());
+            }
+            let s = registry().lock().unwrap().get(&port).unwrap().0.clone();
+            if let Some(level) = dtr {
+                s.set_dtr(level)?;
+            }
+            if let Some(level) = rts {
+                s.set_rts(level)?;
+            }
+            let snap = s.config_snapshot();
+            Ok(json!({"status":"ok","port":port,"dtr":snap.dtr,"rts":snap.rts}))
+        }
+        "reconfigure_serial" => {
+            let port = resolve(args)?;
+            let baudrate = match args.get("baudrate").and_then(|v| v.as_u64()) {
+                Some(b) => Some(u32::try_from(b).map_err(|_| "Invalid baudrate")?),
+                None => None,
+            };
+            let data_bits = args.get("data_bits").and_then(|v| v.as_u64());
+            let stop_bits = args.get("stop_bits").and_then(|v| v.as_f64());
+            let parity = args.get("parity").and_then(|v| v.as_str());
+            let s = registry().lock().unwrap().get(&port).unwrap().0.clone();
+            let snap = s.reconfigure(baudrate, data_bits, stop_bits, parity)?;
+            Ok(json!({
+                "status":"ok",
+                "port":port,
+                "baudrate":snap.baudrate,
+                "data_bits":snap.data_bits,
+                "stop_bits":snap.stop_bits,
+                "parity":snap.parity,
+                "dtr":snap.dtr,
+                "rts":snap.rts
+            }))
+        }
+        "reset_serial" => {
+            let port = resolve(args)?;
+            let seq = args.get("sequence").and_then(|v| v.as_str()).unwrap_or("reset");
+            let is_bootloader = match seq {
+                "reset" | "normal_reset" => false,
+                "bootloader" | "bootloader_reset" => true,
+                other => return Err(format!("Unsupported reset sequence: {other}")),
+            };
+            let is_daplink = serialport::available_ports()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|p| p.port_name.eq_ignore_ascii_case(&port))
+                .map_or(false, |p| match p.port_type {
+                    serialport::SerialPortType::UsbPort(u) => {
+                        let pr = u.product.unwrap_or_default().to_lowercase();
+                        let mfg = u.manufacturer.unwrap_or_default().to_lowercase();
+                        u.vid == 0x0D28 || pr.contains("dap") || pr.contains("cmsis") || mfg.contains("dap") || mfg.contains("cmsis")
+                    }
+                    _ => false,
+                });
+            if !is_daplink {
+                return Err("Standalone serial reset requires verified DAPLink adapter wiring; use set_serial_lines with explicit polarity for other adapters".into());
+            }
+            let s = registry().lock().unwrap().get(&port).unwrap().0.clone();
+            s.set_rts(is_bootloader)?;
+            std::thread::sleep(Duration::from_millis(if is_bootloader { 500 } else { 50 }));
+            s.set_dtr(true)?;
+            std::thread::sleep(Duration::from_millis(100));
+            s.set_dtr(false)?;
+            Ok(json!({"status":"ok","port":port,"sequence":seq}))
         }
         "read_serial_data" => {
             let port = resolve(args)?;

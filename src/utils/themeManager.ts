@@ -111,11 +111,11 @@ export const THEME_PRESETS: ThemeOption[] = [
 ];
 
 export const FONT_PRESETS = [
-  { id: 'default', label: '系统原生推荐 (System Default)', family: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' },
-  { id: 'jetbrains', label: 'JetBrains Mono (开发者最爱)', family: '"JetBrains Mono", Consolas, "Courier New", monospace' },
-  { id: 'firacode', label: 'Fira Code (连字特性)', family: '"Fira Code", Consolas, monospace' },
-  { id: 'cascadia', label: 'Cascadia Code (微软现代等宽)', family: '"Cascadia Code", Consolas, monospace' },
-  { id: 'consolas', label: 'Consolas (经典工业标准)', family: 'Consolas, monospace' },
+  { id: 'default', labelKey: 'font_preset_default', label: 'System Default', family: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' },
+  { id: 'jetbrains', labelKey: 'font_preset_jetbrains', label: 'JetBrains Mono', family: '"JetBrains Mono", Consolas, "Courier New", monospace' },
+  { id: 'firacode', labelKey: 'font_preset_firacode', label: 'Fira Code', family: '"Fira Code", Consolas, monospace' },
+  { id: 'cascadia', labelKey: 'font_preset_cascadia', label: 'Cascadia Code', family: '"Cascadia Code", Consolas, monospace' },
+  { id: 'consolas', labelKey: 'font_preset_consolas', label: 'Consolas', family: 'Consolas, monospace' },
 ];
 
 const STORAGE_THEME_ID = 'ai_hil_theme_id';

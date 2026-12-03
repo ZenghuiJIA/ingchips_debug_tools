@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
+import { t } from '../../utils/i18n';
 
 const props = withDefaults(
   defineProps<{
@@ -137,7 +138,7 @@ onUnmounted(() => {
       v-if="direction === 'horizontal'"
       @mousedown="onMouseDown"
       @dblclick="onDoubleClick"
-      title="拖拽调整宽度，双击复位默认大小"
+      :title="t('drawer_resize_w_title')"
       class="absolute top-0 bottom-0 z-30 w-2 cursor-col-resize flex items-center justify-center group/handle transition-colors select-none"
       :class="[
         side === 'left' ? '-left-1' : '-right-1',
@@ -156,7 +157,7 @@ onUnmounted(() => {
       v-else
       @mousedown="onMouseDown"
       @dblclick="onDoubleClick"
-      title="拖拽调整高度，双击复位默认大小"
+      :title="t('drawer_resize_h_title')"
       class="absolute left-0 right-0 z-30 h-2 cursor-row-resize flex items-center justify-center group/handle transition-colors select-none"
       :class="[
         side === 'top' ? '-top-1' : '-bottom-1',

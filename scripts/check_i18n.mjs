@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 /**
- * Pre-build i18n guard for src/utils/i18n.ts and src/ components.
+ * Pre-build i18n guard for src/locales/*.json and src/ components.
  * Blocks build when:
- *  1. Any locale ('zh', 'zh-TW', 'en') has duplicate keys.
- *  2. Any key is missing in 'zh', 'zh-TW', or 'en'.
- *  3. {placeholder} variables differ across locales for the same key.
+ *  1. Any locale file in src/locales/*.json has invalid JSON or duplicate keys.
+ *  2. Any key is missing in any locale compared to the union of all keys.
+ *  3. {placeholder} variables differ from 'zh' across locales.
  *  4. Any static t('key') call in src/ references an undefined key.
+ *  5. (Unless --allow-cjk) Any UI-facing non-comment source line in src/ contains unlocalized CJK characters.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,35 +14,24 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
+const LOCALES_DIR = path.join(ROOT, 'src', 'locales');
 const I18N_PATH = path.join(ROOT, 'src', 'utils', 'i18n.ts');
 
-function extractBlock(src, startPattern, endPattern) {
-  const startIdx = src.search(startPattern);
-  if (startIdx === -1) return null;
-  const sub = src.slice(startIdx);
-  const endIdx = sub.search(endPattern);
-  if (endIdx === -1) return null;
-  return sub.slice(0, endIdx);
-}
-
-function parseLocaleEntries(blockText) {
-  const entries = new Map();
+function findDuplicateKeys(rawJson) {
   const duplicates = [];
-  const lineRe = /^\s*([a-zA-Z0-9_]+)\s*:\s*'((?:\\'|[^'])*)'\s*,?/gm;
+  const seen = new Set();
+  const keyRe = /^\s*"((?:\\.|[^"\\])*)"\s*:/gm;
   let m;
-  while ((m = lineRe.exec(blockText)) !== null) {
-    const [, key, value] = m;
-    if (entries.has(key)) {
-      duplicates.push(key);
-    } else {
-      entries.set(key, value);
-    }
+  while ((m = keyRe.exec(rawJson)) !== null) {
+    const key = m[1];
+    if (seen.has(key)) duplicates.push(key);
+    else seen.add(key);
   }
-  return { entries, duplicates };
+  return duplicates;
 }
 
 function extractPlaceholders(value) {
-  const matches = value.match(/\{[a-zA-Z0-9_]+\}/g) || [];
+  const matches = String(value).match(/\{[a-zA-Z0-9_]+\}/g) || [];
   return [...new Set(matches)].sort();
 }
 
@@ -57,42 +47,102 @@ function walkFiles(dir, exts, out = []) {
   return out;
 }
 
-function main() {
-  const src = fs.readFileSync(I18N_PATH, 'utf8');
-  const zhBlock = extractBlock(src, /^  zh:\s*\{/m, /\n  \},\s*\n  'zh-TW':/m);
-  const twBlock = extractBlock(src, /^  'zh-TW':\s*\{/m, /\n  \},\s*\n  en:/m);
-  const enBlock = extractBlock(src, /^  en:\s*\{/m, /\n  \}\s*\n\};/m);
+function findUnlocalizedCjkLines(filePath, content) {
+  const rel = path.relative(ROOT, filePath);
+  const lines = content.split(/\r?\n/);
+  const hits = [];
+  let inBlockComment = false;
+  let inHtmlComment = false;
 
-  if (!zhBlock || !twBlock || !enBlock) {
-    console.error('[i18n-check] Failed to locate zh / zh-TW / en blocks in src/utils/i18n.ts');
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx];
+    const trimmed = raw.trim();
+
+    if (trimmed.includes('i18n-ignore')) continue;
+
+    if (inBlockComment) {
+      if (trimmed.includes('*/')) inBlockComment = false;
+      continue;
+    }
+    if (inHtmlComment) {
+      if (trimmed.includes('-->')) inHtmlComment = false;
+      continue;
+    }
+    if (trimmed.startsWith('/*')) {
+      if (!trimmed.includes('*/')) inBlockComment = true;
+      continue;
+    }
+    if (trimmed.startsWith('<!--')) {
+      if (!trimmed.includes('-->')) inHtmlComment = true;
+      continue;
+    }
+    if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+
+    // Strip inline trailing JS/TS comments or HTML comments before checking for CJK
+    let code = raw.replace(/<!--[\s\S]*?-->/g, '');
+    if (!code.includes('http://') && !code.includes('https://')) {
+      code = code.replace(/(^|\s)\/\/.*$/, '');
+    }
+
+    if (/[\u4e00-\u9fff]/.test(code)) {
+      hits.push(`${rel}:${idx + 1}: ${trimmed.slice(0, 100)}`);
+    }
+  }
+  return hits;
+}
+
+function main() {
+  const allowCjk = process.argv.includes('--allow-cjk');
+  const strictAllCjk = process.argv.includes('--strict-cjk');
+
+  if (!fs.existsSync(LOCALES_DIR)) {
+    console.error('[i18n-check] Missing src/locales directory');
     process.exit(1);
   }
 
-  const locales = {
-    zh: parseLocaleEntries(zhBlock),
-    'zh-TW': parseLocaleEntries(twBlock),
-    en: parseLocaleEntries(enBlock),
-  };
+  const localeFiles = fs
+    .readdirSync(LOCALES_DIR)
+    .filter((f) => f.endsWith('.json'))
+    .sort();
 
+  if (localeFiles.length === 0) {
+    console.error('[i18n-check] No *.json files found in src/locales');
+    process.exit(1);
+  }
+
+  const locales = {};
   let hasError = false;
 
-  for (const [name, parsed] of Object.entries(locales)) {
-    if (parsed.duplicates.length > 0) {
-      console.error(`[i18n-check] Duplicate keys in '${name}': ${parsed.duplicates.join(', ')}`);
+  for (const file of localeFiles) {
+    const name = file.replace(/\.json$/, '');
+    const fullPath = path.join(LOCALES_DIR, file);
+    const raw = fs.readFileSync(fullPath, 'utf8');
+    const dups = findDuplicateKeys(raw);
+    if (dups.length > 0) {
+      console.error(`[i18n-check] Duplicate keys in '${name}': ${dups.join(', ')}`);
       hasError = true;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      locales[name] = new Map(Object.entries(parsed));
+    } catch (err) {
+      console.error(`[i18n-check] Invalid JSON in ${file}: ${err.message}`);
+      process.exit(1);
     }
   }
 
-  const allKeys = new Set([
-    ...locales.zh.entries.keys(),
-    ...locales['zh-TW'].entries.keys(),
-    ...locales.en.entries.keys(),
-  ]);
+  const baseName = locales.zh ? 'zh' : Object.keys(locales)[0];
+  const allKeys = new Set();
+  for (const entries of Object.values(locales)) {
+    for (const k of entries.keys()) allKeys.add(k);
+  }
 
-  for (const [name, parsed] of Object.entries(locales)) {
-    const missing = [...allKeys].filter((k) => !parsed.entries.has(k));
+  for (const [name, entries] of Object.entries(locales)) {
+    const missing = [...allKeys].filter((k) => !entries.has(k));
     if (missing.length > 0) {
-      console.error(`[i18n-check] Missing ${missing.length} key(s) in '${name}': ${missing.slice(0, 15).join(', ')}${missing.length > 15 ? ' ...' : ''}`);
+      console.error(
+        `[i18n-check] Missing ${missing.length} key(s) in '${name}': ${missing.slice(0, 15).join(', ')}${missing.length > 15 ? ' ...' : ''}`
+      );
       if (name === 'zh-TW') {
         console.error(`  Hint: run 'python3 scripts/sync_i18n_tw.py' to auto-sync zh-TW from zh.`);
       }
@@ -100,10 +150,11 @@ function main() {
     }
   }
 
-  for (const key of locales.zh.entries.keys()) {
-    const basePh = extractPlaceholders(locales.zh.entries.get(key));
-    for (const name of ['zh-TW', 'en']) {
-      const val = locales[name].entries.get(key);
+  for (const key of locales[baseName].keys()) {
+    const basePh = extractPlaceholders(locales[baseName].get(key));
+    for (const [name, entries] of Object.entries(locales)) {
+      if (name === baseName) continue;
+      const val = entries.get(key);
       if (val === undefined) continue;
       const ph = extractPlaceholders(val);
       if (JSON.stringify(basePh) !== JSON.stringify(ph)) {
@@ -119,26 +170,38 @@ function main() {
   const srcFiles = walkFiles(path.join(ROOT, 'src'), ['.vue', '.ts']);
   const callRe = /\bt\(\s*'([a-zA-Z0-9_]+)'/g;
   const dangling = [];
+  const cjkHits = [];
   for (const file of srcFiles) {
     if (file === I18N_PATH) continue;
     const text = fs.readFileSync(file, 'utf8');
     let m;
     while ((m = callRe.exec(text)) !== null) {
       const key = m[1];
-      if (!locales.zh.entries.has(key)) {
+      if (!locales[baseName].has(key)) {
         dangling.push(`${path.relative(ROOT, file)}: ${key}`);
       }
     }
+    if (!allowCjk && (file.endsWith('.vue') || strictAllCjk)) {
+      cjkHits.push(...findUnlocalizedCjkLines(file, text));
+    }
   }
+
   if (dangling.length > 0) {
     console.error(`[i18n-check] Undefined t('key') references found:\n  ${dangling.join('\n  ')}`);
+    hasError = true;
+  }
+
+  if (cjkHits.length > 0) {
+    console.error(
+      `[i18n-check] Unlocalized CJK UI strings found (${cjkHits.length}):\n  ${cjkHits.slice(0, 30).join('\n  ')}${cjkHits.length > 30 ? `\n  ... and ${cjkHits.length - 30} more` : ''}`
+    );
     hasError = true;
   }
 
   if (hasError) {
     process.exit(1);
   }
-  console.log(`[i18n-check] OK (${allKeys.size} keys across zh, zh-TW, en)`);
+  console.log(`[i18n-check] OK (${allKeys.size} keys across ${Object.keys(locales).join(', ')})`);
 }
 
 main();

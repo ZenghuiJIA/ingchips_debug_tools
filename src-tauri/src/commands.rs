@@ -203,6 +203,39 @@ pub fn set_rts(
     state.serial.set_rts(level, port_name.as_deref())
 }
 
+#[tauri::command(async)]
+pub fn get_mcp_bridge_mode(state: State<'_, AppState>) -> Value {
+    let enabled = state.serial.is_mcp_control_enabled();
+    json!({
+        "enabled": enabled,
+        "mode": if enabled { "shared" } else { "ui_locked" },
+    })
+}
+
+#[tauri::command(async)]
+pub fn set_mcp_bridge_mode(state: State<'_, AppState>, enabled: bool) -> Value {
+    state.serial.set_mcp_control_enabled(enabled)
+}
+
+#[tauri::command(async)]
+pub fn reconfigure_serial_port(
+    state: State<'_, AppState>,
+    port_name: Option<String>,
+    baudrate: Option<u32>,
+    data_bits: Option<u64>,
+    stop_bits: Option<f64>,
+    parity: Option<String>,
+) -> Result<Value, String> {
+    state.serial.reconfigure_with_source(
+        port_name.as_deref(),
+        baudrate,
+        data_bits,
+        stop_bits,
+        parity.as_deref(),
+        "ui",
+    )
+}
+
 fn reset_is_bootloader(seq_type: &str) -> Result<bool, String> {
     match seq_type {
         "normal_reset" => Ok(false),

@@ -2673,24 +2673,39 @@ class SerialController:
         timeout: float = 0.5,
         access_mode: str = "control"
     ) -> Dict[str, Any]:
-        """打开指定串口。"""
+        """打开指定串口，或在桌面 UI 已连接时以共享/观测模式附加。"""
         port_name = port_name.strip().upper() if port_name.upper().startswith("COM") else port_name.strip()
-        if access_mode not in ("observe", "control"):
-            raise ValueError("access_mode must be observe or control")
+        if access_mode not in ("observe", "control", "shared"):
+            raise ValueError("access_mode must be observe, control, or shared")
         bridge_resp = DesktopBridgeClient.call_bridge(
-            "open_port", port_name=port_name, baudrate=baudrate, access_mode=access_mode
+            "open_port",
+            port_name=port_name,
+            baudrate=baudrate,
+            data_bits=data_bits,
+            stop_bits=stop_bits,
+            parity=parity,
+            access_mode=access_mode,
         )
         raise_bridge_error(bridge_resp, f"serial:{port_name}")
-        if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") in ("ok", "shared_read_only", "opened_shared", "already_open")):
+        if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") in (
+            "ok", "shared_read_only", "shared_control", "opened", "opened_shared", "already_open"
+        )):
             cls._last_active_port = port_name
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
             return {
                 "status": res.get("status", "shared_read_only"),
-                "port": port_name,
-                "baudrate": baudrate,
+                "port": res.get("port", port_name),
+                "baudrate": res.get("baudrate", baudrate),
+                "data_bits": res.get("data_bits", data_bits),
+                "stop_bits": res.get("stop_bits", stop_bits),
+                "parity": res.get("parity", parity),
+                "dtr": res.get("dtr"),
+                "rts": res.get("rts"),
+                "already_open": res.get("already_open", False),
                 "shared_with_vue": True,
                 "owner": res.get("owner", "desktop-ui"),
                 "read_only": res.get("read_only", access_mode == "observe"),
+                "control_mode": res.get("control_mode", "read_only" if access_mode == "observe" else "shared"),
                 "message": res.get("message", "Port shared with desktop")
             }
 
@@ -2786,15 +2801,17 @@ class SerialController:
 
     @classmethod
     def close_port(cls, port_name: Optional[str] = None) -> Dict[str, Any]:
-        """关闭串口。若仅打开一个串口可不传 port_name。"""
+        """关闭串口或从桌面 UI 共享会话分离。若仅打开一个串口可不传 port_name。"""
         bridge_resp = DesktopBridgeClient.call_bridge("close_port", port_name=port_name)
         raise_bridge_error(bridge_resp, f"serial:{port_name or 'active'}")
-        if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") == "ok"):
+        if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") in ("ok", "closed", "detached")):
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
             return {
-                "status": "closed",
-                "port": port_name or res.get("port_name", "active"),
-                "shared_with_vue": True
+                "status": res.get("status", "closed"),
+                "closed_physical": res.get("closed_physical", True),
+                "port": res.get("port", res.get("port_name", port_name or "active")),
+                "shared_with_vue": True,
+                "message": res.get("message", ""),
             }
 
         with cls._lock:
@@ -2834,9 +2851,11 @@ class SerialController:
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
             return {
                 "status": "sent",
-                "port": port_name or res.get("port_name", "active"),
+                "port": res.get("port", res.get("port_name", port_name or "active")),
+                "session_id": res.get("session_id"),
                 "bytes_written": res.get("bytes_sent", len(data)),
-                "shared_with_vue": True
+                "shared_with_vue": True,
+                "control_mode": res.get("control_mode", "shared"),
             }
 
         with cls._lock:
@@ -2873,10 +2892,18 @@ class SerialController:
         max_bytes: int = 4096,
         timeout: float = 0.5,
         format_type: str = "text",
-        clear_buffer: bool = True
+        clear_buffer: bool = True,
+        include_tx: bool = False,
     ) -> Dict[str, Any]:
         """从串口接收缓存或总线读取数据。未指定 port_name 且只打开单个串口时自动免选。"""
-        bridge_resp = DesktopBridgeClient.call_bridge("read_serial_data", port_name=port_name, max_bytes=max_bytes, format=format_type, clear_buffer=clear_buffer)
+        bridge_resp = DesktopBridgeClient.call_bridge(
+            "read_serial_data",
+            port_name=port_name,
+            max_bytes=max_bytes,
+            format=format_type,
+            clear_buffer=clear_buffer,
+            include_tx=include_tx,
+        )
         raise_bridge_error(bridge_resp, f"serial:{port_name or 'active'}")
         if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") == "ok"):
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
@@ -2888,16 +2915,23 @@ class SerialController:
                 else:
                     text_val = str(res.get("data", ""))
             data_val = hex_val if format_type == "hex" else text_val
-            return {
+            out = {
                 "status": "read",
-                "port": port_name or res.get("port_name", "active"),
+                "port": res.get("port", res.get("port_name", port_name or "active")),
                 "format": format_type,
                 "bytes_read": res.get("bytes_count", res.get("bytes_len", len(data_val))),
                 "data": data_val,
                 "text": text_val,
                 "hex": hex_val,
+                "cursor": res.get("cursor"),
+                "gap": res.get("gap", False),
+                "include_tx": res.get("include_tx", include_tx),
+                "control_mode": res.get("control_mode", "shared"),
                 "shared_with_vue": True
             }
+            if "events" in res:
+                out["events"] = res["events"]
+            return out
 
         target = cls._resolve_port_name(port_name)
 
@@ -2959,6 +2993,106 @@ class SerialController:
         raise_bridge_error(response, f"serial:{port_name or 'active'}")
         result = response.get("result", response)
         return result if isinstance(result, dict) else {"status": "ok", "value": result}
+
+    @classmethod
+    def set_serial_lines(
+        cls,
+        port_name: Optional[str] = None,
+        dtr: Optional[bool] = None,
+        rts: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """直接设置当前共享或独立串口的 DTR / RTS 流控信号线电平。"""
+        if dtr is None and rts is None:
+            raise ValueError("At least one of dtr or rts must be specified")
+        bridge_resp = DesktopBridgeClient.call_bridge(
+            "set_serial_lines", port_name=port_name, dtr=dtr, rts=rts
+        )
+        if bridge_resp is not None:
+            raise_bridge_error(bridge_resp, f"serial:{port_name or 'active'}")
+            res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
+            return {
+                "status": res.get("status", "ok"),
+                "port": res.get("port", port_name or "active"),
+                "dtr": res.get("dtr"),
+                "rts": res.get("rts"),
+                "shared_with_vue": True,
+            }
+
+        with cls._lock:
+            target = cls._resolve_port_name(port_name)
+            ser = cls._ports[target]
+            cls._last_active_port = target
+            if dtr is not None:
+                ser.dtr = bool(dtr)
+            if rts is not None:
+                ser.rts = bool(rts)
+            return {
+                "status": "ok",
+                "port": target,
+                "dtr": bool(ser.dtr),
+                "rts": bool(ser.rts),
+                "shared_with_vue": False,
+            }
+
+    @classmethod
+    def reconfigure_port(
+        cls,
+        port_name: Optional[str] = None,
+        baudrate: Optional[int] = None,
+        data_bits: Optional[int] = None,
+        stop_bits: Optional[float] = None,
+        parity: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """在不关闭窗口或重建会话的情况下实时修改已打开串口的波特率/帧格式。"""
+        if baudrate is None and data_bits is None and stop_bits is None and parity is None:
+            raise ValueError("At least one parameter (baudrate, data_bits, stop_bits, parity) is required")
+        bridge_resp = DesktopBridgeClient.call_bridge(
+            "reconfigure_serial",
+            port_name=port_name,
+            baudrate=baudrate,
+            data_bits=data_bits,
+            stop_bits=stop_bits,
+            parity=parity,
+        )
+        if bridge_resp is not None:
+            raise_bridge_error(bridge_resp, f"serial:{port_name or 'active'}")
+            res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
+            return {**res, "shared_with_vue": True}
+
+        if not ensure_serial():
+            raise RuntimeError("pyserial 未安装或不可用")
+        with cls._lock:
+            target = cls._resolve_port_name(port_name)
+            ser = cls._ports[target]
+            cls._last_active_port = target
+            if baudrate is not None:
+                if baudrate < 300 or baudrate > 4_000_000:
+                    raise ValueError("baudrate must be in 300..4000000")
+                ser.baudrate = int(baudrate)
+            if data_bits is not None:
+                if data_bits not in (5, 6, 7, 8):
+                    raise ValueError("data_bits must be 5..8")
+                ser.bytesize = int(data_bits)
+            if stop_bits is not None:
+                stop_map = {1: serial.STOPBITS_ONE, 1.5: serial.STOPBITS_ONE_POINT_FIVE, 2: serial.STOPBITS_TWO}
+                if stop_bits not in stop_map:
+                    raise ValueError("stop_bits must be 1, 1.5, or 2")
+                ser.stopbits = stop_map[stop_bits]
+            if parity is not None:
+                p_map = {"N": serial.PARITY_NONE, "E": serial.PARITY_EVEN, "O": serial.PARITY_ODD, "M": serial.PARITY_MARK, "S": serial.PARITY_SPACE}
+                sym = str(parity).strip().upper()
+                if sym not in p_map:
+                    raise ValueError("parity must be N/E/O/M/S")
+                ser.parity = p_map[sym]
+            return {
+                "status": "ok",
+                "port": target,
+                "baudrate": ser.baudrate,
+                "data_bits": ser.bytesize,
+                "stop_bits": ser.stopbits,
+                "parity": ser.parity,
+                "shared_with_vue": False,
+            }
 
 
 # MCP Tools Definitions
@@ -3311,20 +3445,46 @@ MCP_TOOLS = [
     },
     {
         "name": "reset_serial",
-        "description": "请求串口 RTS/DTR 复位；桌面 UI 持有串口时返回 resource_busy，不会抢占",
+        "description": "请求串口 RTS/DTR 复位；在桌面协作模式下安全复用桌面已打开会话并同步引脚状态，若 UI 已开启只读保护锁则返回 resource_busy",
         "inputSchema": {"type": "object", "properties": {
             "port_name": {"type": "string"},
             "sequence": {"type": "string", "enum": ["reset", "bootloader"], "default": "reset"}
         }}
     },
     {
+        "name": "set_serial_lines",
+        "description": "控制共享串口或独立串口的 DTR / RTS 信号线电平，并实时同步回桌面 UI 按钮状态",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "port_name": {"type": "string", "description": "目标串口号 (单串口或桌面已连接时可选)"},
+                "dtr": {"type": "boolean", "description": "目标 DTR 电平 (true=拉高/置位, false=释放)"},
+                "rts": {"type": "boolean", "description": "目标 RTS 电平 (true=拉高/置位, false=释放)"}
+            }
+        }
+    },
+    {
+        "name": "reconfigure_serial",
+        "description": "在不关闭串口、不断开 UI 标签页的情况下实时调整当前串口的波特率、数据位、停止位和校验位",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "port_name": {"type": "string", "description": "目标串口号 (单串口或桌面已连接时可选)"},
+                "baudrate": {"type": "integer", "description": "新波特率 (300..4000000)"},
+                "data_bits": {"type": "integer", "description": "数据位 (5, 6, 7, 8)"},
+                "stop_bits": {"type": "number", "description": "停止位 (1, 2)"},
+                "parity": {"type": "string", "description": "校验位 ('N', 'E', 'O')"}
+            }
+        }
+    },
+    {
         "name": "list_serial_ports",
-        "description": "列出系统当前所有可用的物理与虚拟串口设备及其打开状态和默认/活跃标识",
+        "description": "列出系统当前所有可用的物理与虚拟串口设备及其打开状态、协同桥接权限和默认/活跃标识",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
         "name": "open_serial_port",
-        "description": "打开指定的串口进行通信（支持波特率、数据位、停止位、校验位配置，支持多串口并行会话）",
+        "description": "打开指定串口，或以共享协同/只读观测模式挂载桌面 UI 已打开的串口（支持波特率、数据位、停止位、校验位配置）",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3333,25 +3493,25 @@ MCP_TOOLS = [
                 "data_bits": {"type": "integer", "description": "数据位 (5, 6, 7, 8，默认 8)", "default": 8},
                 "stop_bits": {"type": "number", "description": "停止位 (1, 1.5, 2，默认 1)", "default": 1},
                 "parity": {"type": "string", "description": "校验位 ('N'=None, 'E'=Even, 'O'=Odd, 'M'=Mark, 'S'=Space，默认 'N')", "default": "N"},
-                "timeout": {"type": "number", "description": "读取超时秒数 (默认 0.5)", "default": 0.5}
-                ,"access_mode": {"type": "string", "enum": ["observe", "control"], "default": "observe", "description": "observe 只共享现有 UI 会话；control 仅适用于无 UI bridge 的独立 daemon"}
+                "timeout": {"type": "number", "description": "读取超时秒数 (默认 0.5)", "default": 0.5},
+                "access_mode": {"type": "string", "enum": ["observe", "control", "shared"], "default": "observe", "description": "observe 只读共享现有 UI 会话；control/shared 与桌面共享读写及引脚控制（仅当 UI 锁为只读时返回 resource_busy）"}
             },
             "required": ["port_name"]
         }
     },
     {
         "name": "close_serial_port",
-        "description": "关闭指定串口释放系统句柄。若系统当前仅打开了一个串口，可不传 port_name 自动关闭该串口",
+        "description": "关闭 MCP 独立打开的串口；若端口由桌面 UI 持有，则仅从 MCP 侧分离而保持 UI 连接不中断",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "port_name": {"type": "string", "description": "要关闭的串口端口号（如 COM3，单串口时可选）"}
+                "port_name": {"type": "string", "description": "要关闭或分离的串口端口号（如 COM3，单串口时可选）"}
             }
         }
     },
     {
         "name": "send_serial_data",
-        "description": "向串口发送数据（支持文本字符串与 HEX 十六进制字节串）。若系统仅打开一个串口，无需指定 port_name 自动智能发送；若打开多个串口支持指定 port_name 或默认使用最近活跃串口",
+        "description": "向串口发送数据（支持文本或 HEX；若桌面 UI 已打开且允许协同控制，则直接通过桌面桥接发送并实时回显到 UI 日志）",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3365,7 +3525,7 @@ MCP_TOOLS = [
     },
     {
         "name": "read_serial_data",
-        "description": "从串口接收缓存区读取最新数据。若系统仅打开一个串口，无需指定 port_name 自动智能读取；若打开多个串口支持指定 port_name",
+        "description": "从串口共享环形捕获缓冲读取最新数据；支持文本/HEX 格式及可选同步返回 TX 记录与结构化事件",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3373,7 +3533,8 @@ MCP_TOOLS = [
                 "max_bytes": {"type": "integer", "description": "最大读取字节数 (默认 4096)", "default": 4096},
                 "timeout": {"type": "number", "description": "等待数据到达超时秒数 (默认 0.5)", "default": 0.5},
                 "format": {"type": "string", "description": "数据返回格式: 'text' (UTF-8字符串) 或 'hex' (大写HEX串，默认 'text')", "default": "text"},
-                "clear_buffer": {"type": "boolean", "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 false)", "default": False}
+                "clear_buffer": {"type": "boolean", "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 false)", "default": False},
+                "include_tx": {"type": "boolean", "description": "是否在返回数据与事件列表中同时包含 TX 发送记录 (默认 false，仅读 RX)", "default": False}
             }
         }
     },
@@ -3445,7 +3606,7 @@ MCP_TOOLS = [
 ]
 
 MCP_SERVER_NAME = "embedded-hil-debugger"
-MCP_SERVER_VERSION = os.environ.get("MCP_SERVER_VERSION", "1.3.10")
+MCP_SERVER_VERSION = os.environ.get("MCP_SERVER_VERSION", "1.3.11")
 MCP_DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 # 兼容旧调用方式：直接以工具名作为 JSON-RPC method
@@ -3453,6 +3614,8 @@ DIRECT_TOOL_METHODS = [
     "get_ui_state",
     "get_serial_snapshot",
     "reset_serial",
+    "set_serial_lines",
+    "reconfigure_serial",
     "get_debug_capabilities", "analyze_power_capture", "start_debug_analysis", "get_debug_analysis_status", "stop_debug_analysis", "get_debug_analysis_result",
     "analyze_instrumentation",
     "analyze_crash_bundle",
@@ -3893,6 +4056,24 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         if sequence not in ("reset", "bootloader"):
             raise ValueError("sequence must be reset or bootloader")
         return SerialController.reset_serial(arguments.get("port_name"), sequence)
+    elif name == "set_serial_lines":
+        return SerialController.set_serial_lines(
+            port_name=arguments.get("port_name"),
+            dtr=arguments.get("dtr"),
+            rts=arguments.get("rts"),
+        )
+    elif name == "reconfigure_serial":
+        baudrate = arguments.get("baudrate")
+        data_bits = arguments.get("data_bits")
+        stop_bits = arguments.get("stop_bits")
+        parity = arguments.get("parity")
+        return SerialController.reconfigure_port(
+            port_name=arguments.get("port_name"),
+            baudrate=int(baudrate) if baudrate is not None else None,
+            data_bits=int(data_bits) if data_bits is not None else None,
+            stop_bits=float(stop_bits) if stop_bits is not None else None,
+            parity=str(parity) if parity is not None else None,
+        )
     elif name == "list_serial_ports":
         return SerialController.list_ports()
     elif name == "open_serial_port":
@@ -3932,12 +4113,14 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         timeout = float(arguments.get("timeout", 0.5))
         fmt = str(arguments.get("format", "text"))
         clear_buf = bool(arguments.get("clear_buffer", False))
+        include_tx = bool(arguments.get("include_tx", False))
         return SerialController.read_data(
             port_name=port_name,
             max_bytes=max_bytes,
             timeout=timeout,
             format_type=fmt,
-            clear_buffer=clear_buf
+            clear_buffer=clear_buf,
+            include_tx=include_tx,
         )
     elif name == "inspect_firmware_file":
         file_path = arguments["file_path"]

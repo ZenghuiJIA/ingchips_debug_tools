@@ -212,10 +212,6 @@ const appearance = ref<SerialAppearance>(loadedAppearance.appearance);
 const appearanceError = ref(loadedAppearance.error);
 const appearanceOpen = ref(false);
 const logAppearanceStyle = computed(() => serialLogStyle(appearance.value));
-function appearanceLabel(key: string, fallback: string): string {
-  const text = t(key);
-  return text === key ? fallback : text;
-}
 function updateAppearance(key: keyof SerialAppearance, event: Event) {
   const input = event.target as HTMLInputElement;
   if (!input.reportValidity()) return;
@@ -236,8 +232,8 @@ async function executeTriggerResponse(rule: TriggerRule, sourceSession?: string 
   if (!isTauri()) return;
   const targetPort = props.portName;
   const identity = await serialIdentity(targetPort);
-  if (sourceSession && identity !== sourceSession) throw new Error('旧连接触发事件已拒绝');
-  if (triggerTimers.size >= 100) throw new Error('自动应答待发送队列已满，请降低触发频率');
+  if (sourceSession && identity !== sourceSession) throw new Error(t('term_err_stale_trigger'));
+  if (triggerTimers.size >= 100) throw new Error(t('term_err_trigger_full'));
   const encoded = encodeCommand({
     id: rule.id,
     label: rule.name,
@@ -423,7 +419,7 @@ async function refreshCapture() {
     captureStatus.value = page.status;
     if (page.gap && gapNoticeSession !== captureSession) {
       gapNoticeSession = captureSession;
-      appendLog('后台环形窗口已覆盖部分历史；完整内容请读取录制文件', 'error');
+      appendLog(t('term_err_ring_overwrite'), 'error');
     }
     captureCursor = page.cursor;
     const retained = [...retainedRaw.value, ...page.events];
@@ -525,6 +521,9 @@ const txBytesCount = ref<number>(0);
 let connectionEpoch = 1;
 
 let unlistenRx: UnlistenFn | null = null;
+let unlistenTx: UnlistenFn | null = null;
+let unlistenLinesChanged: UnlistenFn | null = null;
+let unlistenParamsChanged: UnlistenFn | null = null;
 let unlistenDisconnect: UnlistenFn | null = null;
 let unlistenFlashActive: UnlistenFn | null = null;
 let unlistenFlashDone: UnlistenFn | null = null;
@@ -752,7 +751,7 @@ async function handleSendMessage(customText?: string) {
     emit('update-stats', { rx: rxBytesCount.value, tx: txBytesCount.value });
 
     const previewText = textToSend.length > 4096
-      ? `${textToSend.slice(0, 512)} ... [共 ${bytes.length} 字节]`
+      ? `${textToSend.slice(0, 512)} ... ${t('term_tx_bytes_truncated', { count: bytes.length })}`
       : textToSend;
     const logLabel = previewText || (lineEnding.value === 'crlf' ? '<CR+LF>' : lineEnding.value === 'lf' ? '<LF>' : '<CR>');
     // If checksum was appended, log formatted hex (capped for huge buffers)
@@ -870,6 +869,43 @@ onMounted(async () => {
         }
       });
 
+      unlistenTx = await listen<{ session_id?: string | null; port: string; data: number[]; source?: string }>('serial-tx', (event) => {
+        if (event.payload.port !== props.portName || event.payload.source === 'ui') return;
+        if (event.payload.session_id && captureSession && event.payload.session_id !== captureSession) return;
+        const raw = new Uint8Array(event.payload.data || []);
+        if (raw.length === 0) return;
+        txBytesCount.value += raw.length;
+        emit('update-stats', { rx: rxBytesCount.value, tx: txBytesCount.value });
+        if (backendJournal.value) return;
+        const text = viewMode.value === 'hex'
+          ? Array.from(raw, b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ')
+          : new TextDecoder().decode(raw);
+        appendLog(t('term_log_mcp_tx', { text }), 'tx');
+      });
+
+      unlistenLinesChanged = await listen<{ session_id?: string | null; port: string; dtr: boolean; rts: boolean; source?: string }>('serial-lines-changed', (event) => {
+        if (event.payload.port !== props.portName) return;
+        dtrState.value = Boolean(event.payload.dtr);
+        rtsState.value = Boolean(event.payload.rts);
+        if (event.payload.source === 'mcp') {
+          appendLog(t('term_log_mcp_lines', { dtr: dtrState.value ? 'HIGH' : 'LOW', rts: rtsState.value ? 'HIGH' : 'LOW' }), 'info');
+        }
+      });
+
+      unlistenParamsChanged = await listen<{ session_id?: string | null; port: string; baudrate: number; data_bits: number; stop_bits: number; parity: string; source?: string }>('serial-params-changed', (event) => {
+        if (event.payload.port !== props.portName) return;
+        if (event.payload.baudrate && event.payload.baudrate !== props.baudRate) {
+          emit('change-baud', event.payload.baudrate);
+        }
+        appendLog(t('term_log_mcp_params', {
+          source: event.payload.source || 'bridge',
+          baud: event.payload.baudrate,
+          bits: event.payload.data_bits,
+          parity: event.payload.parity,
+          stop: event.payload.stop_bits,
+        }), 'info');
+      });
+
       unlistenDisconnect = await listen<{ port: string; reason: string; session_id?: string | null }>('serial-disconnected', (event) => {
         if (event.payload.port && event.payload.port === props.portName &&
             (!event.payload.session_id || !captureSession || event.payload.session_id === captureSession)) {
@@ -954,6 +990,9 @@ onUnmounted(() => {
   for (const timer of triggerTimers) clearTimeout(timer);
   triggerTimers.clear();
   if (unlistenRx) unlistenRx();
+  if (unlistenTx) unlistenTx();
+  if (unlistenLinesChanged) unlistenLinesChanged();
+  if (unlistenParamsChanged) unlistenParamsChanged();
   if (unlistenDisconnect) unlistenDisconnect();
   if (unlistenFlashActive) unlistenFlashActive();
   if (unlistenFlashDone) unlistenFlashDone();
@@ -1016,7 +1055,7 @@ onUnmounted(() => {
             :title="isFlashingActive ? t('term_flash_running_tip') : (isConnected ? t('term_close_port_tip') : t('term_open_port_tip'))"
           >
             <Power class="w-3 h-3" />
-            <span>{{ isFlashingActive ? t('term_flashing') : (isListening ? '停止监听' : (isConnected ? t('term_close') : t('term_open'))) }}</span>
+            <span>{{ isFlashingActive ? t('term_flashing') : (isListening ? t('term_stop_listen') : (isConnected ? t('term_close') : t('term_open'))) }}</span>
           </button>
         </div>
 
@@ -1123,7 +1162,7 @@ onUnmounted(() => {
           </label>
         </template>
 
-        <label class="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer" :title="appearanceLabel('term_autoscroll_new_message_tip', '仅新消息到达时滚动到底部；空闲时可向上阅读历史')">
+        <label class="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer" :title="t('term_autoscroll_new_message_tip')">
           <input type="checkbox" v-model="autoScroll" class="rounded bg-zinc-800 border-zinc-700 text-emerald-500 focus:ring-0">
           <ArrowDown class="w-3 h-3" />
           <span>{{ t('term_autoscroll') }}</span>
@@ -1133,7 +1172,7 @@ onUnmounted(() => {
           <span>{{ t('term_clear_on_open') }}</span>
         </label>
         <button @click="appearanceOpen = !appearanceOpen" :aria-expanded="appearanceOpen" class="px-2 py-0.5 rounded text-[11px] bg-zinc-800 text-zinc-300 border border-zinc-700 hover:bg-zinc-700">
-          {{ appearanceLabel('term_appearance', '外观') }}
+          {{ t('term_appearance') }}
         </button>
 
         <!-- Protocol Dashboard Toggle Button -->
@@ -1249,31 +1288,31 @@ onUnmounted(() => {
     </div>
 
     <div v-if="appearanceOpen" class="px-3 py-2 flex flex-wrap items-center gap-3 border-b border-zinc-800 bg-zinc-900 text-[11px]">
-      <label class="flex items-center gap-1">{{ appearanceLabel('term_font_family', '字体') }}
+      <label class="flex items-center gap-1">{{ t('term_font_family') }}
         <input :value="appearance.fontFamily" @change="updateAppearance('fontFamily', $event)" required maxlength="200" class="w-56 bg-zinc-950 border border-zinc-700 rounded px-2 py-1" />
       </label>
-      <label class="flex items-center gap-1">{{ appearanceLabel('term_font_size', '字号') }}
+      <label class="flex items-center gap-1">{{ t('term_font_size') }}
         <input type="number" :value="appearance.fontSize" @change="updateAppearance('fontSize', $event)" min="8" max="32" step="0.5" required class="w-16 bg-zinc-950 border border-zinc-700 rounded px-2 py-1" /> px
       </label>
-      <label class="flex items-center gap-1">{{ appearanceLabel('term_text_color', '文字 / RX') }}<input type="color" :value="appearance.foreground" @input="updateAppearance('foreground', $event)" class="w-7 h-6" /></label>
-      <label class="flex items-center gap-1">{{ appearanceLabel('term_background_color', '背景') }}<input type="color" :value="appearance.background" @input="updateAppearance('background', $event)" class="w-7 h-6" /></label>
+      <label class="flex items-center gap-1">{{ t('term_text_color') }}<input type="color" :value="appearance.foreground" @input="updateAppearance('foreground', $event)" class="w-7 h-6" /></label>
+      <label class="flex items-center gap-1">{{ t('term_background_color') }}<input type="color" :value="appearance.background" @input="updateAppearance('background', $event)" class="w-7 h-6" /></label>
       <label class="flex items-center gap-1">TX<input type="color" :value="appearance.txColor" @input="updateAppearance('txColor', $event)" class="w-7 h-6" /></label>
-      <label class="flex items-center gap-1">{{ appearanceLabel('term_info_color', '提示') }}<input type="color" :value="appearance.infoColor" @input="updateAppearance('infoColor', $event)" class="w-7 h-6" /></label>
-      <label class="flex items-center gap-1">{{ appearanceLabel('term_error_color', '错误') }}<input type="color" :value="appearance.errorColor" @input="updateAppearance('errorColor', $event)" class="w-7 h-6" /></label>
-      <button @click="resetAppearance" class="px-2 py-1 bg-zinc-800 rounded">{{ appearanceLabel('term_reset_appearance', '恢复默认外观') }}</button>
-      <span class="text-zinc-400">{{ appearanceLabel('term_appearance_scope', '文本 / HEX / VT100 共用；VT100 保留设备 ANSI 颜色') }}</span>
+      <label class="flex items-center gap-1">{{ t('term_info_color') }}<input type="color" :value="appearance.infoColor" @input="updateAppearance('infoColor', $event)" class="w-7 h-6" /></label>
+      <label class="flex items-center gap-1">{{ t('term_error_color') }}<input type="color" :value="appearance.errorColor" @input="updateAppearance('errorColor', $event)" class="w-7 h-6" /></label>
+      <button @click="resetAppearance" class="px-2 py-1 bg-zinc-800 rounded">{{ t('term_reset_appearance') }}</button>
+      <span class="text-zinc-400">{{ t('term_appearance_scope') }}</span>
     </div>
-    <p v-if="appearanceError" role="alert" class="px-3 py-1 text-amber-300">{{ appearanceLabel('term_appearance_storage_error', '外观偏好无法读取或保存，本次设置仍可使用：') }} {{ appearanceError }}</p>
+    <p v-if="appearanceError" role="alert" class="px-3 py-1 text-amber-300">{{ t('term_appearance_storage_error') }} {{ appearanceError }}</p>
 
     <!-- Main Center Viewport: Split Terminal Logs / VT100 & Drawers -->
     <div class="px-3 py-1.5 flex flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900 text-[11px]">
-      <input v-model="includeText" placeholder="搜索 / 高亮" class="bg-zinc-950 border border-zinc-700 px-2 py-1 rounded w-36" />
-      <input v-model="excludeText" placeholder="排除内容" class="bg-zinc-950 border border-zinc-700 px-2 py-1 rounded w-28" />
-      <label><input type="checkbox" v-model="regexFilter" /> 正则</label>
-      <label><input type="checkbox" v-model="bookmarkOnly" /> 书签 {{ bookmarks.length }}</label>
-      <button @click="toggleRecording" :disabled="!captureStatus" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">{{ captureStatus?.recording ? '停止后台录制' : '后台录制 RX/TX' }}</button>
-      <button @click="analysisOpen = true" class="px-2 py-1 rounded bg-sky-900">查看记录 / 回放</button>
-      <select @change="recallHistory(($event.target as HTMLSelectElement).value)" class="bg-zinc-950 border border-zinc-700 rounded max-w-44"><option value="">发送历史（选择仅填入）</option><option v-for="(entry, index) in sendHistory" :key="index" :value="index">{{ entry.text.slice(0, 60) }}</option></select>
+      <input v-model="includeText" :placeholder="t('term_search_placeholder')" class="bg-zinc-950 border border-zinc-700 px-2 py-1 rounded w-36" />
+      <input v-model="excludeText" :placeholder="t('term_exclude_placeholder')" class="bg-zinc-950 border border-zinc-700 px-2 py-1 rounded w-28" />
+      <label><input type="checkbox" v-model="regexFilter" /> {{ t('term_regex_label') }}</label>
+      <label><input type="checkbox" v-model="bookmarkOnly" /> {{ t('term_bookmark_label') }} {{ bookmarks.length }}</label>
+      <button @click="toggleRecording" :disabled="!captureStatus" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">{{ captureStatus?.recording ? t('term_rec_stop') : t('term_rec_start') }}</button>
+      <button @click="analysisOpen = true" class="px-2 py-1 rounded bg-sky-900">{{ t('term_view_replay') }}</button>
+      <select @change="recallHistory(($event.target as HTMLSelectElement).value)" class="bg-zinc-950 border border-zinc-700 rounded max-w-44"><option value="">{{ t('term_history_select') }}</option><option v-for="(entry, index) in sendHistory" :key="index" :value="index">{{ entry.text.slice(0, 60) }}</option></select>
       <span v-if="filterError || captureStatus?.error" class="text-rose-400">{{ filterError || captureStatus?.error }}</span>
       <span v-if="captureStatus?.directory" class="select-text text-zinc-400 break-all">{{ captureStatus.directory }}</span>
     </div>

@@ -39,11 +39,11 @@ const isImportingPack = ref<boolean>(false);
 const swdClockFreq = ref<number>(10000000);
 
 const swdFreqPresets = computed(() => [
-  { label: t('pyocd_swd_50m', { default: '50 MHz (极速)' }), value: 50000000 },
-  { label: t('pyocd_swd_20m', { default: '20 MHz (高速)' }), value: 20000000 },
-  { label: t('pyocd_swd_10m', { default: '10 MHz (推荐)' }), value: 10000000 },
-  { label: t('pyocd_swd_4m', { default: '4 MHz (标准)' }), value: 4000000 },
-  { label: t('pyocd_swd_1m', { default: '1 MHz (长线/稳定)' }), value: 1000000 },
+  { label: t('pyocd_swd_50m'), value: 50000000 },
+  { label: t('pyocd_swd_20m'), value: 20000000 },
+  { label: t('pyocd_swd_10m'), value: 10000000 },
+  { label: t('pyocd_swd_4m'), value: 4000000 },
+  { label: t('pyocd_swd_1m'), value: 1000000 },
 ]);
 
 function formatSize(bytes: number): string {
@@ -56,7 +56,7 @@ async function handleImportPack() {
   isImportingPack.value = true;
   try {
     const selected: string | null = await safeInvoke('pick_pack_file', {
-      title: t('pyocd_pick_pack_title', { default: '选择 CMSIS-Pack 芯片支持包 (*.pack)' })
+      title: t('pyocd_pick_pack_title')
     });
     if (!selected) {
       isImportingPack.value = false;
@@ -103,14 +103,14 @@ const targetPresets = computed(() => [
   { label: 'ING91800 (ING918xx - 512KB Flash, Cortex-M3)', value: 'ing91800' },
   { label: 'ING91600 (ING916xx - 2MB Flash, Cortex-M4)', value: 'ing91600' },
   { label: 'ING2000 (ING20xx - 2MB Flash, Cortex-M3)', value: 'ing2000' },
-  { label: t('pyocd_target_cortex_m', { default: 'ARM Cortex-M (通用)' }), value: 'cortex_m' },
+  { label: t('pyocd_target_cortex_m'), value: 'cortex_m' },
   { label: 'STM32F103C8 (BluePill)', value: 'stm32f103c8' },
   { label: 'STM32F407VG / ZG', value: 'stm32f407vg' },
   { label: 'STM32H743VI', value: 'stm32h743vi' },
   { label: 'RP2040 (Raspberry Pi Pico)', value: 'rp2040' },
   { label: 'NRF52840', value: 'nrf52840' },
-  { label: t('pyocd_target_cortex_m0p', { default: 'Cortex-M0+ 通用' }), value: 'cortex_m0p' },
-  { label: t('pyocd_target_cortex_m4', { default: 'Cortex-M4 通用' }), value: 'cortex_m4' },
+  { label: t('pyocd_target_cortex_m0p'), value: 'cortex_m0p' },
+  { label: t('pyocd_target_cortex_m4'), value: 'cortex_m4' },
 ]);
 
 const filePath = ref<string>(props.initialFilePath || '');
@@ -118,7 +118,7 @@ const filePath = ref<string>(props.initialFilePath || '');
 watch(() => props.initialFilePath, (newVal) => {
   if (newVal) {
     filePath.value = newVal;
-    logMsg(t('pyocd_log_firmware_loaded_ext', { file: newVal, default: `已从外部载入固件: ${newVal}` }), 'info');
+    logMsg(t('pyocd_log_firmware_loaded_ext', { file: newVal }), 'info');
   }
 });
 const isFlashing = ref<boolean>(false);
@@ -130,7 +130,7 @@ const flashLogs = ref<Array<{ time: string; text: string; status: 'info' | 'succ
 async function handlePickFile() {
   try {
     const selected: string | null = await safeInvoke('pick_firmware_file', {
-      title: t('pyocd_pick_firmware_title', { default: '选择要烧录的固件文件 (.bin / .hex / .elf)' })
+      title: t('pyocd_pick_firmware_title')
     });
     if (selected) {
       filePath.value = selected;

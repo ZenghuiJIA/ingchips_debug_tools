@@ -4,6 +4,7 @@ import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated } fro
 import { buildDtmCommand, DTM_TEST_END, H4Decoder } from '../utils/bleProtocol';
 import { safeInvoke, isTauri } from '../utils/ipc';
 import { notifyWarn } from '../utils/notify';
+import { t } from '../utils/i18n';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SerialRxPayload, PortInfo } from '../types';
 import {
@@ -76,12 +77,12 @@ function receiveDtm(data: number[]) {
 }
 
 function sendDtm(data: number[]): Promise<number> {
-  if (pendingDtm) return Promise.reject(new Error('上一条 DTM 命令尚未完成'));
+  if (pendingDtm) return Promise.reject(new Error(t('ble_err_pending_dtm')));
   dtmBuffer = [];
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingDtm = null;
-      reject(new Error('DTM 应答超时，设备状态未知，请执行停止或检查设备'));
+      reject(new Error(t('ble_err_dtm_timeout')));
     }, 3000);
     pendingDtm = { resolve, reject, timer };
     safeInvoke('send_serial_data', { data, portName: dtmPort }).catch(err => {
@@ -154,14 +155,14 @@ async function loadPorts() {
 }
 
 async function ensurePortOpen() {
-  if (!selectedPort.value) throw new Error('请先选择串口');
+  if (!selectedPort.value) throw new Error(t('ble_err_select_port'));
   await safeInvoke('open_serial_port', { portName: selectedPort.value, baudRate: Number(selectedBaud.value) });
   isPortOpen.value = true;
 }
 
 async function togglePortConnection() {
   if (dtmBusy.value || isDtmRunning.value) {
-    addDtmLog('请先停止 DTM 测试，再关闭或更换串口', 'error');
+    addDtmLog(t('ble_err_stop_dtm_first'), 'error');
     return;
   }
   if (!selectedPort.value) return;
@@ -169,9 +170,9 @@ async function togglePortConnection() {
     try {
       await safeInvoke('close_serial_port', { portName: selectedPort.value });
       isPortOpen.value = false;
-      addDtmLog(`串口 [${selectedPort.value}] 已关闭`, 'info');
+      addDtmLog(t('ble_log_port_closed', { port: selectedPort.value }), 'info');
     } catch (e: any) {
-      addDtmLog(`关闭串口失败: ${e}`, 'error');
+      addDtmLog(t('ble_log_close_fail', { err: String(e) }), 'error');
     }
   } else {
     try {
@@ -180,9 +181,9 @@ async function togglePortConnection() {
         baudRate: Number(selectedBaud.value) || 115200
       });
       isPortOpen.value = true;
-      addDtmLog(`串口 [${selectedPort.value}] 已打开 @ ${selectedBaud.value} bps`, 'success');
+      addDtmLog(t('ble_log_port_opened', { port: selectedPort.value, baud: selectedBaud.value }), 'success');
     } catch (e: any) {
-      addDtmLog(`打开串口失败: ${e}`, 'error');
+      addDtmLog(t('ble_log_open_fail', { err: String(e) }), 'error');
     }
   }
 }
@@ -201,9 +202,9 @@ async function startDtmTest() {
     const response = await sendDtm(data);
     if (response !== 0) {
       isDtmRunning.value = false;
-      throw new Error('设备拒绝 DTM 测试命令');
+      throw new Error(t('ble_err_dtm_rejected'));
     }
-    addDtmLog('设备已确认启动 DTM 测试', 'success');
+    addDtmLog(t('ble_log_dtm_started'), 'success');
   } catch (err) {
     addDtmLog(String(err), 'error');
   } finally {
@@ -217,11 +218,11 @@ async function stopDtmTest() {
   try {
     dtmPort = dtmPort || selectedPort.value;
     const response = await sendDtm(DTM_TEST_END);
-    if (!(response & 0x8000)) throw new Error('未收到有效的 DTM Test End 包计数应答');
+    if (!(response & 0x8000)) throw new Error(t('ble_err_dtm_end_invalid'));
     rxPacketsCount.value = response & 0x7fff;
     dtmResultValid.value = true;
     isDtmRunning.value = false;
-    addDtmLog('设备已确认停止，返回包数: ' + rxPacketsCount.value, 'success');
+    addDtmLog(t('ble_log_dtm_stopped', { count: rxPacketsCount.value }), 'success');
   } catch (err) {
     addDtmLog(String(err), 'error');
   } finally {
@@ -238,7 +239,7 @@ function parseHciChunk(bytes: Uint8Array) {
 
   let type: HciPacket['type'] = 'RAW';
   let opcodeOrEvent = 'RAW_DATA';
-  let summary = `原始数据 (${bytes.length} 字节)`;
+  let summary = t('ble_pkt_raw_summary', { len: bytes.length });
   const fields: HciPacket['fields'] = [];
 
   if (typeByte === 0x01 && bytes.length >= 4) {
@@ -246,7 +247,7 @@ function parseHciChunk(bytes: Uint8Array) {
     const ocf = bytes[1] | ((bytes[2] & 3) << 8);
     const ogf = bytes[2] >> 2;
     opcodeOrEvent = `HCI_CMD (OGF:0x${ogf.toString(16)}, OCF:0x${ocf.toString(16)})`;
-    summary = `命令参数长: ${bytes[3]} 字节`;
+    summary = t('ble_pkt_cmd_summary', { len: bytes[3] });
     fields.push({ name: 'Type Indicator', value: '0x01 (HCI Command)' });
     fields.push({ name: 'Opcode', value: `0x${((bytes[2] << 8) | bytes[1]).toString(16).toUpperCase()}` });
     fields.push({ name: 'Parameter Length', value: `${bytes[3]} Bytes` });
@@ -259,19 +260,19 @@ function parseHciChunk(bytes: Uint8Array) {
       opcodeOrEvent = `LE_META (Sub:0x${subEvent ? subEvent.toString(16).padStart(2, '0') : '00'})`;
       if (subEvent === 0x02) {
         opcodeOrEvent = 'LE_Advertising_Report';
-        summary = `广播数据上报 (Len: ${paramLen})`;
+        summary = t('ble_pkt_adv_summary', { len: paramLen });
       } else if (subEvent === 0x0D) {
         opcodeOrEvent = 'LE_Extended_Advertising_Report';
-        summary = `扩展广播数据包 (Len: ${paramLen})`;
+        summary = t('ble_pkt_ext_adv_summary', { len: paramLen });
       } else {
         summary = `LE Meta Event (Sub: 0x${subEvent.toString(16)})`;
       }
     } else if (evtCode === 0x0E) {
       opcodeOrEvent = 'Command_Complete';
-      summary = `命令完成状态`;
+      summary = t('ble_pkt_cmd_complete');
     } else {
       opcodeOrEvent = `HCI_EVT_0x${evtCode.toString(16).toUpperCase()}`;
-      summary = `事件载荷: ${paramLen} 字节`;
+      summary = t('ble_pkt_evt_summary', { len: paramLen });
     }
     fields.push({ name: 'Type Indicator', value: '0x04 (HCI Event)' });
     fields.push({ name: 'Event Code', value: `0x${evtCode.toString(16).toUpperCase()}` });
@@ -279,7 +280,7 @@ function parseHciChunk(bytes: Uint8Array) {
   } else if (typeByte === 0x02) {
     type = 'ACL';
     opcodeOrEvent = 'HCI_ACL_Data';
-    summary = `BLE 连接数据包 (${bytes.length - 1} 字节)`;
+    summary = t('ble_pkt_acl_summary', { len: bytes.length - 1 });
   }
 
   const packet: HciPacket = {
@@ -309,7 +310,7 @@ function clearPackets() {
 // Export PCAP file helper
 function exportPcap() {
   if (hciPackets.value.length === 0) {
-    notifyWarn('暂无捕获的 HCI 报文');
+    notifyWarn(t('ble_warn_no_hci'));
     return;
   }
   const text = hciPackets.value.map(p => `[${p.timestamp}] [${p.type}] ${p.opcodeOrEvent}: ${p.rawHex}`).join('\n');
@@ -332,7 +333,7 @@ onMounted(async () => {
         isPortOpen.value = false;
         if (pendingDtm) {
           clearTimeout(pendingDtm.timer);
-          pendingDtm.reject(new Error('串口断开，测试状态未知'));
+          pendingDtm.reject(new Error(t('ble_err_port_disconnected')));
           pendingDtm = null;
         }
         h4.reset();
@@ -366,7 +367,7 @@ onUnmounted(() => {
   if (unlistenDisconnect) unlistenDisconnect();
   if (pendingDtm) {
     clearTimeout(pendingDtm.timer);
-    pendingDtm.reject(new Error('页面关闭'));
+    pendingDtm.reject(new Error(t('ble_err_page_closed')));
     pendingDtm = null;
   }
 });
@@ -381,9 +382,9 @@ onUnmounted(() => {
           <Radio class="w-4 h-4" />
         </div>
         <div>
-          <span class="font-bold text-xs text-zinc-100 font-sans">BLE 射频调试控制台与 HCI 报文解析 (RF DTM & HCI Analyzer)</span>
+          <span class="font-bold text-xs text-zinc-100 font-sans">{{ t('ble_title') }}</span>
           <p class="text-[10.5px] text-zinc-400 font-sans">
-            针对 INGChips (ING918x / ING916x) 及无线 MCU 的射频直测模式 (DTM) 与 UART H4 HCI 协议深度解析。
+            {{ t('ble_subtitle') }}
           </p>
         </div>
       </div>
@@ -391,7 +392,7 @@ onUnmounted(() => {
       <!-- Port Selector & Sub-tab Switcher -->
       <div class="flex items-center gap-2">
         <div class="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs">
-          <span class="text-zinc-500 font-mono">串口:</span>
+          <span class="text-zinc-500 font-mono">{{ t('ble_port_label') }}</span>
           <select
             v-model="selectedPort"
           :disabled="isPortOpen || isDtmRunning || dtmBusy"
@@ -403,14 +404,14 @@ onUnmounted(() => {
           </select>
         </div>
 
-        <BaudrateSelect v-model="selectedBaud" label="波特率:" />
+        <BaudrateSelect v-model="selectedBaud" :label="t('ble_baud_label')" />
 
         <button
           @click="togglePortConnection"
           class="px-2.5 py-1 rounded text-xs font-semibold border transition-colors cursor-pointer"
           :class="isPortOpen ? 'bg-rose-950/70 border-rose-800 text-rose-300 hover:bg-rose-900/80' : 'bg-emerald-950/70 border-emerald-800 text-emerald-300 hover:bg-emerald-900/80'"
         >
-          {{ isPortOpen ? '断开' : '连接' }}
+          {{ isPortOpen ? t('ble_btn_disconnect') : t('ble_btn_connect') }}
         </button>
 
         <div class="flex items-center bg-zinc-950 border border-zinc-800 rounded p-0.5 text-xs">
@@ -419,14 +420,14 @@ onUnmounted(() => {
             class="px-3 py-1 rounded transition-colors font-medium"
             :class="activeSubTab === 'dtm' ? 'bg-zinc-800 text-blue-400 font-bold' : 'text-zinc-400 hover:text-zinc-200'"
           >
-            RF DTM 射频测试
+            {{ t('ble_tab_dtm') }}
           </button>
           <button
             @click="activeSubTab = 'hci_trace'"
             class="px-3 py-1 rounded transition-colors font-medium flex items-center gap-1.5"
             :class="activeSubTab === 'hci_trace' ? 'bg-zinc-800 text-cyan-400 font-bold' : 'text-zinc-400 hover:text-zinc-200'"
           >
-            <span>HCI 协议报文追踪</span>
+            <span>{{ t('ble_tab_hci') }}</span>
             <span class="text-[10px] px-1 py-0.2 rounded-full bg-cyan-950 text-cyan-300 font-mono">{{ hciPackets.length }}</span>
           </button>
         </div>
@@ -438,28 +439,28 @@ onUnmounted(() => {
       <!-- Left: Test Parameters Configuration -->
       <div class="w-80 border-r border-zinc-800 bg-zinc-900/40 p-4 space-y-4 overflow-y-auto shrink-0 text-xs">
         <div>
-          <label class="block text-zinc-400 text-[11px] mb-1 font-medium">测试模式 (Mode)</label>
+          <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('ble_mode_label') }}</label>
           <div class="grid grid-cols-2 gap-2">
             <button
               @click="dtmMode = 'tx'"
               class="py-1.5 rounded font-bold border transition-colors"
               :class="dtmMode === 'tx' ? 'bg-blue-600 text-zinc-950 border-blue-500' : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:bg-zinc-800'"
             >
-              发射测试 (Tx Test)
+              {{ t('ble_mode_tx') }}
             </button>
             <button
               @click="dtmMode = 'rx'"
               class="py-1.5 rounded font-bold border transition-colors"
               :class="dtmMode === 'rx' ? 'bg-emerald-600 text-zinc-950 border-emerald-500' : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:bg-zinc-800'"
             >
-              接收测试 (Rx Test)
+              {{ t('ble_mode_rx') }}
             </button>
           </div>
         </div>
 
         <div>
           <div class="flex items-center justify-between text-zinc-400 text-[11px] mb-1">
-            <span class="font-medium">射频信道 (Channel)</span>
+            <span class="font-medium">{{ t('ble_channel_label') }}</span>
             <span class="font-mono text-cyan-400">CH {{ dtmChannel }} ({{ 2402 + dtmChannel * 2 }} MHz)</span>
           </div>
           <select
@@ -468,43 +469,43 @@ onUnmounted(() => {
             class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-200 outline-none font-mono"
           >
             <option v-for="ch in channelsList" :key="ch.ch" :value="ch.ch">
-              CH {{ ch.ch }} - {{ ch.freq }} MHz {{ ch.isAdv ? '[广播信道]' : '' }}
+              CH {{ ch.ch }} - {{ ch.freq }} MHz {{ ch.isAdv ? t('ble_adv_badge') : '' }}
             </option>
           </select>
         </div>
 
         <div>
-          <label class="block text-zinc-400 text-[11px] mb-1 font-medium">物理层 PHY</label>
+          <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('ble_phy_label') }}</label>
           <select
             v-model="dtmPhy"
                 :disabled="isDtmRunning || dtmBusy"
             class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-200 outline-none"
           >
-            <option value="1M">LE 1M PHY (标准)</option>
-            <option disabled value="2M">LE 2M PHY (高速)</option>
-            <option disabled value="coded_s8">LE Coded (S=8, 125kbps 远距离)</option>
+            <option value="1M">{{ t('ble_phy_1m') }}</option>
+            <option disabled value="2M">{{ t('ble_phy_2m') }}</option>
+            <option disabled value="coded_s8">{{ t('ble_phy_coded_s8') }}</option>
             <option disabled value="coded_s2">LE Coded (S=2, 500kbps)</option>
           </select>
         </div>
 
         <template v-if="dtmMode === 'tx'">
           <div>
-            <label class="block text-zinc-400 text-[11px] mb-1 font-medium">载荷序列类型 (Payload)</label>
+            <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('ble_payload_label') }}</label>
             <select
               v-model="dtmPayloadType"
               :disabled="isDtmRunning || dtmBusy"
               class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-200 outline-none"
             >
-              <option value="prbs9">PRBS9 (伪随机二进制序列 9)</option>
-              <option value="1010">10101010 序列</option>
-              <option value="1111">11110000 序列</option>
-              <option disabled value="single_carrier">单载波持续发射 (CW Unmodulated)</option>
+              <option value="prbs9">{{ t('ble_payload_prbs9') }}</option>
+              <option value="1010">{{ t('ble_payload_1010') }}</option>
+              <option value="1111">{{ t('ble_payload_1111') }}</option>
+              <option disabled value="single_carrier">{{ t('ble_payload_cw') }}</option>
             </select>
           </div>
 
           <div>
             <div class="flex items-center justify-between text-zinc-400 text-[11px] mb-1">
-              <span class="font-medium">数据包长度 (Bytes)</span>
+              <span class="font-medium">{{ t('ble_pkt_len_label') }}</span>
               <span class="font-mono text-emerald-400">{{ dtmPacketLength }} B</span>
             </div>
             <input
@@ -526,7 +527,7 @@ onUnmounted(() => {
             class="w-full py-2 bg-blue-600 hover:bg-blue-500 text-zinc-950 font-bold rounded shadow-sm transition-all flex items-center justify-center gap-1.5"
           >
             <Play class="w-4 h-4 fill-current" />
-            <span>开始 {{ dtmMode.toUpperCase() }} 射频测试</span>
+            <span>{{ t('ble_btn_start_dtm', { mode: dtmMode.toUpperCase() }) }}</span>
           </button>
           <button
             v-else
@@ -535,7 +536,7 @@ onUnmounted(() => {
             class="w-full py-2 bg-rose-600 hover:bg-rose-500 text-zinc-100 font-bold rounded shadow-sm transition-all flex items-center justify-center gap-1.5 animate-pulse"
           >
             <Square class="w-4 h-4 fill-current" />
-            <span>停止测试并获取报告</span>
+            <span>{{ t('ble_btn_stop_dtm') }}</span>
           </button>
         </div>
       </div>
@@ -545,17 +546,17 @@ onUnmounted(() => {
         <!-- Live Metrics Cards -->
         <div class="p-4 grid grid-cols-3 gap-3 bg-zinc-900/30 border-b border-zinc-800">
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-            <div class="text-[11px] text-zinc-400">测试运行状态</div>
+            <div class="text-[11px] text-zinc-400">{{ t('ble_stat_running') }}</div>
             <div class="text-lg font-bold font-mono mt-1" :class="isDtmRunning ? 'text-emerald-400 animate-pulse' : 'text-zinc-500'">
               {{ isDtmRunning ? 'RUNNING' : 'IDLE' }}
             </div>
           </div>
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-            <div class="text-[11px] text-zinc-400">已接收数据包数 (Rx Packets)</div>
+            <div class="text-[11px] text-zinc-400">{{ t('ble_stat_rx_pkts') }}</div>
             <div class="text-lg font-bold font-mono text-cyan-400 mt-1">{{ rxPacketsCount }}</div>
           </div>
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-            <div class="text-[11px] text-zinc-400">误包率估算 (PER %)</div>
+            <div class="text-[11px] text-zinc-400">{{ t('ble_stat_per') }}</div>
             <div class="text-lg font-bold font-mono text-amber-400 mt-1">{{ rxPerRate }}%</div>
           </div>
         </div>
@@ -563,8 +564,8 @@ onUnmounted(() => {
         <!-- DTM Operation Log -->
         <div class="flex-1 p-3 flex flex-col overflow-hidden">
           <div class="flex items-center justify-between text-xs text-zinc-400 mb-2">
-            <span class="font-semibold">DTM 控制执行日志</span>
-            <button @click="dtmLogs = []" class="text-[11px] text-zinc-500 hover:text-zinc-300">清空</button>
+            <span class="font-semibold">{{ t('ble_dtm_log_title') }}</span>
+            <button @click="dtmLogs = []" class="text-[11px] text-zinc-500 hover:text-zinc-300">{{ t('common_clear') }}</button>
           </div>
           <div class="flex-1 bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 font-mono text-[11px] overflow-y-auto space-y-1.5">
             <div
@@ -609,7 +610,7 @@ onUnmounted(() => {
           <input
             v-model="filterKeyword"
             class="bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1 text-xs text-zinc-200 outline-none w-64 placeholder:text-zinc-600"
-            placeholder="过滤 Opcode / 事件 / MAC 地址..."
+            :placeholder="t('ble_hci_filter_placeholder')"
           />
         </div>
 
@@ -619,13 +620,13 @@ onUnmounted(() => {
             class="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded text-xs flex items-center gap-1 border border-zinc-700 transition-colors"
           >
             <Download class="w-3.5 h-3.5 text-cyan-400" />
-            <span>导出报文记录</span>
+            <span>{{ t('ble_btn_export_hci') }}</span>
           </button>
           <button
             @click="clearPackets"
             class="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-zinc-200 rounded text-xs transition-colors"
           >
-            清空
+            {{ t('common_clear') }}
           </button>
         </div>
       </div>
@@ -637,12 +638,12 @@ onUnmounted(() => {
           <table class="w-full text-left text-xs border-collapse">
             <thead class="bg-zinc-900 text-zinc-400 text-[11px] font-mono sticky top-0 border-b border-zinc-800">
               <tr>
-                <th class="p-2 w-16 text-center">序号</th>
-                <th class="p-2 w-28">时间</th>
-                <th class="p-2 w-20">类型</th>
-                <th class="p-2 w-48">事件 / Opcode</th>
-                <th class="p-2 w-16">长度</th>
-                <th class="p-2">摘要信息</th>
+                <th class="p-2 w-16 text-center">{{ t('ble_col_seq') }}</th>
+                <th class="p-2 w-28">{{ t('ble_col_time') }}</th>
+                <th class="p-2 w-20">{{ t('ble_col_type') }}</th>
+                <th class="p-2 w-48">{{ t('ble_col_evt') }}</th>
+                <th class="p-2 w-16">{{ t('ble_col_len') }}</th>
+                <th class="p-2">{{ t('ble_col_summary') }}</th>
               </tr>
             </thead>
             <tbody class="font-mono text-[11.5px] divide-y divide-zinc-900">
@@ -681,7 +682,7 @@ onUnmounted(() => {
           <div v-if="selectedPacket" class="flex-1 flex gap-4 overflow-hidden">
             <!-- Fields Decoded Tree -->
             <div class="w-1/2 border border-zinc-800 rounded p-2.5 overflow-y-auto font-sans text-xs space-y-1.5">
-              <div class="font-bold text-zinc-300 pb-1 border-b border-zinc-800 text-[11px]">字段解码 (Decoded Fields)</div>
+              <div class="font-bold text-zinc-300 pb-1 border-b border-zinc-800 text-[11px]">{{ t('ble_decoded_fields') }}</div>
               <div
                 v-for="(f, fIdx) in selectedPacket.fields"
                 :key="fIdx"
@@ -694,7 +695,7 @@ onUnmounted(() => {
 
             <!-- Raw Hex Dump -->
             <div class="flex-1 border border-zinc-800 rounded p-2.5 overflow-y-auto font-mono text-xs">
-              <div class="font-bold text-zinc-300 pb-1 border-b border-zinc-800 text-[11px] font-sans">原始数据 (Hex Stream)</div>
+              <div class="font-bold text-zinc-300 pb-1 border-b border-zinc-800 text-[11px] font-sans">{{ t('ble_raw_hex') }}</div>
               <p class="text-zinc-400 mt-2 leading-relaxed tracking-wider break-all text-[11px]">
                 {{ selectedPacket.rawHex }}
               </p>
@@ -702,7 +703,7 @@ onUnmounted(() => {
           </div>
 
           <div v-else class="flex-1 flex items-center justify-center text-zinc-600 text-xs">
-            点击上方报文列表中任意一条记录查看协议详细解码与原始十六进制
+            {{ t('ble_select_pkt_hint') }}
           </div>
         </div>
       </div>

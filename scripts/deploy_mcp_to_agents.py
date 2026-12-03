@@ -9,19 +9,32 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parent
 
-candidates = [
-    # Native runtime keeps the common MCP/UI/serial path free of Python.
-    ROOT_DIR / "bin" / "hil-native.exe",
-    ROOT_DIR / "build_dist" / "hil-native.exe",
-    ROOT_DIR / "bin" / "hil-daemon-x86_64-pc-windows-msvc.exe",
-]
+if sys.platform == "win32":
+    candidates = [
+        # Native runtime keeps the common MCP/UI/serial path free of Python.
+        ROOT_DIR / "bin" / "hil-native.exe",
+        ROOT_DIR / "build_dist" / "hil-native.exe",
+        ROOT_DIR / "bin" / "hil-daemon-x86_64-pc-windows-msvc.exe",
+    ]
+else:
+    candidates = [
+        ROOT_DIR / "bin" / "hil-native",
+        ROOT_DIR / "build_dist" / "hil-native",
+        ROOT_DIR / "src-tauri" / "binaries" / "hil-native",
+        ROOT_DIR / "bin" / "hil-daemon-x86_64-unknown-linux-gnu",
+        ROOT_DIR / "src-tauri" / "binaries" / "hil-daemon-x86_64-unknown-linux-gnu",
+    ]
 # 动态寻找 release/AI-HIL-Debugger-*/bin 下的 daemon
 release_dir = ROOT_DIR / "release"
 if release_dir.exists():
     for sub in release_dir.glob("AI-HIL-Debugger-*"):
         if sub.is_dir():
-            candidates.append(sub / "bin" / "hil-native.exe")
-            candidates.append(sub / "bin" / "hil-daemon-x86_64-pc-windows-msvc.exe")
+            if sys.platform == "win32":
+                candidates.append(sub / "bin" / "hil-native.exe")
+                candidates.append(sub / "bin" / "hil-daemon-x86_64-pc-windows-msvc.exe")
+            else:
+                candidates.append(sub / "bin" / "hil-native")
+                candidates.append(sub / "bin" / "hil-daemon-x86_64-unknown-linux-gnu")
 
 found_exe = next((p for p in candidates if p.exists()), candidates[0])
 DAEMON_EXE = str(found_exe)
@@ -52,7 +65,9 @@ def is_same_daemon(cmd_str: str) -> bool:
             return True
         if p1.exists() and p1.name.lower() in {
             "hil-native.exe",
+            "hil-native",
             "hil-daemon-x86_64-pc-windows-msvc.exe",
+            "hil-daemon-x86_64-unknown-linux-gnu",
         }:
             return True
     except Exception:

@@ -19,26 +19,29 @@ fn dispatch(
             None => Ok(json!({
                 "status": "standalone",
                 "owner": "mcp-native",
+                "control_mode": "shared",
                 "serial_sessions": [],
-                "capabilities": {"serial_read": true, "serial_write": true, "serial_close": true, "serial_reset": false}
+                "capabilities": {
+                    "serial_read": true,
+                    "serial_read_tx": true,
+                    "serial_open": true,
+                    "serial_write": true,
+                    "serial_close": true,
+                    "serial_reset": true,
+                    "serial_lines": true,
+                    "serial_reconfigure": true
+                }
             })),
         },
         "get_serial_snapshot" => hil_runtime::ui_bridge::call("get_serial_snapshot", args)?
             .ok_or_else(|| "Desktop UI bridge is not available; no shared serial snapshot exists".into()),
         "list_serial_ports" | "open_serial_port" | "close_serial_port" | "send_serial_data"
-        | "read_serial_data" => match hil_runtime::ui_bridge::call(method, args)? {
-            Some(value) => Ok(value),
-            None => hil_runtime::serial_api::dispatch(method, args),
-        },
-        "reset_serial" => match hil_runtime::ui_bridge::call(method, args)? {
-            Some(value) => Ok(value),
-            None => {
-                if bridge.is_none() {
-                    *bridge = Some(Bridge::start()?);
-                }
-                bridge.as_mut().unwrap().call(method, args.clone(), Duration::from_secs(30))
+        | "read_serial_data" | "set_serial_lines" | "reconfigure_serial" | "reset_serial" => {
+            match hil_runtime::ui_bridge::call(method, args)? {
+                Some(value) => Ok(value),
+                None => hil_runtime::serial_api::dispatch(method, args),
             }
-        },
+        }
         "read_memory_image" | "inspect_firmware_file" | "merge_hex_files" | "merge_bin_files" => {
             hil_runtime::image::dispatch(method, args)
         }
@@ -324,7 +327,11 @@ fn run() -> Result<(), String> {
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 Ok(match dispatch(&jobs, &mut bridge, name, &args) {
                     Ok(value) => {
-                        json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
+                        let is_error = matches!(
+                            value.get("status").and_then(|v| v.as_str()),
+                            Some("error" | "resource_busy")
+                        );
+                        json!({"content":[{"type":"text","text":value.to_string()}],"isError":is_error})
                     }
                     Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
                 })

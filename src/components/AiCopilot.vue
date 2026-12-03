@@ -72,25 +72,25 @@ async function handleSendMessage(customPrompt?: string) {
     // Check if query matches hardware actions for direct MCP tool execution
     const intent = parseHardwareIntent(prompt);
     if (!intent) {
-      addMessage('assistant', '未执行硬件操作。此页支持完整快捷命令，不解析自由问答。请使用下方快捷按钮；写内存必须明确提供地址和值。');
+      addMessage('assistant', t('ai_msg_no_hw_exec'));
       return;
     }
     let probeId: string | null = null;
     let portName: string | null = null;
     if (['fault', 'read', 'write', 'read_core_registers', 'reset_target_swd'].includes(intent.action)) {
       const probes = await safeInvoke<any[]>('pyocd_list_probes');
-      if (probes.length !== 1) throw new Error('需要且仅允许连接一只探针；多探针请在对应工具页明确选择');
+      if (probes.length !== 1) throw new Error(t('ai_err_single_probe'));
       probeId = probes[0].unique_id;
     }
     if (intent.action === 'reset' || intent.action === 'boot') {
       const ports = await safeInvoke<string[]>('list_active_serial_sessions');
-      if (ports.length !== 1) throw new Error('请保留一个已连接的目标串口再执行复位');
+      if (ports.length !== 1) throw new Error(t('ai_err_single_port'));
       portName = ports[0];
     }
 
     if (intent.action === 'fault') {
       // Execute diagnose_hardfault tool
-      addMessage('assistant', '正在调用 MCP 硬件工具 `diagnose_hardfault` 读取 ARM Cortex-M 寄存器现场...', {
+      addMessage('assistant', t('ai_msg_calling_hf'), {
         name: 'diagnose_hardfault',
         arguments: { target_override: 'cortex_m' },
         status: 'running'
@@ -110,33 +110,33 @@ async function handleSendMessage(customPrompt?: string) {
       };
 
       // Formulate detailed AI analysis
-      let aiAnalysis = `### 🔍 Cortex-M HardFault 智能分析报告\n\n`;
-      aiAnalysis += `- **程序崩溃计数器 (PC)**: \`${res.raw_dump?.core_registers?.PC || 'N/A'}\`\n`;
-      aiAnalysis += `- **异常返回状态 (LR/EXC_RETURN)**: \`${res.raw_dump?.core_registers?.LR || 'N/A'}\`\n`;
-      aiAnalysis += `- **主栈指针 (MSP)**: \`${res.raw_dump?.core_registers?.MSP || 'N/A'}\`\n\n`;
+      let aiAnalysis = t('ai_hf_report_header');
+      aiAnalysis += t('ai_hf_pc', { val: res.raw_dump?.core_registers?.PC || 'N/A' });
+      aiAnalysis += t('ai_hf_lr', { val: res.raw_dump?.core_registers?.LR || 'N/A' });
+      aiAnalysis += t('ai_hf_msp', { val: res.raw_dump?.core_registers?.MSP || 'N/A' });
 
       const flags = res.raw_dump?.cfsr_decoded?.flags || [];
       if (flags.length > 0) {
-        aiAnalysis += `#### 🚨 触发的硬件故障位:\n`;
+        aiAnalysis += t('ai_hf_flags_hdr');
         for (const f of flags) {
           aiAnalysis += `- \`${f}\`\n`;
         }
       }
 
       if (res.recommendations && res.recommendations.length > 0) {
-        aiAnalysis += `\n#### 💡 修复与排查建议:\n`;
+        aiAnalysis += t('ai_hf_recs_hdr');
         for (const r of res.recommendations) {
           aiAnalysis += `1. ${r}\n`;
         }
       } else {
-        aiAnalysis += `\n单片机当前处于常规运行或未发生严重总线冲突，可复位后继续追踪。`;
+        aiAnalysis += t('ai_hf_healthy');
       }
 
       addMessage('assistant', aiAnalysis);
 
     } else if (intent.action === 'reset') {
       // Execute hardware reset tool
-      addMessage('assistant', '正在通过 MCP 硬件引脚状态机下发 `normal_reset` (RTS 设为 0 -> 100ms DTR 复位脉冲)...', {
+      addMessage('assistant', t('ai_msg_calling_reset'), {
         name: 'hardware_serial_control',
         arguments: { action: 'normal_reset' },
         status: 'running'
@@ -151,10 +151,10 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      addMessage('assistant', '✅ 单片机普通复位完成。RTS 保持 0 (正常态)，DTR 复位完成，MCU 正在从 Flash 起始地址正常重启运行。');
+      addMessage('assistant', t('ai_msg_reset_done'));
 
     } else if (intent.action === 'probes') {
-      addMessage('assistant', '正在通过 MCP 协议扫描系统总线上的调试器探针...', {
+      addMessage('assistant', t('ai_msg_scanning_probes'), {
         name: 'list_probes',
         arguments: {},
         status: 'running'
@@ -170,13 +170,13 @@ async function handleSendMessage(customPrompt?: string) {
       };
 
       if (probes.length > 0) {
-        addMessage('assistant', `✅ 成功枚举到 **${probes.length}** 个硬件调试器探针：\n- **设备**: ${probes[0].description}\n- **探针 Unique ID**: \`${probes[0].unique_id}\`\n- **协议后端**: CMSIS-DAP / WinUSB`);
+        addMessage('assistant', t('ai_msg_probes_found', { count: probes.length, desc: probes[0].description, id: probes[0].unique_id }));
       } else {
-        addMessage('assistant', '⚠️ 未发现已连接的 DAPLink / CMSIS-DAP 探针，请检查 USB 接口与供电。');
+        addMessage('assistant', t('ai_msg_no_probes'));
       }
 
     } else if (intent.action === 'boot') {
-      addMessage('assistant', '正在通过 MCP 状态机触发进入 ISP Bootloader 模式 (RTS 设为 1 -> 等待 500ms 电平建立 -> 100ms DTR 复位脉冲)...', {
+      addMessage('assistant', t('ai_msg_calling_boot'), {
         name: 'hardware_serial_control',
         arguments: { action: 'bootloader_reset' },
         status: 'running'
@@ -191,14 +191,14 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      addMessage('assistant', '⚡ 单片机已成功切换至 System Bootloader (ISP) 引导模式 (RTS 1 维持 500ms 后复位触发)！');
+      addMessage('assistant', t('ai_msg_boot_done'));
 
     } else if (intent.action === 'read') {
       // Parse address if specified
       const targetAddr = intent.address!;
       const count = 16;
 
-      addMessage('assistant', `正在调用 MCP 工具 \`read_memory\` 读取内存地址 ${targetAddr}...`, {
+      addMessage('assistant', t('ai_msg_reading_mem', { addr: targetAddr }), {
         name: 'read_memory',
         arguments: { address: targetAddr, count, target_override: 'cortex_m' },
         status: 'running'
@@ -218,13 +218,13 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      addMessage('assistant', `✅ 成功通过 MCP 读取内存 **${res.address || targetAddr}** (16 字节):\n\`\`\`\nHEX: ${res.hex_dump || 'N/A'}\n\`\`\`\n原始字节: \`[${res.bytes?.join(', ')}]\``);
+      addMessage('assistant', t('ai_msg_read_mem_done', { addr: res.address || targetAddr, hex: res.hex_dump || 'N/A', bytes: res.bytes?.join(', ') || '' }));
 
     } else if (intent.action === 'write') {
       const targetAddr = intent.address!;
       const valStr = intent.value!;
 
-      addMessage('assistant', `正在调用 MCP 工具 \`write_memory\` 向地址 ${targetAddr} 写入 ${valStr}...`, {
+      addMessage('assistant', t('ai_msg_writing_mem', { addr: targetAddr, val: valStr }), {
         name: 'write_memory',
         arguments: { address: targetAddr, value: valStr, target_override: 'cortex_m' },
         status: 'running'
@@ -244,10 +244,10 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      addMessage('assistant', `✅ 成功通过 MCP 向内存 **${res.address || targetAddr}** 写入 **${res.value || valStr}**！状态: \`${res.status}\``);
+      addMessage('assistant', t('ai_msg_write_mem_done', { addr: res.address || targetAddr, val: res.value || valStr, status: res.status || 'ok' }));
 
     } else if (intent.action === 'list_serial_ports') {
-      addMessage('assistant', '正在通过 MCP 扫描系统可用串口及 USB CDC 设备...', {
+      addMessage('assistant', t('ai_msg_scanning_serial'), {
         name: 'list_serial_ports',
         arguments: {},
         status: 'running'
@@ -263,26 +263,26 @@ async function handleSendMessage(customPrompt?: string) {
       };
 
       if (ports && ports.length > 0) {
-        let msg = `✅ 成功枚举到 **${ports.length}** 个可用串口：\n`;
+        let msg = t('ai_msg_serial_found', { count: ports.length });
         for (const p of ports) {
-          const dap = p.is_daplink ? ' *(DAPLink 虚拟串口)*' : '';
+          const dap = p.is_daplink ? t('ai_msg_daplink_vcp') : '';
           const desc = p.usb_info?.description ? ` - ${p.usb_info.description}` : '';
           msg += `- **${p.port_name}**${dap}${desc}\n`;
         }
         addMessage('assistant', msg);
       } else {
-        addMessage('assistant', '⚠️ 未发现系统可用串口，请检查硬件连接或驱动。');
+        addMessage('assistant', t('ai_msg_no_serial'));
       }
 
     } else if (intent.action === 'read_serial_data') {
       const activeSessions = await safeInvoke<string[]>('list_active_serial_sessions');
       if (!activeSessions || activeSessions.length === 0) {
-        addMessage('assistant', '⚠️ 当前没有已连接的串口会话。请先在串口助手连接目标串口，或通过 MCP 打开串口。');
+        addMessage('assistant', t('ai_msg_no_serial_sess'));
         return;
       }
       const targetPort = intent.port || activeSessions[0];
 
-      addMessage('assistant', `正在读取串口 **${targetPort}** 的最新接收数据...`, {
+      addMessage('assistant', t('ai_msg_reading_serial', { port: targetPort }), {
         name: 'read_serial_data',
         arguments: { port_name: targetPort, max_bytes: 50 },
         status: 'running'
@@ -306,23 +306,23 @@ async function handleSendMessage(customPrompt?: string) {
       if (rxEvents.length > 0) {
         const lastFew = rxEvents.slice(-10);
         let snippet = lastFew.map((e: any) => `[+${Math.round(e.elapsed_ms)}ms] ${e.data}`).join('\n');
-        addMessage('assistant', `✅ 从串口 **${targetPort}** 读取到最新 ${rxEvents.length} 条数据片段：\n\`\`\`text\n${snippet}\n\`\`\``);
+        addMessage('assistant', t('ai_msg_read_serial_done', { port: targetPort, count: rxEvents.length, snippet }));
       } else if (events.length > 0) {
-        addMessage('assistant', `ℹ️ 串口 **${targetPort}** 记录中包含 ${events.length} 条历史事件，暂无最新 RX 接收数据。`);
+        addMessage('assistant', t('ai_msg_serial_no_rx', { port: targetPort, count: events.length }));
       } else {
-        addMessage('assistant', `ℹ️ 串口 **${targetPort}** 缓冲区当前为空，尚未收到数据。`);
+        addMessage('assistant', t('ai_msg_serial_empty', { port: targetPort }));
       }
 
     } else if (intent.action === 'send_serial_data') {
       const activeSessions = await safeInvoke<string[]>('list_active_serial_sessions');
       if (!activeSessions || activeSessions.length === 0) {
-        addMessage('assistant', '⚠️ 当前没有已连接的串口会话，无法下发数据。请先在串口助手连接目标串口。');
+        addMessage('assistant', t('ai_msg_no_serial_send'));
         return;
       }
       const targetPort = intent.port || activeSessions[0];
       const payloadStr = intent.data || '';
 
-      addMessage('assistant', `正在向串口 **${targetPort}** 下发数据...`, {
+      addMessage('assistant', t('ai_msg_sending_serial', { port: targetPort }), {
         name: 'send_serial_data',
         arguments: { port_name: targetPort, data: payloadStr },
         status: 'running'
@@ -350,10 +350,10 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      addMessage('assistant', `✅ 成功向串口 **${targetPort}** 发送 ${sentBytes ?? rawBytes.length} 字节数据！`);
+      addMessage('assistant', t('ai_msg_send_serial_done', { port: targetPort, count: sentBytes ?? rawBytes.length }));
 
     } else if (intent.action === 'read_core_registers') {
-      addMessage('assistant', '正在调用 MCP 硬件工具 `read_core_registers` 读取 Cortex-M 核心寄存器...', {
+      addMessage('assistant', t('ai_msg_reading_regs'), {
         name: 'read_core_registers',
         arguments: { target_override: 'cortex_m' },
         status: 'running'
@@ -371,9 +371,7 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      let table = `### 📊 ARM Cortex-M 核心寄存器状态\n\n`;
-      table += `| 寄存器 | 32 位十六进制值 | 寄存器 | 32 位十六进制值 |\n`;
-      table += `| :--- | :--- | :--- | :--- |\n`;
+      let table = t('ai_regs_header');
       const regs = res?.registers || res || {};
       const pairs = [
         ['R0', 'R1'], ['R2', 'R3'], ['R4', 'R5'], ['R6', 'R7'],
@@ -388,7 +386,7 @@ async function handleSendMessage(customPrompt?: string) {
       addMessage('assistant', table);
 
     } else if (intent.action === 'reset_target_swd') {
-      addMessage('assistant', '正在通过 SWD 调试探针下发目标复位指令...', {
+      addMessage('assistant', t('ai_msg_swd_reset'), {
         name: 'reset_target',
         arguments: { halt: false, target_override: 'cortex_m' },
         status: 'running'
@@ -407,29 +405,23 @@ async function handleSendMessage(customPrompt?: string) {
         status: 'success'
       };
 
-      addMessage('assistant', '✅ 已通过 SWD 接口下发硬件复位命令，MCU 核心已重启并正常运行。');
+      addMessage('assistant', t('ai_msg_swd_reset_done'));
 
     } else {
       // General Embedded AI guidance
       setTimeout(() => {
-        addMessage(
-          'assistant',
-          `您好！我是您的嵌入式 HIL 硬件智能助手。我已经通过 MCP (Model Context Protocol) 直连您的 DAPLink 调试器。\n\n您可以随时指示我执行：\n- 🔍 **“检测当前连接的硬件调试探针”**\n- 📖 **“读取 RAM 内存 0x20000000”**\n- ✏️ **“写入 RAM 内存 0x20000000 0x12345678”**\n- 🔍 **“分析当前单片机 HardFault 崩溃原因”**\n- 🔄 **“复位单片机并重启”**\n- ⚡ **“切换至 ISP Bootloader 引导模式”**`
-        );
+        addMessage('assistant', t('ai_msg_welcome'));
       }, 500);
     }
   } catch (err: any) {
-    addMessage('assistant', `❌ MCP Tool 执行失败: ${err}`);
+    addMessage('assistant', t('ai_msg_tool_fail', { err: String(err) }));
   } finally {
     isThinking.value = false;
   }
 }
 
 onMounted(() => {
-  addMessage(
-    'assistant',
-    '👋 欢迎使用 AI-HIL 嵌入式硬件助手！原生支持 **MCP 协议**，我可以直接控制 DAPLink 引脚状态机、SWD 调试总线以及 Cortex-M 故障寄存器。点击下方快捷指令或直接提问。'
-  );
+  addMessage('assistant', t('ai_msg_welcome'));
 });
 </script>
 
@@ -439,11 +431,11 @@ onMounted(() => {
     <div class="bg-zinc-900 border-b border-zinc-800 px-4 py-2.5 flex items-center justify-between">
       <div class="flex items-center gap-2">
         <Sparkles class="w-4 h-4 text-emerald-400" />
-        <span class="font-bold text-zinc-200">AI 嵌入式 HIL 智能助手 (MCP Native)</span>
+        <span class="font-bold text-zinc-200">{{ t('ai_header_title') }}</span>
       </div>
       <div class="flex items-center gap-2 text-[11px] text-zinc-400">
         <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-        <span>快捷命令模式 · 执行时检查连接</span>
+        <span>{{ t('ai_header_mode') }}</span>
       </div>
     </div>
 
@@ -535,7 +527,7 @@ onMounted(() => {
     <!-- Quick Action Chips -->
     <div class="bg-zinc-900/40 border-t border-zinc-800/60 px-4 py-2 flex items-center gap-2 overflow-x-auto select-none">
       <button
-        @click="handleSendMessage('分析当前单片机 HardFault 故障原因')"
+        @click="handleSendMessage(t('ai_prompt_hardfault'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <AlertCircle class="w-3.5 h-3.5 text-rose-400" />
@@ -543,7 +535,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('复位单片机并重启')"
+        @click="handleSendMessage(t('ai_prompt_reset'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <RotateCcw class="w-3.5 h-3.5 text-sky-400" />
@@ -551,7 +543,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('切换至 ISP Bootloader 引导模式')"
+        @click="handleSendMessage(t('ai_prompt_boot'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Zap class="w-3.5 h-3.5 text-amber-400" />
@@ -559,7 +551,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('检测当前连接的硬件调试探针')"
+        @click="handleSendMessage(t('ai_prompt_probes'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Cpu class="w-3.5 h-3.5 text-emerald-400" />
@@ -567,7 +559,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('读取 RAM 内存 0x20000000')"
+        @click="handleSendMessage(t('ai_prompt_read_ram'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Binary class="w-3.5 h-3.5 text-emerald-400" />
@@ -575,7 +567,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('写入 RAM 内存 0x20000000 0x12345678')"
+        @click="handleSendMessage(t('ai_prompt_write_ram'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Binary class="w-3.5 h-3.5 text-indigo-400" />
@@ -583,7 +575,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('扫描可用串口')"
+        @click="handleSendMessage(t('ai_prompt_scan_serial'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Radio class="w-3.5 h-3.5 text-cyan-400" />
@@ -591,7 +583,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('读取串口最新数据')"
+        @click="handleSendMessage(t('ai_prompt_read_serial'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Terminal class="w-3.5 h-3.5 text-lime-400" />
@@ -599,7 +591,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('读取 CPU 核心寄存器')"
+        @click="handleSendMessage(t('ai_prompt_core_regs'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <Layers class="w-3.5 h-3.5 text-purple-400" />
@@ -607,7 +599,7 @@ onMounted(() => {
       </button>
 
       <button
-        @click="handleSendMessage('SWD 目标复位')"
+        @click="handleSendMessage(t('ai_prompt_reset_swd'))"
         class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs border border-zinc-700 transition-colors shrink-0"
       >
         <RotateCcw class="w-3.5 h-3.5 text-pink-400" />

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted } from 'vue';
 import { toasts, confirmState, dismissToast, resolveConfirm } from '../utils/notify';
+import { t } from '../utils/i18n';
 import { CheckCircle2, AlertTriangle, AlertCircle, Info, X } from '@lucide/vue';
 
 function onKeydown(e: KeyboardEvent) {
@@ -50,7 +51,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
     >
       <div class="bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl w-full max-w-md overflow-hidden text-xs text-zinc-200">
         <div class="px-5 py-3.5 border-b border-zinc-800 bg-zinc-950/60 font-semibold text-sm text-zinc-100">
-          {{ confirmState.title }}
+          {{ confirmState.title || t('common_confirm_title') }}
         </div>
         <div class="px-5 py-4 whitespace-pre-wrap leading-relaxed text-zinc-300">
           {{ confirmState.message }}
@@ -61,14 +62,14 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown));
             @click="resolveConfirm(false)"
             class="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition-colors"
           >
-            取消
+            {{ t('common_cancel') }}
           </button>
           <button
             type="button"
             @click="resolveConfirm(true)"
             class="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-medium transition-colors"
           >
-            确认
+            {{ t('common_confirm') }}
           </button>
         </div>
       </div>

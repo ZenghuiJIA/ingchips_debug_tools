@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue';
+import { t } from '../utils/i18n';
 import {
   type BitWidth,
   maskValue,
@@ -85,7 +86,7 @@ function syncInputsFromValue(val: bigint) {
 function handleHexInput() {
   const parsed = parseInputToBigInt(hexInput.value, 16);
   if (parsed !== null) {
-    recordHistory('编辑 HEX', parsed);
+    recordHistory(t('rc_act_edit_hex'), parsed);
   }
 }
 
@@ -93,7 +94,7 @@ function handleHexInput() {
 function handleDecInput() {
   const parsed = parseInputToBigInt(decInput.value, 10);
   if (parsed !== null) {
-    recordHistory('编辑 DEC', parsed);
+    recordHistory(t('rc_act_edit_dec'), parsed);
   }
 }
 
@@ -101,7 +102,7 @@ function handleDecInput() {
 function handleOctInput() {
   const parsed = parseInputToBigInt(octInput.value, 8);
   if (parsed !== null) {
-    recordHistory('编辑 OCT', parsed);
+    recordHistory(t('rc_act_edit_oct'), parsed);
   }
 }
 
@@ -109,14 +110,14 @@ function handleOctInput() {
 function handleBinInput() {
   const parsed = parseInputToBigInt(binInput.value, 2);
   if (parsed !== null) {
-    recordHistory('编辑 BIN', parsed);
+    recordHistory(t('rc_act_edit_bin'), parsed);
   }
 }
 
 function recordHistory(action: string, newVal: bigint) {
   const masked = maskValue(newVal, currentWidth.value);
   if (newVal > maskValue(newVal, currentWidth.value)) {
-    overflowMessage.value = `数值超出 ${currentWidth.value} 位范围，已截断高位`;
+    overflowMessage.value = t('rc_err_overflow', { width: currentWidth.value });
     setTimeout(() => overflowMessage.value = '', 3500);
   }
   syncInputsFromValue(masked);
@@ -133,7 +134,7 @@ function recordHistory(action: string, newVal: bigint) {
 }
 
 function restoreHistory(item: HistoryItem) {
-  recordHistory(`恢复历史 (${item.hex})`, item.val);
+  recordHistory(t('rc_act_restore', { hex: item.hex }), item.val);
 }
 
 function clearHistory() {
@@ -143,51 +144,51 @@ function clearHistory() {
 // Width Change
 function setWidth(w: BitWidth) {
   currentWidth.value = w;
-  recordHistory(`切换宽度为 ${w} 位`, BigInt(rawValue.value));
+  recordHistory(t('rc_act_set_width', { width: w }), BigInt(rawValue.value));
 }
 
 // Bit manipulation
 function handleBitClick(bitIndex: number) {
   const next = toggleBit(BigInt(rawValue.value), bitIndex, currentWidth.value);
-  recordHistory(`翻转 Bit ${bitIndex}`, next);
+  recordHistory(t('rc_act_toggle_bit', { bit: bitIndex }), next);
 }
 
 function setAllBits() {
-  recordHistory('全部置 1', maskValue(~0n, currentWidth.value));
+  recordHistory(t('rc_act_set_all'), maskValue(~0n, currentWidth.value));
 }
 
 function clearAllBits() {
-  recordHistory('全部清 0', 0n);
+  recordHistory(t('rc_act_clear_all'), 0n);
 }
 
 function invertAllBits() {
-  recordHistory('按位取反 (~)', maskValue(~BigInt(rawValue.value), currentWidth.value));
+  recordHistory(t('rc_act_invert'), maskValue(~BigInt(rawValue.value), currentWidth.value));
 }
 
 // Shifts
 function doShiftLeft() {
   const next = shiftLeft(BigInt(rawValue.value), shiftAmount.value, currentWidth.value);
-  recordHistory(`左移 << ${shiftAmount.value}`, next);
+  recordHistory(t('rc_act_shl', { n: shiftAmount.value }), next);
 }
 
 function doShiftRightLogical() {
   const next = shiftRightLogical(BigInt(rawValue.value), shiftAmount.value, currentWidth.value);
-  recordHistory(`逻辑右移 >> ${shiftAmount.value}`, next);
+  recordHistory(t('rc_act_shr', { n: shiftAmount.value }), next);
 }
 
 function doShiftRightArithmetic() {
   const next = shiftRightArithmetic(BigInt(rawValue.value), shiftAmount.value, currentWidth.value);
-  recordHistory(`算术右移 >>> ${shiftAmount.value}`, next);
+  recordHistory(t('rc_act_sar', { n: shiftAmount.value }), next);
 }
 
 function doRotateLeft() {
   const next = rotateLeft(BigInt(rawValue.value), shiftAmount.value, currentWidth.value);
-  recordHistory(`循环左移 ROL ${shiftAmount.value}`, next);
+  recordHistory(t('rc_act_rol', { n: shiftAmount.value }), next);
 }
 
 function doRotateRight() {
   const next = rotateRight(BigInt(rawValue.value), shiftAmount.value, currentWidth.value);
-  recordHistory(`循环右移 ROR ${shiftAmount.value}`, next);
+  recordHistory(t('rc_act_ror', { n: shiftAmount.value }), next);
 }
 
 // Binary operations with Operand B
@@ -214,7 +215,7 @@ function doBitwiseXor() {
 // Endianness Swap
 function doSwapEndian() {
   const next = swapEndian(BigInt(rawValue.value), currentWidth.value);
-  recordHistory('大端/小端 字节反转', next);
+  recordHistory(t('rc_act_swap'), next);
 }
 
 // Copy to clipboard
@@ -273,9 +274,9 @@ syncInputsFromValue(0n);
           <Calculator class="w-4 h-4" />
         </div>
         <div>
-          <span class="font-bold text-xs text-zinc-100">Radix Lab 进制计算器与位运算工作台</span>
+          <span class="font-bold text-xs text-zinc-100">{{ t('rc_title') }}</span>
           <p class="text-[10.5px] text-zinc-400">
-            全息多进制同步编辑、可视比特矩阵(Bit Matrix)、大/小端字节序与嵌入式校验。
+            {{ t('rc_subtitle') }}
           </p>
         </div>
       </div>
@@ -290,7 +291,7 @@ syncInputsFromValue(0n);
             class="px-2.5 py-1 rounded transition-colors font-mono font-bold"
             :class="currentWidth === w ? 'bg-emerald-600 text-zinc-950 shadow-xs' : 'text-zinc-400 hover:text-zinc-200'"
           >
-            {{ w }} 位
+            {{ t('rc_width_unit', { width: w }) }}
           </button>
         </div>
 
@@ -300,7 +301,7 @@ syncInputsFromValue(0n);
             v-model="isSigned"
             class="rounded bg-zinc-950 border-zinc-700 text-emerald-500 focus:ring-0 cursor-pointer"
           />
-          <span :class="isSigned ? 'text-emerald-400 font-semibold' : 'text-zinc-400'">补码有符号</span>
+          <span :class="isSigned ? 'text-emerald-400 font-semibold' : 'text-zinc-400'">{{ t('rc_signed_label') }}</span>
         </label>
       </div>
     </div>
@@ -317,7 +318,7 @@ syncInputsFromValue(0n);
         <!-- 1. Radix Inputs Cards (HEX, DEC, OCT, BIN) -->
         <div class="bg-zinc-900/60 border border-zinc-800/80 rounded-xl p-4 space-y-3">
           <div class="text-[11px] font-bold text-zinc-400 uppercase tracking-wider flex items-center justify-between">
-            <span>多进制同步编辑 (就地实时双向联动)</span>
+            <span>{{ t('rc_multi_radix_title') }}</span>
             <span class="text-zinc-500 font-mono">ValueReg ({{ currentWidth }}bit)</span>
           </div>
 
@@ -334,7 +335,7 @@ syncInputsFromValue(0n);
             <button
               @click="copyText('hex', '0x' + hexInput)"
               class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200"
-              title="复制十六进制"
+              :title="t('rc_copy_hex')"
             >
               <component :is="copySuccessKey === 'hex' ? Check : Copy" class="w-3.5 h-3.5" :class="copySuccessKey === 'hex' ? 'text-emerald-400' : ''" />
             </button>
@@ -353,7 +354,7 @@ syncInputsFromValue(0n);
             <button
               @click="copyText('dec', decInput)"
               class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200"
-              title="复制十进制"
+              :title="t('rc_copy_dec')"
             >
               <component :is="copySuccessKey === 'dec' ? Check : Copy" class="w-3.5 h-3.5" :class="copySuccessKey === 'dec' ? 'text-emerald-400' : ''" />
             </button>
@@ -372,7 +373,7 @@ syncInputsFromValue(0n);
             <button
               @click="copyText('oct', '0o' + octInput)"
               class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200"
-              title="复制八进制"
+              :title="t('rc_copy_oct')"
             >
               <component :is="copySuccessKey === 'oct' ? Check : Copy" class="w-3.5 h-3.5" :class="copySuccessKey === 'oct' ? 'text-emerald-400' : ''" />
             </button>
@@ -391,7 +392,7 @@ syncInputsFromValue(0n);
             <button
               @click="copyText('bin', '0b' + binInput.replace(/\s+/g, ''))"
               class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200"
-              title="复制二进制"
+              :title="t('rc_copy_bin')"
             >
               <component :is="copySuccessKey === 'bin' ? Check : Copy" class="w-3.5 h-3.5" :class="copySuccessKey === 'bin' ? 'text-emerald-400' : ''" />
             </button>
@@ -403,7 +404,7 @@ syncInputsFromValue(0n);
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2">
               <Binary class="w-4 h-4 text-emerald-400" />
-              <span class="text-xs font-bold text-zinc-200">交互式比特矩阵 (点击任意 Bit 直接置位/清零)</span>
+              <span class="text-xs font-bold text-zinc-200">{{ t('rc_bit_matrix_title') }}</span>
             </div>
             <!-- Quick Actions -->
             <div class="flex items-center gap-1.5 text-[11px]">
@@ -411,19 +412,19 @@ syncInputsFromValue(0n);
                 @click="setAllBits"
                 class="px-2 py-0.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded border border-zinc-700"
               >
-                全置 1
+                {{ t('rc_btn_all_1') }}
               </button>
               <button
                 @click="clearAllBits"
                 class="px-2 py-0.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded border border-zinc-700"
               >
-                全清 0
+                {{ t('rc_btn_all_0') }}
               </button>
               <button
                 @click="invertAllBits"
                 class="px-2 py-0.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded border border-zinc-700"
               >
-                取反 (NOT)
+                {{ t('rc_btn_not') }}
               </button>
             </div>
           </div>
@@ -448,7 +449,7 @@ syncInputsFromValue(0n);
                   <div
                     @click="handleBitClick(bIdx)"
                     class="flex flex-col items-center cursor-pointer group"
-                    :title="`Bit ${bIdx} (权重: 0x${(1n << BigInt(bIdx)).toString(16).toUpperCase()})`"
+                    :title="t('rc_bit_weight_title', { bit: bIdx, weight: '0x' + (1n << BigInt(bIdx)).toString(16).toUpperCase() })"
                   >
                     <span class="text-[9px] text-zinc-600 group-hover:text-zinc-400 mb-0.5 font-mono leading-none">
                       {{ bIdx }}
@@ -470,12 +471,12 @@ syncInputsFromValue(0n);
           <!-- Bit Statistics Bar -->
           <div class="flex items-center justify-between text-xs pt-1 border-t border-zinc-800/60 text-zinc-400">
             <div class="flex items-center gap-4">
-              <span>置位数 (Popcount): <strong class="text-emerald-400 font-mono">{{ bitStats.popcount }}</strong></span>
-              <span>前导零 (CLZ): <strong class="text-cyan-400 font-mono">{{ bitStats.clz }}</strong></span>
-              <span>末尾零 (CTZ): <strong class="text-amber-400 font-mono">{{ bitStats.ctz }}</strong></span>
+              <span>{{ t('rc_stat_popcount') }} <strong class="text-emerald-400 font-mono">{{ bitStats.popcount }}</strong></span>
+              <span>{{ t('rc_stat_clz') }} <strong class="text-cyan-400 font-mono">{{ bitStats.clz }}</strong></span>
+              <span>{{ t('rc_stat_ctz') }} <strong class="text-amber-400 font-mono">{{ bitStats.ctz }}</strong></span>
             </div>
             <div class="text-[11px] text-zinc-500 font-mono">
-              Bit 0 是最低位 (LSB)
+              {{ t('rc_bit0_lsb') }}
             </div>
           </div>
         </div>
@@ -488,10 +489,10 @@ syncInputsFromValue(0n);
           <div class="flex items-center justify-between">
             <span class="font-bold text-zinc-200 flex items-center gap-1.5">
               <Sliders class="w-3.5 h-3.5 text-cyan-400" />
-              移位与逻辑运算
+              {{ t('rc_shift_logic_title') }}
             </span>
             <div class="flex items-center gap-1 font-mono">
-              <span class="text-zinc-500 text-[11px]">移位量:</span>
+              <span class="text-zinc-500 text-[11px]">{{ t('rc_shift_amount') }}</span>
               <input
                 type="number"
                 v-model.number="shiftAmount"
@@ -508,44 +509,44 @@ syncInputsFromValue(0n);
               @click="doShiftLeft"
               class="py-1.5 px-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700 transition-colors flex items-center justify-center gap-1"
             >
-              <span>&lt;&lt; 逻辑左移</span>
+              <span>{{ t('rc_btn_shl') }}</span>
             </button>
             <button
               @click="doShiftRightLogical"
               class="py-1.5 px-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700 transition-colors flex items-center justify-center gap-1"
             >
-              <span>&gt;&gt; 逻辑右移</span>
+              <span>{{ t('rc_btn_shr') }}</span>
             </button>
             <button
               @click="doShiftRightArithmetic"
               class="py-1.5 px-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded border border-zinc-700 transition-colors flex items-center justify-center gap-1"
             >
-              <span>&gt;&gt;&gt; 算术右移</span>
+              <span>{{ t('rc_btn_sar') }}</span>
             </button>
             <button
               @click="doSwapEndian"
               class="py-1.5 px-2 bg-emerald-950/70 hover:bg-emerald-900/80 text-emerald-300 rounded border border-emerald-800/80 transition-colors flex items-center justify-center gap-1 font-semibold"
             >
-              <span>SWAP 端序反转</span>
+              <span>{{ t('rc_btn_swap') }}</span>
             </button>
             <button
               @click="doRotateLeft"
               class="py-1 px-2 bg-zinc-950 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 rounded border border-zinc-800 transition-colors"
             >
-              ROL 循环左移
+              {{ t('rc_btn_rol') }}
             </button>
             <button
               @click="doRotateRight"
               class="py-1 px-2 bg-zinc-950 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 rounded border border-zinc-800 transition-colors"
             >
-              ROR 循环右移
+              {{ t('rc_btn_ror') }}
             </button>
           </div>
 
           <!-- Binary Logic Operations with Operand B -->
           <div class="pt-2 border-t border-zinc-800/60 space-y-2">
             <div class="flex items-center gap-2">
-              <span class="text-zinc-400 text-[11px] shrink-0">操作数 B:</span>
+              <span class="text-zinc-400 text-[11px] shrink-0">{{ t('rc_operand_b') }}</span>
               <input
                 v-model="operandB"
                 placeholder="0xFF"
@@ -579,18 +580,18 @@ syncInputsFromValue(0n);
         <div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-3.5 space-y-2.5">
           <span class="font-bold text-zinc-200 flex items-center gap-1.5">
             <Layers class="w-3.5 h-3.5 text-indigo-400" />
-            端序与多视角数值解释
+            {{ t('rc_endian_title') }}
           </span>
 
           <div class="space-y-1.5 text-[11px] font-mono">
             <div class="flex items-center justify-between p-1.5 bg-zinc-950 rounded border border-zinc-800">
-              <span class="text-zinc-500">大端字节 (Big Endian):</span>
+              <span class="text-zinc-500">{{ t('rc_big_endian') }}</span>
               <span class="text-indigo-300 font-bold">
                 {{ bytesListBig.map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ') }}
               </span>
             </div>
             <div class="flex items-center justify-between p-1.5 bg-zinc-950 rounded border border-zinc-800">
-              <span class="text-zinc-500">小端字节 (Little Endian):</span>
+              <span class="text-zinc-500">{{ t('rc_little_endian') }}</span>
               <span class="text-cyan-300 font-bold">
                 {{ bytesListLittle.map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ') }}
               </span>
@@ -600,7 +601,7 @@ syncInputsFromValue(0n);
               <span class="text-amber-300">{{ floatInterpretation.toPrecision(6) }}</span>
             </div>
             <div class="flex items-center justify-between p-1.5 bg-zinc-950 rounded border border-zinc-800">
-              <span class="text-zinc-500">ASCII 字符:</span>
+              <span class="text-zinc-500">{{ t('rc_ascii_chars') }}</span>
               <span class="text-emerald-300 font-bold tracking-widest">'{{ asciiInterpretation }}'</span>
             </div>
           </div>
@@ -610,7 +611,7 @@ syncInputsFromValue(0n);
         <div class="bg-zinc-900/90 border border-zinc-800 rounded-xl p-3.5 space-y-2.5">
           <span class="font-bold text-zinc-200 flex items-center gap-1.5">
             <ShieldCheck class="w-3.5 h-3.5 text-emerald-400" />
-            嵌入式快速校验 (针对当前字节流)
+            {{ t('rc_crc_title') }}
           </span>
 
           <div class="grid grid-cols-2 gap-2 text-[11px] font-mono">
@@ -638,14 +639,14 @@ syncInputsFromValue(0n);
           <div class="flex items-center justify-between">
             <span class="font-bold text-zinc-200 flex items-center gap-1.5">
               <History class="w-3.5 h-3.5 text-zinc-400" />
-              历史记录 (点击快速回填)
+              {{ t('rc_history_title') }}
             </span>
             <button
               v-if="history.length > 0"
               @click="clearHistory"
               class="text-zinc-500 hover:text-zinc-300 text-[10px]"
             >
-              清空
+              {{ t('common_clear') }}
             </button>
           </div>
 
@@ -663,7 +664,7 @@ syncInputsFromValue(0n);
               <span class="text-[9.5px] text-zinc-500">{{ item.action }}</span>
             </div>
             <div v-if="history.length === 0" class="text-zinc-600 text-center py-4 text-xs font-sans">
-              暂无计算历史
+              {{ t('rc_history_empty') }}
             </div>
           </div>
         </div>

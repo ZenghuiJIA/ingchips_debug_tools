@@ -45,9 +45,9 @@ const actionTemplates: Array<{
   color: string;
   defaultParams: any;
 }> = [
-  { action: 'serial_open', nameKey: '打开串口采集', descKey: '在烧录和复位前持续采集日志', icon: Terminal,
+  { action: 'serial_open', nameKey: 'seq_act_serial_open', descKey: 'seq_act_serial_open_desc', icon: Terminal,
     color: 'text-cyan-400', defaultParams: { port_name: '', baud_rate: 115200 } },
-  { action: 'hil_observe', nameKey: 'HILv1 自测观察', descKey: '同时检查 BOOT、HB、RESULT 与 DONE', icon: Activity,
+  { action: 'hil_observe', nameKey: 'seq_act_hil_observe', descKey: 'seq_act_hil_observe_desc', icon: Activity,
     color: 'text-emerald-400', defaultParams: { port_name: '', baud_rate: 115200, timeout_ms: 1800000, boot_timeout_ms: 10000, idle_timeout_ms: 15000, boot_count: 1, continue_on_failure: true } },
   {
     action: 'flash_firmware',
@@ -231,9 +231,9 @@ async function applySource() {
     pipeline.value = normalized;
     selectedStepId.value = normalized.steps[0]?.id || null;
     sourceVisible.value = false;
-    addLog('脚本已校验并加载；参数、嵌套与旧版语义保留，当前运行不受影响', 'success');
+    addLog(t('seq_msg_script_applied'), 'success');
   } catch (err) {
-    sourceError.value = '脚本未应用: ' + String(err);
+    sourceError.value = t('seq_err_script_not_applied', { err: String(err) });
     addLog(sourceError.value, 'error');
   } finally { sourceApplying.value = false; }
 }
@@ -247,9 +247,9 @@ async function importPipelineText(text: string) {
     await hilCall('validate_hiltest', { document: normalized });
     pipeline.value = normalized;
     selectedStepId.value = normalized.steps[0]?.id || null;
-    addLog('已校验并导入工程: ' + normalized.name + '；运行中任务仍使用原快照', 'success');
+    addLog(t('seq_msg_project_imported', { name: normalized.name }), 'success');
   } catch (err) {
-    importError.value = '工程未导入: ' + String(err);
+    importError.value = t('seq_err_import_failed', { err: String(err) });
     addLog(importError.value, 'error');
   } finally { isImporting.value = false; }
 }
@@ -291,7 +291,7 @@ function addStepFromTemplate(tmpl: typeof actionTemplates[0]) {
 
   pipeline.value.steps.push(step);
   selectedStepId.value = newId;
-  addLog(`添加测试步骤: [${step.name}] (${step.action})`, 'info');
+  addLog(t('seq_log_added_step', { name: step.name, action: step.action }), 'info');
 }
 
 function removeStep(index: number) {
@@ -323,13 +323,13 @@ function toggleStepEnabled(step: HilTestStep) {
 async function pickStepFirmware(step: HilTestStep) {
   try {
     const selected: string | null = await safeInvoke('pick_firmware_file', {
-      title: '选择测试固件文件 (.bin / .hex / .elf / .ini)'
+      title: t('seq_pick_fw_title')
     });
     if (selected) {
       step.params.file_path = selected;
     }
   } catch (err: any) {
-    addLog(`文件选择失败: ${err}`, 'error');
+    addLog(t('seq_err_pick_file', { err }), 'error');
   }
 }
 
@@ -343,7 +343,7 @@ function savePipelineToFile() {
   a.download = `${pipeline.value.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.hiltest`;
   a.click();
   URL.revokeObjectURL(url);
-  addLog(`工程已成功导出为 ${a.download}`, 'success');
+  addLog(t('seq_log_exported', { file: a.download }), 'success');
 }
 
 function openPipelineFromFile() {
@@ -355,11 +355,11 @@ function openPipelineFromFile() {
   input.onchange = () => {
     const file = input.files?.[0];
     if (!file) return;
-    if (file.size > 2 * 1024 * 1024) { importError.value = '工程未导入：文件超过 2 MiB 编辑器上限'; return; }
+    if (file.size > 2 * 1024 * 1024) { importError.value = t('seq_err_file_too_large'); return; }
     const reader = new FileReader();
     reader.onload = () => { void importPipelineText(String(reader.result ?? '')); };
-    reader.onerror = () => { importError.value = '工程文件读取失败: ' + String(reader.error); addLog(importError.value, 'error'); };
-    reader.onabort = () => { importError.value = '工程文件读取已取消'; };
+    reader.onerror = () => { importError.value = t('seq_err_file_read', { err: String(reader.error) }); addLog(importError.value, 'error'); };
+    reader.onabort = () => { importError.value = t('seq_err_file_aborted'); };
     reader.readAsText(file);
   };
   input.click();
@@ -380,31 +380,31 @@ const serialViews = new Map<string, TextDecoder>();
 if (runId.value) {
   isRunning.value = true;
   runState.value = 'UNKNOWN';
-  cancellationDetail.value = '正在恢复已记录任务状态；尚未确认任务结束。';
+  cancellationDetail.value = t('seq_detail_restoring');
 }
 if (sessionStorage.getItem('hil.submissionUnknown') === 'true' && !runId.value) {
   isRunning.value = true;
   runState.value = 'UNKNOWN';
-  cancellationDetail.value = '上次提交结果未知且未获得任务 ID；请先核查后台任务，禁止重复提交。';
+  cancellationDetail.value = t('seq_detail_unknown_submit');
 }
 
 function rememberRun(key: string, value?: string) {
   try {
     if (value === undefined) sessionStorage.removeItem(key);
     else sessionStorage.setItem(key, value);
-  } catch (err) { addLog('运行状态无法持久化，关闭页面后需人工核查后台任务: ' + String(err), 'warn'); }
+  } catch (err) { addLog(t('seq_warn_persist_fail', { err: String(err) }), 'warn'); }
 }
 
 function restoreStoredRun() {
   if (isSubmitting.value || disposed) return;
   try {
     const id = runId.value || sessionStorage.getItem('hil.activeRun');
-    if (!id) { addLog('没有已记录任务 ID；请核查后台任务，不能据此认定任务未启动。', 'warn'); return; }
+    if (!id) { addLog(t('seq_warn_no_run_id'), 'warn'); return; }
     runId.value = id;
     isRunning.value = true;
     if (pollTimer) clearTimeout(pollTimer);
     void pollRun(id, runGeneration.next());
-  } catch (err) { addLog('无法恢复任务记录: ' + String(err), 'error'); }
+  } catch (err) { addLog(t('seq_err_restore_fail', { err: String(err) }), 'error'); }
 }
 
 function isCurrentRun(id: string, token: number): boolean {
@@ -432,9 +432,13 @@ async function pollRun(id: string, token: number) {
   try {
     const state = await hilCall<HilStatus>('get_hiltest_status', { run_id: id });
     if (!isCurrentRun(id, token)) return;
-    if (state.run_id !== id) throw new Error('后台返回了不匹配的任务 ID');
+    if (state.run_id !== id) throw new Error(t('seq_err_mismatched_id'));
     runState.value = state.state;
-    cancellationDetail.value = state.cancel_detail || state.stop_detail || (state.flash_state ? `烧录状态 ${state.flash_state.state} · 擦写停止确认 ${state.flash_state.erase_program_stopped ? '是' : '未确认'} · 目标暂停 ${state.flash_state.target_halted ? '是' : '未确认'}` : '');
+    cancellationDetail.value = state.cancel_detail || state.stop_detail || (state.flash_state ? t('seq_detail_flash_state', {
+      state: state.flash_state.state,
+      stopped: state.flash_state.erase_program_stopped ? t('seq_yes') : t('seq_unconfirmed'),
+      halted: state.flash_state.target_halted ? t('seq_yes') : t('seq_unconfirmed')
+    }) : '');
     reportDir.value = state.report_dir;
     currentLoopIndex.value = state.loop || 0;
     activeStepId.value = state.current_step || '';
@@ -446,7 +450,7 @@ async function pollRun(id: string, token: number) {
       const batch = await hilCall<{ events: HilEvent[]; cursor: number }>('get_hiltest_events', { run_id: id, after, limit: 200 });
       if (!isCurrentRun(id, token)) return;
       if (!Array.isArray(batch.events) || !Number.isSafeInteger(batch.cursor) || batch.cursor < after || (batch.events.length > 0 && batch.cursor <= after)) {
-        throw new Error('后台事件游标无效；保留运行保护');
+        throw new Error(t('seq_err_bad_cursor'));
       }
       for (const event of batch.events) receiveRunEvent(event);
       eventCursor = batch.cursor;
@@ -463,7 +467,7 @@ async function pollRun(id: string, token: number) {
         if (tail) addLog('[' + port + '] ' + tail, 'info');
       }
       serialViews.clear();
-      addLog('运行结束: ' + state.state + ' · ' + (state.error || state.report_dir), state.state === 'PASS' ? 'success' : 'error');
+      addLog(t('seq_log_finished', { state: state.state, detail: state.error || state.report_dir }), state.state === 'PASS' ? 'success' : 'error');
       rememberRun('hil.activeRun');
       rememberRun('hil.submissionUnknown');
       isReportModalOpen.value = true;
@@ -474,15 +478,15 @@ async function pollRun(id: string, token: number) {
   } catch (err) {
     if (!isCurrentRun(id, token)) return;
     runState.value = 'UNKNOWN';
-    cancellationDetail.value = '后台状态或最终报告暂不可确认；保持运行保护并继续查询。';
-    addLog('后台状态未知（未判定成功，也未判定停止）: ' + String(err), 'error');
+    cancellationDetail.value = t('seq_detail_unknown_state');
+    addLog(t('seq_err_unknown_state', { err: String(err) }), 'error');
   }
   if (isCurrentRun(id, token)) pollTimer = setTimeout(() => pollRun(id, token), delay);
 }
 
 async function runPipeline(onlySelected = false) {
   if (isSubmitting.value || isRunning.value || isStopping.value) return;
-  if (!isTauri()) { addLog('浏览器预览不能执行真实硬件测试', 'error'); return; }
+  if (!isTauri()) { addLog(t('seq_err_no_tauri'), 'error'); return; }
   if (onlySelected && !selectedStep.value) return;
   isSubmitting.value = true;
   let submitted = false;
@@ -497,7 +501,7 @@ async function runPipeline(onlySelected = false) {
     runId.value = '';
     rememberRun('hil.submissionUnknown', 'true');
     const state = await hilCall<HilStatus>('run_hiltest', { document: snapshot });
-    if (!state.run_id) throw new Error('后台未返回任务 ID');
+    if (!state.run_id) throw new Error(t('seq_err_missing_run_id'));
     rememberRun('hil.activeRun', state.run_id);
     rememberRun('hil.submissionUnknown');
     if (disposed) return;
@@ -512,7 +516,7 @@ async function runPipeline(onlySelected = false) {
     cancellationDetail.value = '';
     activeStepId.value = '';
     isStopping.value = false;
-    addLog('后台任务已启动，当前参数已固定。串口由 runner 接管。', 'info');
+    addLog(t('seq_log_started'), 'info');
     if (pollTimer) clearTimeout(pollTimer);
     const token = runGeneration.next();
     void pollRun(state.run_id, token);
@@ -520,14 +524,14 @@ async function runPipeline(onlySelected = false) {
     if (submitted && isHilSubmissionRejected(err)) {
       isRunning.value = false;
       runState.value = 'REJECTED';
-      cancellationDetail.value = '后台明确拒绝，尚未启动任务；可修改参数后重新提交。';
+      cancellationDetail.value = t('seq_detail_rejected');
       rememberRun('hil.submissionUnknown');
-      addLog('任务未启动: ' + String(err), 'error');
+      addLog(t('seq_err_not_started', { err: String(err) }), 'error');
     } else if (submitted) {
       runState.value = 'UNKNOWN';
-      cancellationDetail.value = '提交结果未知，不能重复提交；请核查后台任务。未获得任务 ID 时无法从此页停止。';
-      addLog('任务提交结果未知: ' + String(err), 'error');
-    } else addLog('校验失败，未启动任务: ' + String(err), 'error');
+      cancellationDetail.value = t('seq_detail_submit_unknown');
+      addLog(t('seq_err_submit_unknown', { err: String(err) }), 'error');
+    } else addLog(t('seq_err_validate_fail', { err: String(err) }), 'error');
   } finally { isSubmitting.value = false; }
 }
 
@@ -538,18 +542,18 @@ async function stopPipeline() {
   if (pollTimer) clearTimeout(pollTimer);
   isStopping.value = true;
   runState.value = 'STOPPING';
-  cancellationDetail.value = '停止请求处理中；尚未确认设备释放。';
+  cancellationDetail.value = t('seq_detail_stopping');
   try {
     const state = await hilCall<HilStatus>('stop_hiltest', { run_id: id });
     if (!isCurrentRun(id, token)) return;
     runState.value = state.state;
-    addLog('已请求停止；以后台最终状态及报告为准。', 'warn');
+    addLog(t('seq_warn_stop_sent'), 'warn');
   } catch (err) {
     if (!isCurrentRun(id, token)) return;
     runState.value = 'UNKNOWN';
-    cancellationDetail.value = '停止结果未知；保持运行保护，继续查询后台状态。';
+    cancellationDetail.value = t('seq_detail_stop_unknown');
     isStopping.value = false;
-    addLog('停止请求结果未知: ' + String(err), 'error');
+    addLog(t('seq_err_stop_unknown', { err: String(err) }), 'error');
   } finally {
     if (isCurrentRun(id, token)) void pollRun(id, token);
   }
@@ -569,21 +573,21 @@ function downloadHtmlReport() {
 // Safe initial example: no hardware command is added automatically.
 function loadDemoPipeline() {
   pipeline.value = {
-    schema_version: 2, bench: {}, name: '无硬件流程示例', version: '2', loop_count: 1, stop_on_error: true,
-    steps: [{ id: 'delay', name: '仅等待（不访问硬件）', action: 'delay', enabled: true, params: { delay_ms: 100 }, timeout_ms: 1000 }],
+    schema_version: 2, bench: {}, name: t('seq_demo_name'), version: '2', loop_count: 1, stop_on_error: true,
+    steps: [{ id: 'delay', name: t('seq_demo_step_name'), action: 'delay', enabled: true, params: { delay_ms: 100 }, timeout_ms: 1000 }],
   };
   selectedStepId.value = 'delay';
-  addLog('已加载无硬件示例；此结果不能用于宣称开发板已验证', 'info');
+  addLog(t('seq_log_demo_loaded'), 'info');
 }
 
 function loadSerialTemplate() {
   const bench = { ...pipeline.value.bench };
   pipeline.value = {
-    schema_version: 2, bench, name: '纯串口发送与应答', version: '2', loop_count: 1, stop_on_error: true,
+    schema_version: 2, bench, name: t('seq_serial_tmpl_name'), version: '2', loop_count: 1, stop_on_error: true,
     steps: [
-      { id: 'capture', name: '提前打开串口采集', action: 'serial_open', enabled: true, params: {} },
-      { id: 'send', name: '发送（填写实际设备指令）', action: 'serial_send', enabled: true, params: { send_data: '', send_format: 'string', send_ending: 'crlf', character_delay_ms: 0 } },
-      { id: 'expect', name: '等待应答（填写实际匹配内容）', action: 'serial_wait_match', enabled: true, params: { match_type: 'contains', pattern: '', timeout_ms: 3000 }, timeout_ms: 3000 },
+      { id: 'capture', name: t('seq_serial_tmpl_open'), action: 'serial_open', enabled: true, params: {} },
+      { id: 'send', name: t('seq_serial_tmpl_send'), action: 'serial_send', enabled: true, params: { send_data: '', send_format: 'string', send_ending: 'crlf', character_delay_ms: 0 } },
+      { id: 'expect', name: t('seq_serial_tmpl_wait'), action: 'serial_wait_match', enabled: true, params: { match_type: 'contains', pattern: '', timeout_ms: 3000 }, timeout_ms: 3000 },
     ],
   };
   selectedStepId.value = 'send';
@@ -592,16 +596,16 @@ function loadSerialTemplate() {
 function loadHilTemplate() {
   const bench = { ...pipeline.value.bench };
   pipeline.value = {
-    schema_version: 2, version: '2', name: '固件自驱动 HIL 观察（不自动烧录或复位）', bench,
+    schema_version: 2, version: '2', name: t('seq_hil_tmpl_name'), bench,
     loop_count: 1, stop_on_error: true,
     steps: [
-      { id: 'capture', name: '持续串口采集', action: 'serial_open', enabled: true, params: {} },
-      { id: 'observe', name: '等待固件已有自测结果', action: 'hil_observe', enabled: true, timeout_ms: 1800000,
+      { id: 'capture', name: t('seq_hil_tmpl_open'), action: 'serial_open', enabled: true, params: {} },
+      { id: 'observe', name: t('seq_hil_tmpl_observe'), action: 'hil_observe', enabled: true, timeout_ms: 1800000,
         params: { timeout_ms: 1800000, boot_timeout_ms: 10000, idle_timeout_ms: 15000, boot_count: 1, continue_on_failure: true } },
     ],
   };
   selectedStepId.value = 'observe';
-  addLog('HIL 观察模板不会复位或烧录；请按固件协议配置工位和停止策略，再显式添加硬件动作', 'info');
+  addLog(t('seq_log_hil_tmpl'), 'info');
 }
 
 onMounted(async () => {
@@ -687,7 +691,7 @@ onUnmounted(() => {
           class="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-zinc-950 shadow-sm transition-all"
         >
           <Play class="w-3.5 h-3.5 fill-current" />
-          <span>{{ isSubmitting ? '正在校验 / 提交…' : t('seq_run_all') }}</span>
+          <span>{{ isSubmitting ? t('seq_btn_submitting') : t('seq_run_all') }}</span>
         </button>
 
         <button
@@ -697,7 +701,7 @@ onUnmounted(() => {
           class="flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-zinc-100 shadow-sm transition-all animate-pulse"
         >
           <Square class="w-3.5 h-3.5 fill-current" />
-          <span>{{ isSubmitting ? '任务提交中…' : isStopping ? '等待停止确认…' : t('seq_stop_run') }}</span>
+          <span>{{ isSubmitting ? t('seq_btn_submit_busy') : isStopping ? t('seq_btn_stopping') : t('seq_stop_run') }}</span>
         </button>
 
         <button
@@ -713,36 +717,36 @@ onUnmounted(() => {
 
     <!-- Main Workspace (Three Panes Layout) -->
     <div class="px-4 py-2 bg-zinc-900 border-b border-zinc-800 text-xs flex flex-wrap items-center gap-3">
-      <span class="text-zinc-400">工位默认值</span>
-      <input v-model="pipeline.bench!.probe_id" placeholder="探针 SN（必须明确选择）" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-44" />
-      <input v-model="pipeline.bench!.target_device" placeholder="芯片型号 / Pack 设备名" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-40" />
-      <input v-model="pipeline.bench!.port_name" placeholder="日志串口，如 COM3" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-36" />
-      <label class="flex items-center gap-1">波特率<input type="number" min="1" v-model.number="pipeline.bench!.baud_rate" placeholder="明确填写" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-28" /></label>
-      <label class="flex items-center gap-1">SWD Hz<input type="number" min="1" v-model.number="pipeline.bench!.frequency" placeholder="明确填写" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-28" /></label>
-      <input v-model="pipeline.bench!.pack_path" placeholder="Pack 路径（需要时填写）" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-52" />
-      <button @click="runPipeline(true)" :disabled="isSubmitting || isRunning || isStopping || !selectedStep" class="px-2 py-1 rounded bg-sky-900 disabled:opacity-40">运行选中步骤</button>
-      <button @click="loadHilTemplate" :disabled="isSubmitting || isRunning" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">HIL 观察模板</button>
-      <button @click="loadSerialTemplate" :disabled="isSubmitting || isRunning" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">纯串口起步模板</button>
-      <button @click="loadDemoPipeline" :disabled="isSubmitting || isRunning" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">无硬件示例</button>
-      <button @click="editSource" class="px-2 py-1 rounded bg-zinc-800">JSON 脚本</button>
-      <span class="text-amber-400">{{ isRunning ? '运行使用启动快照；修改下次生效' : '支持 PyOCD / ING INI 后台烧录；ING 取消在页/扇区边界生效，需核对复位接线及停止应答' }}</span>
-      <span v-if="runState" class="font-mono">{{ runState }}</span><button v-if="runState === 'UNKNOWN'" @click="restoreStoredRun" :disabled="isSubmitting" class="px-2 py-1 bg-zinc-800 rounded disabled:opacity-40">重新查询已记录任务</button>
+      <span class="text-zinc-400">{{ t('seq_bench_defaults') }}</span>
+      <input v-model="pipeline.bench!.probe_id" :placeholder="t('seq_bench_probe_ph')" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-44" />
+      <input v-model="pipeline.bench!.target_device" :placeholder="t('seq_bench_target_ph')" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-40" />
+      <input v-model="pipeline.bench!.port_name" :placeholder="t('seq_bench_port_ph')" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-36" />
+      <label class="flex items-center gap-1">{{ t('seq_bench_baud') }}<input type="number" min="1" v-model.number="pipeline.bench!.baud_rate" :placeholder="t('seq_bench_explicit')" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-28" /></label>
+      <label class="flex items-center gap-1">SWD Hz<input type="number" min="1" v-model.number="pipeline.bench!.frequency" :placeholder="t('seq_bench_explicit')" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-28" /></label>
+      <input v-model="pipeline.bench!.pack_path" :placeholder="t('seq_bench_pack_ph')" class="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 w-52" />
+      <button @click="runPipeline(true)" :disabled="isSubmitting || isRunning || isStopping || !selectedStep" class="px-2 py-1 rounded bg-sky-900 disabled:opacity-40">{{ t('seq_btn_run_step') }}</button>
+      <button @click="loadHilTemplate" :disabled="isSubmitting || isRunning" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">{{ t('seq_btn_tmpl_hil') }}</button>
+      <button @click="loadSerialTemplate" :disabled="isSubmitting || isRunning" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">{{ t('seq_btn_tmpl_serial') }}</button>
+      <button @click="loadDemoPipeline" :disabled="isSubmitting || isRunning" class="px-2 py-1 rounded bg-zinc-800 disabled:opacity-40">{{ t('seq_btn_tmpl_demo') }}</button>
+      <button @click="editSource" class="px-2 py-1 rounded bg-zinc-800">{{ t('seq_btn_json') }}</button>
+      <span class="text-amber-400">{{ isRunning ? t('seq_banner_running') : t('seq_banner_idle') }}</span>
+      <span v-if="runState" class="font-mono">{{ runState }}</span><button v-if="runState === 'UNKNOWN'" @click="restoreStoredRun" :disabled="isSubmitting" class="px-2 py-1 bg-zinc-800 rounded disabled:opacity-40">{{ t('seq_btn_requery') }}</button>
       <span v-if="cancellationDetail" class="text-amber-300">{{ cancellationDetail }}</span>
-      <span v-if="reportDir" class="text-zinc-400 select-text break-all">报告：{{ reportDir }}</span>
+      <span v-if="reportDir" class="text-zinc-400 select-text break-all">{{ t('seq_report_dir_prefix') }}{{ reportDir }}</span>
     </div>
     <p v-if="importError" role="alert" class="px-4 py-2 text-xs text-rose-300 bg-rose-950/30 select-text">{{ importError }}</p>
     <div class="flex-1 flex overflow-hidden">
       <div v-if="sourceVisible" class="absolute inset-8 z-40 bg-zinc-900 border border-zinc-600 rounded p-4 flex flex-col gap-3">
-        <div class="text-sm">JSON 脚本编辑 · 嵌套步骤/未知字段原样保留；合法性由后台校验，旧版工程不自动改版</div>
+        <div class="text-sm">{{ t('seq_json_modal_title') }}</div>
         <textarea v-model="sourceText" spellcheck="false" class="flex-1 min-h-64 bg-zinc-950 p-3 font-mono text-xs select-text" />
         <p v-if="sourceError" role="alert" class="text-xs text-rose-300 whitespace-pre-wrap select-text">{{ sourceError }}</p>
-        <div class="flex gap-2"><button @click="applySource" :disabled="sourceApplying" class="bg-emerald-800 rounded px-3 py-1 disabled:opacity-40">{{ sourceApplying ? '校验中…' : '校验并应用' }}</button><button @click="sourceVisible = false" :disabled="sourceApplying" class="bg-zinc-700 rounded px-3 py-1">关闭</button></div>
+        <div class="flex gap-2"><button @click="applySource" :disabled="sourceApplying" class="bg-emerald-800 rounded px-3 py-1 disabled:opacity-40">{{ sourceApplying ? t('seq_btn_applying') : t('seq_btn_apply') }}</button><button @click="sourceVisible = false" :disabled="sourceApplying" class="bg-zinc-700 rounded px-3 py-1">{{ t('common_close') }}</button></div>
       </div>
       <!-- 1. Left: Action Palette (动作库) -->
       <div class="w-64 border-r border-zinc-800 bg-zinc-900/60 flex flex-col shrink-0">
         <div class="p-3 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between">
           <div class="font-bold text-xs text-zinc-200">{{ t('seq_action_palette') }}</div>
-          <span class="text-[10px] text-zinc-500">{{ actionTemplates.length }} 动作</span>
+          <span class="text-[10px] text-zinc-500">{{ t('seq_actions_count', { count: actionTemplates.length }) }}</span>
         </div>
         <p class="px-3 py-1.5 text-[10px] text-zinc-500 border-b border-zinc-800/40">{{ t('seq_palette_desc') }}</p>
 
@@ -772,11 +776,11 @@ onUnmounted(() => {
         <div class="p-3 border-b border-zinc-800 bg-zinc-900/50 flex items-center justify-between">
           <div class="flex items-center gap-2">
             <span class="font-bold text-xs text-zinc-200">{{ t('seq_step_list') }}</span>
-            <span class="text-[11px] px-2 py-0.2 rounded-full bg-zinc-800 text-zinc-400 font-mono">{{ pipeline.steps.length }} 步骤</span>
+            <span class="text-[11px] px-2 py-0.2 rounded-full bg-zinc-800 text-zinc-400 font-mono">{{ t('seq_steps_count', { count: pipeline.steps.length }) }}</span>
           </div>
 
           <div v-if="isRunning" class="flex items-center gap-2 text-xs font-mono text-emerald-400 animate-pulse">
-            <span>第 {{ currentLoopIndex }} 轮 · 当前步骤 {{ activeStepId || "等待后台确认" }}</span>
+            <span>{{ t('seq_running_progress', { loop: currentLoopIndex, step: activeStepId || t('seq_waiting_backend') }) }}</span>
           </div>
         </div>
 
@@ -824,13 +828,13 @@ onUnmounted(() => {
 
                     <!-- Compact Param Info Preview -->
                     <div class="text-[11px] text-zinc-500 truncate mt-0.5 font-mono">
-                      <span v-if="step.action === 'flash_firmware'">{{ step.params?.file_path || '未选择文件' }}</span>
+                      <span v-if="step.action === 'flash_firmware'">{{ step.params?.file_path || t('seq_unselected_file') }}</span>
                       <span v-else-if="step.action === 'reset_target'">{{ step.params?.reset_method }} ({{ step.params?.pulse_ms }}ms)</span>
                       <span v-else-if="step.action === 'serial_send'">[{{ step.params?.port_name }}] &gt;&gt; {{ step.params?.send_data }}</span>
-                      <span v-else-if="step.action === 'serial_wait_match'">[{{ step.params?.port_name }}] 等待包含 "{{ step.params?.pattern }}"</span>
+                      <span v-else-if="step.action === 'serial_wait_match'">{{ t('seq_preview_wait', { port: step.params?.port_name || '', pattern: step.params?.pattern || '' }) }}</span>
                       <span v-else-if="step.action === 'swd_read_assert'">{{ step.params?.memory_addr }} {{ step.params?.operator }} {{ step.params?.expected_value }}</span>
                       <span v-else-if="step.action === 'svd_check_reg'">{{ step.params?.peripheral }}->{{ step.params?.register }} == {{ step.params?.expected_reg_val }}</span>
-                      <span v-else-if="step.action === 'delay'">延时 {{ step.params?.delay_ms }}ms</span>
+                      <span v-else-if="step.action === 'delay'">{{ t('seq_preview_delay', { ms: step.params?.delay_ms ?? 0 }) }}</span>
                     </div>
                   </div>
                 </div>
@@ -883,7 +887,7 @@ onUnmounted(() => {
                   {{ stepResults[step.id]?.message }}
                 </span>
                 <span v-if="stepResults[step.id]?.actual_output" class="text-zinc-500 truncate max-w-xs">
-                  实际: {{ stepResults[step.id]?.actual_output }}
+                  {{ t('seq_actual_output', { out: stepResults[step.id]?.actual_output ?? '' }) }}
                 </span>
               </div>
             </div>
@@ -908,7 +912,7 @@ onUnmounted(() => {
           <div class="px-3 py-1.5 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between text-xs">
             <div class="flex items-center gap-2">
               <Terminal class="w-3.5 h-3.5 text-emerald-400" />
-              <span class="font-semibold text-zinc-300">{{ t('seq_log_title') }}</span><span class="text-[10px] text-zinc-500">最近 500 条；完整事件见报告目录</span>
+              <span class="font-semibold text-zinc-300">{{ t('seq_log_title') }}</span><span class="text-[10px] text-zinc-500">{{ t('seq_log_window_hint') }}</span>
             </div>
             <button
               @click="clearLogs"
@@ -942,29 +946,29 @@ onUnmounted(() => {
       <!-- 3. Right: Step Parameter Inspector (步骤参数配置检查器) -->
       <div class="w-80 border-l border-zinc-800 bg-zinc-900/50 flex flex-col shrink-0">
         <div class="p-3 border-b border-zinc-800 bg-zinc-900/90 font-bold text-xs text-zinc-200">
-          步骤属性与参数配置
+          {{ t('seq_prop_title') }}
         </div>
 
         <div v-if="selectedStep && selectedStep.params" class="flex-1 p-3 overflow-y-auto space-y-3.5 text-xs">
           <div>
-            <label class="block text-zinc-400 text-[11px] mb-1 font-medium">步骤名称</label>
+            <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_prop_name') }}</label>
             <input
               v-model="selectedStep.name"
               class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-200 text-xs outline-none focus:border-emerald-500"
             />
           </div>
 
-          <p v-if="selectedStep.steps?.length" class="text-amber-300 text-[11px]">含 {{ selectedStep.steps.length }} 个嵌套步骤；完整结构在 JSON 脚本中编辑，提交时不会丢弃。</p>
-          <p v-if="!actionTemplates.some(item => item.action === selectedStep?.action)" class="text-amber-300 text-[11px]">此动作 / 旧版别名使用 JSON 编辑参数；保留原始字段，由后台解析与校验。</p>
+          <p v-if="selectedStep.steps?.length" class="text-amber-300 text-[11px]">{{ t('seq_prop_nested_hint', { count: selectedStep.steps.length }) }}</p>
+          <p v-if="!actionTemplates.some(item => item.action === selectedStep?.action)" class="text-amber-300 text-[11px]">{{ t('seq_prop_legacy_hint') }}</p>
           <!-- Parameter Fields per Action -->
           <div>
-            <label class="block text-zinc-400 text-[11px] mb-1">步骤超时（ms 或 5s / 2m；JSON 删除字段使用默认）</label>
+            <label class="block text-zinc-400 text-[11px] mb-1">{{ t('seq_prop_timeout') }}</label>
             <input type="text" v-model="selectedStep.timeout_ms" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1" />
-            <label class="block text-zinc-400 text-[11px] mt-2 mb-1">失败处理</label>
+            <label class="block text-zinc-400 text-[11px] mt-2 mb-1">{{ t('seq_prop_on_failure') }}</label>
             <select v-model="selectedStep.on_failure" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1">
-              <option :value="undefined">使用流水线默认策略（遇错即停止设置）</option>
-              <option value="abort">取证后停止</option><option value="continue">记录失败并继续（取证可能暂停目标）</option>
-              <option value="retry" :disabled="!['swd_read_assert', 'swd_read_block', 'svd_check_reg'].includes(selectedStep.action)">只读断言重试</option>
+              <option :value="undefined">{{ t('seq_fail_default') }}</option>
+              <option value="abort">{{ t('seq_fail_abort') }}</option><option value="continue">{{ t('seq_fail_continue') }}</option>
+              <option value="retry" :disabled="!['swd_read_assert', 'swd_read_block', 'svd_check_reg'].includes(selectedStep.action)">{{ t('seq_fail_retry') }}</option>
             </select>
             <input v-if="selectedStep.on_failure === 'retry'" type="number" min="0" max="10" v-model.number="selectedStep.retry_count" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 mt-1" />
           </div>
@@ -976,21 +980,21 @@ onUnmounted(() => {
                 v-model="selectedStep.params.flash_type"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs"
               >
-                <option value="pyocd">PyOCD 通用 SWD 烧录器</option>
-                <option value="ing_ini">ING INI（HIL 后端下载）</option>
+                <option value="pyocd">{{ t('seq_flash_pyocd') }}</option>
+                <option value="ing_ini">{{ t('seq_flash_ing') }}</option>
               </select>
             </div>
             <!-- SWD Probe Selector for PyOCD flash -->
             <div v-if="selectedStep.params.flash_type === 'pyocd'">
               <div class="flex items-center justify-between text-zinc-400 text-[11px] mb-1 font-medium">
-                <span>SWD 硬件调试器</span>
-                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">刷新</button>
+                <span>{{ t('seq_probe_label') }}</span>
+                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">{{ t('seq_btn_refresh') }}</button>
               </div>
               <select
                 v-model="selectedStep.params.probe_id"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
               >
-                <option value="">使用工位默认探针（需明确指定）</option>
+                <option value="">{{ t('seq_opt_default_probe') }}</option>
                 <option v-for="pr in availableProbes" :key="pr.unique_id" :value="pr.unique_id">
                   {{ formatProbeLabel(pr) }}
                 </option>
@@ -998,19 +1002,19 @@ onUnmounted(() => {
             </div>
             <!-- Serial Port & Baud for ING ini flash -->
             <div v-if="selectedStep.params.flash_type === 'ing_ini'" class="space-y-2">
-              <p class="text-xs text-amber-700">HIL 会由 Rust 后端执行 ING ISP 下载；请填写串口，取消只在当前页/扇区边界生效。压测固件停止需在流水线顶层配置 stop，等待 STOPPED 确认。</p>
+              <p class="text-xs text-amber-700">{{ t('seq_ing_note') }}</p>
               <div>
                 <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_param_port_name') }}</label>
                 <select
                   v-model="selectedStep.params.port_name"
                   class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
                 >
-                  <option value="">使用工位默认串口（需明确指定）</option>
+                  <option value="">{{ t('seq_opt_default_port') }}</option>
                 <option v-for="p in availablePorts" :key="p.port_name" :value="p.port_name">{{ p.port_name }}</option>
                 </select>
               </div>
               <div>
-                <label class="block text-zinc-400 text-[11px] mb-1 font-medium">运行串口波特率（ISP 速率读取 INI）</label>
+                <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_ing_baud_label') }}</label>
                 <select
                   v-model.number="selectedStep.params.baud_rate"
                   class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
@@ -1033,7 +1037,7 @@ onUnmounted(() => {
                   @click="pickStepFirmware(selectedStep)"
                   class="px-2 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded border border-zinc-700 text-[11px]"
                 >
-                  浏览
+                  {{ t('common_browse') }}
                 </button>
               </div>
             </div>
@@ -1042,14 +1046,14 @@ onUnmounted(() => {
           <!-- reset_target -->
           <template v-if="selectedStep.action === 'reset_target'">
             <div v-if="selectedStep.params.reset_method !== 'swd_soft_reset' && selectedStep.params.pin_reset" class="space-y-2 border border-amber-800/50 rounded p-2">
-              <label class="block">控制串口<input v-model="selectedStep.params.port_name" placeholder="留空使用工位默认串口" class="w-full bg-zinc-950 p-1" /></label>
-              <label class="block">接线配置 ID<input v-model="selectedStep.params.pin_reset.profile_id" class="w-full bg-zinc-950 p-1" /></label>
-              <label class="block text-amber-300"><input type="checkbox" v-model="selectedStep.params.pin_reset.wiring_verified" /> 已核对本工位 RTS/DTR 接线及极性</label>
-              <label class="block">DTR 复位有效值<select v-model="selectedStep.params.pin_reset.reset_asserted_dtr" class="bg-zinc-950"><option :value="true">true</option><option :value="false">false</option></select></label>
-              <label class="block">RTS Boot 有效值<select v-model="selectedStep.params.pin_reset.boot_asserted_rts" class="bg-zinc-950"><option :value="true">true</option><option :value="false">false</option></select></label>
-              <label class="block">Boot 稳定 ms<input type="number" v-model.number="selectedStep.params.pin_reset.settle_ms" class="w-full bg-zinc-950" /></label>
-              <label class="block">复位后 Boot 保持 ms<input type="number" v-model.number="selectedStep.params.pin_reset.boot_hold_ms" class="w-full bg-zinc-950" /></label>
-              <p class="text-zinc-400">控制线完成不代表进入 Boot 成功；请添加串口应答断言。</p>
+              <label class="block">{{ t('seq_pin_ctrl_port') }}<input v-model="selectedStep.params.port_name" :placeholder="t('seq_pin_ctrl_port_ph')" class="w-full bg-zinc-950 p-1" /></label>
+              <label class="block">{{ t('seq_pin_profile_id') }}<input v-model="selectedStep.params.pin_reset.profile_id" class="w-full bg-zinc-950 p-1" /></label>
+              <label class="block text-amber-300"><input type="checkbox" v-model="selectedStep.params.pin_reset.wiring_verified" /> {{ t('seq_pin_verified') }}</label>
+              <label class="block">{{ t('seq_pin_dtr_val') }}<select v-model="selectedStep.params.pin_reset.reset_asserted_dtr" class="bg-zinc-950"><option :value="true">true</option><option :value="false">false</option></select></label>
+              <label class="block">{{ t('seq_pin_rts_val') }}<select v-model="selectedStep.params.pin_reset.boot_asserted_rts" class="bg-zinc-950"><option :value="true">true</option><option :value="false">false</option></select></label>
+              <label class="block">{{ t('seq_pin_settle_ms') }}<input type="number" v-model.number="selectedStep.params.pin_reset.settle_ms" class="w-full bg-zinc-950" /></label>
+              <label class="block">{{ t('seq_pin_hold_ms') }}<input type="number" v-model.number="selectedStep.params.pin_reset.boot_hold_ms" class="w-full bg-zinc-950" /></label>
+              <p class="text-zinc-400">{{ t('seq_pin_note') }}</p>
             </div>
             <div>
               <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_param_reset_method') }}</label>
@@ -1058,21 +1062,21 @@ onUnmounted(() => {
                 @change="ensurePinReset(selectedStep)"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs"
               >
-                <option value="pin_dtr_pulse">DTR 引脚复位（需核对接线）</option>
-                <option value="swd_soft_reset">SWD 软复位 (NVIC_SystemReset)</option>
-                <option value="bootloader_reset">RTS + DTR Bootloader（需核对接线）</option>
+                <option value="pin_dtr_pulse">{{ t('seq_reset_dtr') }}</option>
+                <option value="swd_soft_reset">{{ t('seq_reset_swd') }}</option>
+                <option value="bootloader_reset">{{ t('seq_reset_boot') }}</option>
               </select>
             </div>
             <div v-if="selectedStep.params.reset_method === 'swd_soft_reset'">
               <div class="flex items-center justify-between text-zinc-400 text-[11px] mb-1 font-medium">
-                <span>SWD 硬件调试器</span>
-                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">刷新</button>
+                <span>{{ t('seq_probe_label') }}</span>
+                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">{{ t('seq_btn_refresh') }}</button>
               </div>
               <select
                 v-model="selectedStep.params.probe_id"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
               >
-                <option value="">使用工位默认探针（需明确指定）</option>
+                <option value="">{{ t('seq_opt_default_probe') }}</option>
                 <option v-for="pr in availableProbes" :key="pr.unique_id" :value="pr.unique_id">
                   {{ formatProbeLabel(pr) }}
                 </option>
@@ -1089,7 +1093,7 @@ onUnmounted(() => {
           </template>
 
           <!-- serial_send -->
-          <label v-if="selectedStep.action === 'serial_send'" class="block text-zinc-400 text-[11px]">逐字节发送间隔（ms；0 为整块发送）
+          <label v-if="selectedStep.action === 'serial_send'" class="block text-zinc-400 text-[11px]">{{ t('seq_char_delay_label') }}
             <input type="number" min="0" v-model.number="selectedStep.params.character_delay_ms" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 mt-1" />
           </label>
           <template v-if="selectedStep.action === 'serial_send'">
@@ -1099,14 +1103,14 @@ onUnmounted(() => {
                 v-model="selectedStep.params.port_name"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs"
               >
-                <option value="">使用工位默认串口（需明确指定）</option>
+                <option value="">{{ t('seq_opt_default_port') }}</option>
                 <option v-for="p in availablePorts" :key="p.port_name" :value="p.port_name">
                   {{ p.port_name }}
                 </option>
               </select>
             </div>
             <div>
-              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">串口波特率 (Baud)</label>
+              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_port_baud_label') }}</label>
               <div class="flex items-center gap-1.5">
                 <select
                   :value="selectedStep ? (baudPresets.includes(Number(selectedStep.params.baud_rate)) ? selectedStep.params.baud_rate : 'custom') : ''"
@@ -1119,7 +1123,7 @@ onUnmounted(() => {
                   <option v-for="b in baudPresets" :key="b" :value="b">
                     {{ b >= 1000000 ? `${(b / 1000000).toFixed(b % 1000000 === 0 ? 0 : 2)}M` : b }} bps
                   </option>
-                  <option value="custom">自定义...</option>
+                  <option value="custom">{{ t('seq_custom_opt') }}</option>
                 </select>
                 <input
                   v-if="!baudPresets.includes(Number(selectedStep.params.baud_rate)) || selectedStep.params.baud_rate === 0"
@@ -1149,7 +1153,7 @@ onUnmounted(() => {
               >
                 <option value="crlf">+ CRLF (\r\n)</option>
                 <option value="lf">+ LF (\n)</option>
-                <option value="none">无 (Raw)</option>
+                <option value="none">{{ t('seq_ending_raw') }}</option>
               </select>
             </div>
             <div>
@@ -1164,19 +1168,19 @@ onUnmounted(() => {
 
           <!-- serial_wait_match -->
           <template v-if="selectedStep.action === 'serial_open' || selectedStep.action === 'hil_observe'">
-            <label class="text-xs text-zinc-400">串口（留空使用工位默认值）</label>
+            <label class="text-xs text-zinc-400">{{ t('seq_open_port_hint') }}</label>
             <input v-model="selectedStep.params.port_name" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs" />
-            <label class="text-xs text-zinc-400">波特率</label>
+            <label class="text-xs text-zinc-400">{{ t('seq_bench_baud') }}</label>
             <input type="number" v-model.number="selectedStep.params.baud_rate" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs" />
             <template v-if="selectedStep.action === 'hil_observe'">
-              <label class="text-xs text-zinc-400">观察总超时（ms 或 30m）</label>
+              <label class="text-xs text-zinc-400">{{ t('seq_obs_total_to') }}</label>
               <input type="text" v-model="selectedStep.params.timeout_ms" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs" />
-              <label class="text-xs text-zinc-400">启动超时 / 心跳超时（ms）</label>
+              <label class="text-xs text-zinc-400">{{ t('seq_obs_boot_idle_to') }}</label>
               <input type="text" v-model="selectedStep.params.boot_timeout_ms" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs" />
               <input type="text" v-model="selectedStep.params.idle_timeout_ms" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs" />
-              <label class="text-xs text-zinc-400">本轮预期 BOOT 次数</label>
+              <label class="text-xs text-zinc-400">{{ t('seq_obs_boot_count') }}</label>
               <input type="number" min="1" v-model.number="selectedStep.params.boot_count" class="w-full bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs" />
-              <label class="text-xs text-zinc-400"><input type="checkbox" v-model="selectedStep.params.continue_on_failure" /> FAIL / CRASH 后继续收集至 DONE（仍判失败）</label>
+              <label class="text-xs text-zinc-400"><input type="checkbox" v-model="selectedStep.params.continue_on_failure" /> {{ t('seq_obs_continue') }}</label>
             </template>
           </template>
           <template v-if="selectedStep.action === 'serial_wait_match'">
@@ -1186,14 +1190,14 @@ onUnmounted(() => {
                 v-model="selectedStep.params.port_name"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs"
               >
-                <option value="">使用工位默认串口（需明确指定）</option>
+                <option value="">{{ t('seq_opt_default_port') }}</option>
                 <option v-for="p in availablePorts" :key="p.port_name" :value="p.port_name">
                   {{ p.port_name }}
                 </option>
               </select>
             </div>
             <div>
-              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">串口波特率 (Baud)</label>
+              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_port_baud_label') }}</label>
               <div class="flex items-center gap-1.5">
                 <select
                   :value="selectedStep ? (baudPresets.includes(Number(selectedStep.params.baud_rate)) ? selectedStep.params.baud_rate : 'custom') : ''"
@@ -1206,7 +1210,7 @@ onUnmounted(() => {
                   <option v-for="b in baudPresets" :key="b" :value="b">
                     {{ b >= 1000000 ? `${(b / 1000000).toFixed(b % 1000000 === 0 ? 0 : 2)}M` : b }} bps
                   </option>
-                  <option value="custom">自定义...</option>
+                  <option value="custom">{{ t('seq_custom_opt') }}</option>
                 </select>
                 <input
                   v-if="!baudPresets.includes(Number(selectedStep.params.baud_rate)) || selectedStep.params.baud_rate === 0"
@@ -1223,8 +1227,8 @@ onUnmounted(() => {
                 v-model="selectedStep.params.match_type"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs"
               >
-                <option value="contains">字符串包含 (Contains)</option>
-                <option value="regex">正则表达式 (Regex)</option>
+                <option value="contains">{{ t('seq_match_contains') }}</option>
+                <option value="regex">{{ t('seq_match_regex') }}</option>
               </select>
             </div>
             <div>
@@ -1232,7 +1236,7 @@ onUnmounted(() => {
               <input
                 v-model="selectedStep.params.pattern"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-200 text-xs font-mono outline-none"
-                placeholder="OK 或 System Boot"
+                :placeholder="t('seq_match_ph')"
               />
             </div>
             <div>
@@ -1249,14 +1253,14 @@ onUnmounted(() => {
           <template v-if="selectedStep.action === 'swd_read_assert'">
             <div>
               <div class="flex items-center justify-between text-zinc-400 text-[11px] mb-1 font-medium">
-                <span>SWD 硬件调试器</span>
-                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">刷新</button>
+                <span>{{ t('seq_probe_label') }}</span>
+                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">{{ t('seq_btn_refresh') }}</button>
               </div>
               <select
                 v-model="selectedStep.params.probe_id"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
               >
-                <option value="">使用工位默认探针（需明确指定）</option>
+                <option value="">{{ t('seq_opt_default_probe') }}</option>
                 <option v-for="pr in availableProbes" :key="pr.unique_id" :value="pr.unique_id">
                   {{ formatProbeLabel(pr) }}
                 </option>
@@ -1277,12 +1281,12 @@ onUnmounted(() => {
                   v-model="selectedStep.params.operator"
                   class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
                 >
-                  <option value="==">== (等于)</option>
-                  <option value="!=">!= (不等于)</option>
-                  <option value=">">&gt; (大于)</option>
-                  <option value="<">&lt; (小于)</option>
-                  <option value=">=">&gt;= (大于等于)</option>
-                  <option value="<=">&lt;= (小于等于)</option>
+                  <option value="==">{{ t('seq_op_eq') }}</option>
+                  <option value="!=">{{ t('seq_op_ne') }}</option>
+                  <option value=">">{{ t('seq_op_gt') }}</option>
+                  <option value="<">{{ t('seq_op_lt') }}</option>
+                  <option value=">=">{{ t('seq_op_ge') }}</option>
+                  <option value="<=">{{ t('seq_op_le') }}</option>
                 </select>
               </div>
               <div>
@@ -1310,19 +1314,19 @@ onUnmounted(() => {
           <!-- svd_check_reg -->
           <template v-if="selectedStep.action === 'svd_check_reg'">
             <div>
-              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">芯片型号（Pack 设备名）</label>
+              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_svd_target') }}</label>
               <input v-model="selectedStep.params.target_device" class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono" />
             </div>
             <div>
               <div class="flex items-center justify-between text-zinc-400 text-[11px] mb-1 font-medium">
-                <span>SWD 硬件调试器</span>
-                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">刷新</button>
+                <span>{{ t('seq_probe_label') }}</span>
+                <button @click="refreshProbes" class="text-emerald-400 hover:underline text-[10px]">{{ t('seq_btn_refresh') }}</button>
               </div>
               <select
                 v-model="selectedStep.params.probe_id"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
               >
-                <option value="">使用工位默认探针（需明确指定）</option>
+                <option value="">{{ t('seq_opt_default_probe') }}</option>
                 <option v-for="pr in availableProbes" :key="pr.unique_id" :value="pr.unique_id">
                   {{ formatProbeLabel(pr) }}
                 </option>
@@ -1330,7 +1334,7 @@ onUnmounted(() => {
             </div>
             <div class="grid grid-cols-2 gap-2">
               <div>
-                <label class="block text-zinc-400 text-[11px] mb-1 font-medium">外设名称</label>
+                <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_svd_periph') }}</label>
                 <input
                   v-model="selectedStep.params.peripheral"
                   class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
@@ -1338,7 +1342,7 @@ onUnmounted(() => {
                 />
               </div>
               <div>
-                <label class="block text-zinc-400 text-[11px] mb-1 font-medium">寄存器</label>
+                <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_svd_reg') }}</label>
                 <input
                   v-model="selectedStep.params.register"
                   class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
@@ -1347,7 +1351,7 @@ onUnmounted(() => {
               </div>
             </div>
             <div>
-              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">预期值 (HEX)</label>
+              <label class="block text-zinc-400 text-[11px] mb-1 font-medium">{{ t('seq_svd_expected') }}</label>
               <input
                 v-model="selectedStep.params.expected_reg_val"
                 class="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 text-xs font-mono"
@@ -1370,7 +1374,7 @@ onUnmounted(() => {
         </div>
 
         <div v-else class="flex-1 flex items-center justify-center text-zinc-600 text-xs p-4 text-center">
-          在中间流水线中点击任意测试步骤，即可在此编辑具体执行参数
+          {{ t('seq_select_step_hint') }}
         </div>
       </div>
     </div>
@@ -1397,41 +1401,41 @@ onUnmounted(() => {
         <!-- Metrics Cards -->
         <div class="p-4 grid grid-cols-4 gap-3 bg-zinc-950/50 border-b border-zinc-800">
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-            <div class="text-[11px] text-zinc-400">计划步骤</div>
-            <div class="text-xl font-bold font-mono text-zinc-200 mt-1">{{ executionReport.planned_steps ?? '未知' }}</div>
+            <div class="text-[11px] text-zinc-400">{{ t('seq_rep_planned') }}</div>
+            <div class="text-xl font-bold font-mono text-zinc-200 mt-1">{{ executionReport.planned_steps ?? t('common_unknown') }}</div>
           </div>
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
             <div class="text-[11px] text-zinc-400">{{ t('seq_summary_passed') }}</div>
-            <div class="text-xl font-bold font-mono text-emerald-400 mt-1">{{ executionReport.passed_steps ?? '未知' }}</div>
+            <div class="text-xl font-bold font-mono text-emerald-400 mt-1">{{ executionReport.passed_steps ?? t('common_unknown') }}</div>
           </div>
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
             <div class="text-[11px] text-zinc-400">{{ t('seq_summary_failed') }}</div>
-            <div class="text-xl font-bold font-mono text-rose-400 mt-1">{{ executionReport.failed_steps ?? '未知' }}</div>
+            <div class="text-xl font-bold font-mono text-rose-400 mt-1">{{ executionReport.failed_steps ?? t('common_unknown') }}</div>
           </div>
           <div class="p-3 bg-zinc-900 border border-zinc-800 rounded-lg">
-            <div class="text-[11px] text-zinc-400">全计划通过率</div>
-            <div class="text-xl font-bold font-mono text-sky-400 mt-1">{{ executionReport.success_rate === null ? '未知' : executionReport.success_rate + '%' }}</div>
+            <div class="text-[11px] text-zinc-400">{{ t('seq_rep_rate') }}</div>
+            <div class="text-xl font-bold font-mono text-sky-400 mt-1">{{ executionReport.success_rate === null ? t('common_unknown') : executionReport.success_rate + '%' }}</div>
           </div>
         </div>
 
         <div class="px-4 py-2 text-xs flex flex-wrap gap-3 border-b border-zinc-800">
-          <span>已执行：{{ executionReport.executed_steps ?? '未知' }}</span>
-          <span>未执行 / 跳过：{{ executionReport.skipped_steps ?? '未知' }}</span>
-          <span>取消：{{ executionReport.cancelled_steps ?? '未知' }}</span>
-          <span>尝试次数（含重试）：{{ executionReport.attempt_count ?? '未知' }}</span>
-          <span class="text-amber-300">硬件验证：{{ executionReport.hardware_verified === true ? '后端报告已验证' : executionReport.hardware_verified === false ? '未验证（不可作为硬件验收）' : '未知（旧报告未提供）' }}</span>
-          <p class="w-full text-zinc-400">{{ executionReport.statistics_note }}；下表保留每次尝试，不以重试行数冒充计划步骤数。</p>
+          <span>{{ t('seq_rep_executed', { val: executionReport.executed_steps ?? t('common_unknown') }) }}</span>
+          <span>{{ t('seq_rep_skipped', { val: executionReport.skipped_steps ?? t('common_unknown') }) }}</span>
+          <span>{{ t('seq_rep_cancelled', { val: executionReport.cancelled_steps ?? t('common_unknown') }) }}</span>
+          <span>{{ t('seq_rep_attempts', { val: executionReport.attempt_count ?? t('common_unknown') }) }}</span>
+          <span class="text-amber-300">{{ t('seq_rep_hw_label') }}{{ executionReport.hardware_verified === true ? t('seq_rep_hw_yes') : executionReport.hardware_verified === false ? t('seq_rep_hw_no') : t('seq_rep_hw_unknown') }}</span>
+          <p class="w-full text-zinc-400">{{ t('seq_rep_table_note', { note: executionReport.statistics_note }) }}</p>
         </div>
         <!-- Table of Results -->
         <div class="flex-1 p-4 overflow-y-auto">
           <table class="w-full text-left text-xs border border-zinc-800 border-collapse">
             <thead>
               <tr class="bg-zinc-800 text-zinc-400 font-mono text-[11px]">
-                <th class="p-2 border border-zinc-700/60">时间</th>
-                <th class="p-2 border border-zinc-700/60">用例名称</th>
-                <th class="p-2 border border-zinc-700/60">状态</th>
-                <th class="p-2 border border-zinc-700/60">耗时</th>
-                <th class="p-2 border border-zinc-700/60">实际输出 / 判定说明</th>
+                <th class="p-2 border border-zinc-700/60">{{ t('seq_rep_col_time') }}</th>
+                <th class="p-2 border border-zinc-700/60">{{ t('seq_rep_col_step') }}</th>
+                <th class="p-2 border border-zinc-700/60">{{ t('seq_rep_col_status') }}</th>
+                <th class="p-2 border border-zinc-700/60">{{ t('seq_rep_col_dur') }}</th>
+                <th class="p-2 border border-zinc-700/60">{{ t('seq_rep_col_msg') }}</th>
               </tr>
             </thead>
             <tbody>
@@ -1463,7 +1467,7 @@ onUnmounted(() => {
         </div>
 
         <div class="p-3 bg-zinc-950 border-t border-zinc-800 flex items-center justify-between">
-          <span class="text-[11px] text-zinc-500">耗时: {{ executionReport.duration_ms === null ? '未知' : (executionReport.duration_ms / 1000).toFixed(2) + ' 秒' }}</span>
+          <span class="text-[11px] text-zinc-500">{{ t('seq_rep_dur_sec', { sec: executionReport.duration_ms === null ? t('common_unknown') : (executionReport.duration_ms / 1000).toFixed(2) + t('seq_sec_unit') }) }}</span>
           <div class="flex items-center gap-2">
             <button
               @click="downloadHtmlReport"

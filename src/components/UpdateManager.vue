@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 import pkg from '../../package.json';
 import { isTauri, safeInvoke } from '../utils/ipc';
+import { t } from '../utils/i18n';
 import {
   UPDATER_AUTO_CHECK_KEY,
   UPDATER_AUTO_DOWNLOAD_KEY,
@@ -53,11 +54,11 @@ const isBusy = computed(
 );
 
 const statusLabel = computed(() => {
-  if (phase.value === 'ready') return '更新已就绪';
-  if (phase.value === 'downloading') return '下载更新中';
-  if (info.value) return `新版本 ${info.value.version}`;
-  if (error.value) return '检查失败';
-  return '检查更新';
+  if (phase.value === 'ready') return t('upd_status_ready');
+  if (phase.value === 'downloading') return t('upd_status_downloading');
+  if (info.value) return t('upd_status_new', { version: info.value.version });
+  if (error.value) return t('upd_status_failed');
+  return t('upd_status_check');
 });
 
 const progressPct = computed(() => {
@@ -71,7 +72,7 @@ function toggleAutoCheck(e: Event) {
     saveUpdaterPref(UPDATER_AUTO_CHECK_KEY, checked);
     autoCheck.value = checked;
   } catch (err) {
-    error.value = `保存更新偏好失败: ${err}`;
+    error.value = t('upd_err_save_pref', { err: String(err) });
   }
 }
 
@@ -81,7 +82,7 @@ function toggleAutoDownload(e: Event) {
     saveUpdaterPref(UPDATER_AUTO_DOWNLOAD_KEY, checked);
     autoDownload.value = checked;
   } catch (err) {
-    error.value = `保存更新偏好失败: ${err}`;
+    error.value = t('upd_err_save_pref', { err: String(err) });
   }
 }
 
@@ -214,7 +215,7 @@ onUnmounted(() => {
   <button
     type="button"
     @click="open = true"
-    title="检查软件更新"
+    :title="t('upd_btn_title')"
     class="flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-mono transition-colors cursor-pointer"
     :class="
       info || phase === 'ready'
@@ -237,7 +238,7 @@ onUnmounted(() => {
         <div class="flex items-center justify-between px-5 py-3.5 border-b border-zinc-800 bg-zinc-950/60">
           <div class="flex items-center gap-2">
             <Download class="w-4 h-4 text-emerald-400" />
-            <h2 class="font-semibold text-sm text-zinc-100">软件更新</h2>
+            <h2 class="font-semibold text-sm text-zinc-100">{{ t('upd_modal_title') }}</h2>
           </div>
           <button
             type="button"
@@ -251,37 +252,37 @@ onUnmounted(() => {
 
         <div class="p-5 overflow-y-auto space-y-4">
           <div class="flex items-center justify-between bg-zinc-950/70 border border-zinc-800 rounded-lg px-3.5 py-2.5 font-mono">
-            <span>当前版本：v{{ appVersion }}</span>
-            <span v-if="info" class="text-emerald-400 font-semibold">最新版本：v{{ info.version }}</span>
+            <span>{{ t('upd_curr_version', { version: appVersion }) }}</span>
+            <span v-if="info" class="text-emerald-400 font-semibold">{{ t('upd_latest_version', { version: info.version }) }}</span>
           </div>
 
           <div class="space-y-2">
             <label class="flex items-center gap-2 cursor-pointer select-none text-zinc-300">
               <input type="checkbox" :checked="autoCheck" @change="toggleAutoCheck" class="accent-emerald-500" />
-              <span>启动时自动检查 GitHub Releases 更新</span>
+              <span>{{ t('upd_auto_check') }}</span>
             </label>
             <label class="flex items-center gap-2 cursor-pointer select-none text-zinc-300">
               <input type="checkbox" :checked="autoDownload" @change="toggleAutoDownload" class="accent-emerald-500" />
-              <span>发现新版本后自动后台下载并校验签名</span>
+              <span>{{ t('upd_auto_download') }}</span>
             </label>
           </div>
 
           <div v-if="phase === 'checking'" role="status" class="flex items-center gap-2 text-cyan-300">
             <RefreshCw class="w-3.5 h-3.5 animate-spin" />
-            <span>正在检查 GitHub Releases…</span>
+            <span>{{ t('upd_checking') }}</span>
           </div>
 
           <div v-if="phase === 'current'" role="status" class="flex items-center gap-2 text-emerald-400">
             <CheckCircle2 class="w-4 h-4" />
-            <span>当前已是最新版本。</span>
+            <span>{{ t('upd_up_to_date') }}</span>
           </div>
 
           <section v-if="info" class="border border-zinc-800 rounded-lg bg-zinc-950/80 p-3 space-y-1.5">
             <div class="flex items-center justify-between text-zinc-300 font-semibold">
-              <span>v{{ info.version }} 发布说明</span>
+              <span>{{ t('upd_notes_title', { version: info.version }) }}</span>
               <span v-if="info.date" class="text-[11px] font-mono text-zinc-500">{{ info.date }}</span>
             </div>
-            <pre class="whitespace-pre-wrap text-[11px] text-zinc-400 max-h-40 overflow-y-auto font-sans leading-relaxed">{{ info.notes || '此版本未提供发布说明。' }}</pre>
+            <pre class="whitespace-pre-wrap text-[11px] text-zinc-400 max-h-40 overflow-y-auto font-sans leading-relaxed">{{ info.notes || t('upd_notes_empty') }}</pre>
           </section>
 
           <div v-if="phase === 'downloading'" role="status" class="space-y-1.5">
@@ -292,16 +293,16 @@ onUnmounted(() => {
               ></div>
             </div>
             <p class="text-[11px] text-zinc-400 font-mono">
-              已下载 {{ formatBytesMiB(received) }}{{ total ? ` / ${formatBytesMiB(total)} (${progressPct}%)` : '' }}，完成后校验 Minisign 签名
+              {{ t('upd_download_progress', { received: formatBytesMiB(received), total: total ? ` / ${formatBytesMiB(total)} (${progressPct}%)` : '' }) }}
             </p>
           </div>
 
           <div v-if="phase === 'ready'" role="status" class="p-3 rounded-lg bg-emerald-950/40 border border-emerald-700/60 text-emerald-300">
-            更新包已下载并通过签名校验。安装前会自动释放串口、网络与后台守护进程，完成后重启应用。
+            {{ t('upd_ready_desc') }}
           </div>
 
           <div v-if="phase === 'installing'" role="status" class="p-3 rounded-lg bg-cyan-950/40 border border-cyan-700/60 text-cyan-200">
-            正在释放硬件会话并启动安装程序，请稍候…
+            {{ t('upd_installing_desc') }}
           </div>
 
           <div v-if="guardBlocked" class="flex items-start gap-2 p-3 rounded-lg bg-amber-950/50 border border-amber-700/60 text-amber-200">
@@ -319,7 +320,7 @@ onUnmounted(() => {
             @click="checkUpdate"
             class="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-40 transition-colors"
           >
-            检查更新
+            {{ t('upd_status_check') }}
           </button>
           <button
             v-if="phase === 'available'"
@@ -327,7 +328,7 @@ onUnmounted(() => {
             @click="downloadUpdate"
             class="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium transition-colors"
           >
-            下载更新
+            {{ t('upd_btn_download') }}
           </button>
           <button
             v-if="phase === 'ready'"
@@ -336,7 +337,7 @@ onUnmounted(() => {
             @click="installUpdate"
             class="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium disabled:opacity-40 transition-colors"
           >
-            安装并重启
+            {{ t('upd_btn_install') }}
           </button>
           <button
             type="button"
@@ -345,7 +346,7 @@ onUnmounted(() => {
             class="flex items-center gap-1 px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 disabled:opacity-40 transition-colors"
           >
             <ExternalLink class="w-3.5 h-3.5" />
-            <span>GitHub 发布页</span>
+            <span>{{ t('upd_btn_github') }}</span>
           </button>
           <button
             type="button"
@@ -353,7 +354,7 @@ onUnmounted(() => {
             @click="open = false"
             class="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 disabled:opacity-40 transition-colors"
           >
-            {{ phase === 'downloading' ? '后台下载' : '关闭' }}
+            {{ phase === 'downloading' ? t('upd_btn_background') : t('common_close') }}
           </button>
         </div>
       </div>

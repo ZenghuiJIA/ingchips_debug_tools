@@ -1,4 +1,5 @@
 import { ref } from 'vue';
+import { t } from './i18n';
 
 export type NotifyType = 'info' | 'success' | 'warn' | 'error';
 
@@ -17,7 +18,7 @@ export interface ConfirmState {
 export const toasts = ref<ToastItem[]>([]);
 export const confirmState = ref<ConfirmState>({
   open: false,
-  title: '确认操作',
+  title: '',
   message: '',
 });
 
@@ -52,7 +53,7 @@ export function notifyError(message: string): void {
   notify(message, 'error', 6000);
 }
 
-export function confirmAction(message: string, title = '确认操作'): Promise<boolean> {
+export function confirmAction(message: string, title = t('common_confirm_title')): Promise<boolean> {
   if (pendingConfirmResolve) {
     pendingConfirmResolve(false);
     pendingConfirmResolve = null;

@@ -74,7 +74,7 @@ async function sendSingleCommand(cmd: CommandItem, target?: { port: string; iden
 
   try {
     const port = target?.port || props.portName;
-    if (!port) throw new Error('必须明确选择串口');
+    if (!port) throw new Error(t('cmd_err_need_port'));
     const identity = target ? target.identity : await serialIdentity(port);
     const { bytes, textDisplay } = encodeCommand(cmd);
     const count = await guardedSend(port, identity, bytes);
@@ -91,7 +91,7 @@ async function sendSingleCommand(cmd: CommandItem, target?: { port: string; iden
  */
 async function startBatchExecution() {
   if (isBatchRunning.value) return;
-  if (!props.portName) { emit('log', '必须明确选择串口', 'error'); return; }
+  if (!props.portName) { emit('log', t('cmd_err_need_port'), 'error'); return; }
   if (!activeGroup.value || !props.isConnected) return;
   const enabledCmds = activeGroup.value.commands.filter(c => c.enabled);
   if (enabledCmds.length === 0) {
@@ -120,7 +120,7 @@ async function startBatchExecution() {
       currentRunningIndex.value = i;
 
       // Send current command
-      if (!props.isConnected || props.portName !== port) throw new Error('连接已改变，命令循环停止');
+      if (!props.isConnected || props.portName !== port) throw new Error(t('cmd_err_conn_changed'));
       await sendSingleCommand(cmd, { port, identity });
 
       // Wait delayAfterMs before next command

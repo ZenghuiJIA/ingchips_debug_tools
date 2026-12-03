@@ -20,7 +20,9 @@ import {
   Globe,
   Columns2,
   Rows2,
-  Square
+  Square,
+  Lock,
+  Share2
 } from '@lucide/vue';
 
 const props = defineProps<{
@@ -295,7 +297,7 @@ async function toggleTabConnection(tab: TerminalSessionTab) {
       tab.isConnected = false;
       tab.isListening = false;
     } catch (err) {
-      console.error(`关闭端口 ${tab.portName} 失败:`, err);
+      console.error(`Failed to close port ${tab.portName}:`, err);
     }
   } else {
     try {
@@ -328,16 +330,12 @@ async function toggleTabConnection(tab: TerminalSessionTab) {
 async function handleTabBaudChange(tab: TerminalSessionTab, newBaud: number) {
   if (networkSpec(tab.portName)) return;
   tab.baudRate = newBaud;
-  // If currently connected, reconnect with the new baud rate seamlessly
+  // If currently connected, reconfigure in-place to preserve shared bridge & capture session
   if (tab.isConnected && !tab.portName.startsWith('RTT')) {
     try {
-      await safeInvoke('close_serial_port', { portName: tab.portName });
-      await safeInvoke('open_serial_port', {
+      await safeInvoke('reconfigure_serial_port', {
         portName: tab.portName,
-        baudRate: newBaud,
-        ramStart: null,
-        ramSize: null,
-        blockAddress: null,
+        baudrate: newBaud,
       });
       tab.isConnected = true;
     } catch (err: any) {
@@ -355,7 +353,7 @@ async function handleTabPortChange(tab: TerminalSessionTab, newPort: string) {
       await safeInvoke('close_serial_port', { portName: tab.portName });
       tab.isConnected = false;
     } catch (err) {
-      console.error(`关闭原端口 ${tab.portName} 失败:`, err);
+      console.error(`Failed to close previous port ${tab.portName}:`, err);
     }
   }
   tab.portName = newPort;
@@ -519,7 +517,7 @@ async function closeTab(tab: TerminalSessionTab, e?: MouseEvent) {
       if (networkSpec(tab.portName)) await safeInvoke('stop_network_stream', { name: tab.portName });
       else await safeInvoke('close_serial_port', { portName: tab.portName });
     } catch (err) {
-      console.error(`关闭端口 ${tab.portName} 失败:`, err);
+      console.error(`Failed to close port ${tab.portName}:`, err);
     }
   }
 
@@ -647,16 +645,47 @@ async function pollPorts() {
     for (const tab of tabs.value) {
       if (!reconnectPending.has(tab.id) || !tab.autoReconnect || tab.isConnected || !tab.deviceKey) continue;
       const candidate = reconnectCandidate(tab.deviceKey, availablePorts.value);
-      if (!candidate) { reconnectMessage.value = '重连等待：没有唯一匹配设备'; continue; }
+      if (!candidate) { reconnectMessage.value = t('term_reconn_wait_unique'); continue; }
       try {
         await safeInvoke('open_serial_port', { portName: candidate.port_name, baudRate: tab.baudRate });
         tab.portName = candidate.port_name; tab.isConnected = true; reconnectPending.delete(tab.id);
-        reconnectMessage.value = '已重连；发送循环与触发器需要重新启动';
-      } catch (error) { reconnectMessage.value = '重连等待：' + String(error); }
+        reconnectMessage.value = t('term_reconn_done');
+      } catch (error) { reconnectMessage.value = t('term_reconn_wait_err', { err: String(error) }); }
     }
   } finally { pollingPorts = false; }
 }
 let unlistenNetwork: UnlistenFn | null = null;
+let unlistenBridgeState: UnlistenFn | null = null;
+let unlistenParamsChanged: UnlistenFn | null = null;
+let unlistenSessionOpened: UnlistenFn | null = null;
+const mcpControlEnabled = ref<boolean>(true);
+
+async function refreshMcpBridgeMode() {
+  if (!isTauri()) return;
+  try {
+    const res: { enabled?: boolean } = await safeInvoke('get_mcp_bridge_mode');
+    if (typeof res?.enabled === 'boolean') {
+      mcpControlEnabled.value = res.enabled;
+    }
+  } catch {
+    // ignore in older backends
+  }
+}
+
+async function toggleMcpBridgeMode() {
+  const next = !mcpControlEnabled.value;
+  if (!isTauri()) {
+    mcpControlEnabled.value = next;
+    return;
+  }
+  try {
+    const res: { enabled?: boolean } = await safeInvoke('set_mcp_bridge_mode', { enabled: next });
+    mcpControlEnabled.value = typeof res?.enabled === 'boolean' ? res.enabled : next;
+  } catch (err: any) {
+    notifyError(String(err));
+  }
+}
+
 function startPortPoll() {
   if (!portPoll) {
     portPoll = setInterval(pollPorts, 2000);
@@ -682,15 +711,30 @@ onMounted(async () => {
   startPortPoll();
   await refreshPortList();
   await syncActiveSessions();
+  await refreshMcpBridgeMode();
 
   if (isTauri()) {
     try {
       unlistenNetwork = await listen('network-state', () => { syncActiveSessions(); });
+      unlistenBridgeState = await listen<{ enabled?: boolean }>('mcp-bridge-state', (event) => {
+        if (typeof event.payload?.enabled === 'boolean') {
+          mcpControlEnabled.value = event.payload.enabled;
+        }
+      });
+      unlistenParamsChanged = await listen<{ port: string; baudrate: number }>('serial-params-changed', (event) => {
+        const tab = tabs.value.find(item => item.portName === event.payload.port);
+        if (tab && event.payload.baudrate) {
+          tab.baudRate = event.payload.baudrate;
+        }
+      });
+      unlistenSessionOpened = await listen('serial-session-opened', () => {
+        syncActiveSessions();
+      });
       unlistenDisconnect = await listen<{ port: string; reason: string; session_id?: string | null }>('serial-disconnected', (event) => {
         const disconnectedPort = event.payload.port;
         const targetTab = tabs.value.find(t => t.portName === disconnectedPort);
         if (targetTab && (!event.payload.session_id || !targetTab.sessionId || event.payload.session_id === targetTab.sessionId)) {
-          if (targetTab.isConnected && targetTab.autoReconnect && targetTab.deviceKey && !/HIL|交给|已关闭/.test(event.payload.reason)) reconnectPending.add(targetTab.id);
+          if (targetTab.isConnected && targetTab.autoReconnect && targetTab.deviceKey && !/HIL|交给|已关闭/.test(event.payload.reason)) reconnectPending.add(targetTab.id); // i18n-ignore
           targetTab.isConnected = false;
           targetTab.isListening = false;
         }
@@ -704,6 +748,9 @@ onMounted(async () => {
 onUnmounted(() => {
   if (portPoll) clearInterval(portPoll);
   if (unlistenNetwork) unlistenNetwork();
+  if (unlistenBridgeState) unlistenBridgeState();
+  if (unlistenParamsChanged) unlistenParamsChanged();
+  if (unlistenSessionOpened) unlistenSessionOpened();
   if (unlistenDisconnect) {
     unlistenDisconnect();
     unlistenDisconnect = null;
@@ -714,9 +761,9 @@ onUnmounted(() => {
 <template>
   <div class="h-full flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-none">
     <div v-if="editingTab" class="flex items-center gap-3 px-3 py-1 bg-zinc-900 text-xs border-b border-zinc-800">
-      <input v-model="editingTab.alias" placeholder="设备别名" class="w-32 bg-zinc-950 border border-zinc-700 rounded px-2 py-1" />
+      <input v-model="editingTab.alias" :placeholder="t('term_alias_placeholder')" class="w-32 bg-zinc-950 border border-zinc-700 rounded px-2 py-1" />
       <span class="text-zinc-400">{{ editingTab.portName }}</span>
-      <label :title="editingTab.deviceKey ? '按 USB 序列号匹配同一设备' : '设备缺少唯一 USB 身份，不能自动回连'"><input type="checkbox" v-model="editingTab.autoReconnect" :disabled="!editingTab.deviceKey" /> 断线自动回连</label>
+      <label :title="editingTab.deviceKey ? t('term_reconn_tip_ok') : t('term_reconn_tip_no')"><input type="checkbox" v-model="editingTab.autoReconnect" :disabled="!editingTab.deviceKey" /> {{ t('term_auto_reconnect') }}</label>
       <span class="text-amber-400 truncate">{{ reconnectMessage }}</span>
     </div>
     <!-- Top Tabs Bar (Chrome / VS Code style) -->
@@ -789,7 +836,7 @@ onUnmounted(() => {
             :disabled="tabs.length < 2"
             class="p-1 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
             :class="splitMode === 'horizontal' ? 'bg-zinc-800 text-emerald-400 font-bold' : 'hover:text-zinc-200'"
-            :title="tabs.length < 2 ? '至少打开 2 个串口以启用拆分' : t('term_split_horizontal')"
+            :title="tabs.length < 2 ? t('term_split_need_two') : t('term_split_horizontal')"
           >
             <Columns2 class="w-3.5 h-3.5" />
           </button>
@@ -800,11 +847,24 @@ onUnmounted(() => {
             :disabled="tabs.length < 2"
             class="p-1 rounded transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
             :class="splitMode === 'vertical' ? 'bg-zinc-800 text-emerald-400 font-bold' : 'hover:text-zinc-200'"
-            :title="tabs.length < 2 ? '至少打开 2 个串口以启用拆分' : t('term_split_vertical')"
+            :title="tabs.length < 2 ? t('term_split_need_two') : t('term_split_vertical')"
           >
             <Rows2 class="w-3.5 h-3.5" />
           </button>
         </div>
+
+        <button
+          @click="toggleMcpBridgeMode"
+          class="flex items-center gap-1 px-2 py-1 rounded text-[11px] border transition-colors"
+          :class="mcpControlEnabled
+            ? 'bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border-emerald-700/60'
+            : 'bg-amber-950/60 hover:bg-amber-900/70 text-amber-300 border-amber-700/60'"
+          :title="mcpControlEnabled ? t('term_mcp_shared_tip') : t('term_mcp_locked_tip')"
+        >
+          <Share2 v-if="mcpControlEnabled" class="w-3 h-3" />
+          <Lock v-else class="w-3 h-3" />
+          <span>{{ mcpControlEnabled ? t('term_mcp_shared') : t('term_mcp_locked') }}</span>
+        </button>
 
         <span class="text-[11px] text-zinc-500 font-mono hidden md:inline">
           {{ t('term_concurrent_conns') }}: <strong class="text-emerald-400">{{ tabs.filter(t => t.isConnected).length }}</strong> / {{ tabs.length }}
@@ -926,7 +986,7 @@ onUnmounted(() => {
               <button
                 @click="setSplitMode('single')"
                 class="p-1 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 rounded transition-colors"
-                title="关闭副屏，回到单屏"
+                :title="t('term_close_split')"
               >
                 <X class="w-3.5 h-3.5" />
               </button>

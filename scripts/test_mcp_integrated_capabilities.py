@@ -25,7 +25,8 @@ DAEMON_PY = REPO_ROOT / "src-tauri" / "daemon" / "daemon_entry.py"
 class MockDesktopBridgeServer:
     """Mock DesktopBridgeServer mimicking Tauri's desktop_bridge.rs on 127.0.0.1."""
 
-    def __init__(self):
+    def __init__(self, collaborative: bool = False):
+        self.collaborative = collaborative
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(5)
@@ -99,24 +100,42 @@ class MockDesktopBridgeServer:
                 },
             }
         elif action == "open_port":
-            if params.get("access_mode") == "control":
-                return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            if params.get("access_mode") in ("control", "shared"):
+                if not self.collaborative:
+                    return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+                return {"id": req_id, "success": True, "result": {"status": "shared_control", "port": params.get("port_name"), "baudrate": params.get("baudrate", 115200), "already_open": True, "owner": "desktop-ui", "read_only": False, "control_mode": "shared"}}
             return {"id": req_id, "success": True, "result": {"port_name": params.get("port_name"), "status": "shared_read_only", "owner": "desktop-ui", "read_only": True}}
         elif action == "send_serial_data":
-            return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            if not self.collaborative:
+                return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            return {"id": req_id, "success": True, "result": {"status": "ok", "port": params.get("port_name") or "COM3", "bytes_sent": 4, "owner": "desktop-ui", "control_mode": "shared"}}
+        elif action == "set_serial_lines":
+            if not self.collaborative:
+                return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            return {"id": req_id, "success": True, "result": {"status": "ok", "port": params.get("port_name") or "COM3", "dtr": bool(params.get("dtr")), "rts": bool(params.get("rts"))}}
+        elif action == "reconfigure_serial":
+            if not self.collaborative:
+                return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            return {"id": req_id, "success": True, "result": {"status": "ok", "port": params.get("port_name") or "COM3", "baudrate": params.get("baudrate", 921600), "data_bits": params.get("data_bits", 8), "stop_bits": params.get("stop_bits", 1), "parity": params.get("parity", "N")}}
         elif action == "read_serial_data":
-            return {
-                "id": req_id,
-                "success": True,
-                "result": {
-                    "port_name": params.get("port_name"),
-                    "text": "AT+OK\r\n",
-                    "hex": "41 54 2B 4F 4B 0D 0A",
-                    "bytes_count": 7,
-                },
+            out_res = {
+                "port_name": params.get("port_name"),
+                "text": "AT+OK\r\n",
+                "hex": "41 54 2B 4F 4B 0D 0A",
+                "bytes_count": 7,
             }
+            if params.get("include_tx"):
+                out_res["text"] = "[TX] AT\r\n\n[RX] AT+OK\r\n"
+                out_res["include_tx"] = True
+                out_res["events"] = [
+                    {"seq": 1, "direction": "TX", "text": "AT\r\n"},
+                    {"seq": 2, "direction": "RX", "text": "AT+OK\r\n"},
+                ]
+            return {"id": req_id, "success": True, "result": out_res}
         elif action == "close_port":
-            return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            if not self.collaborative:
+                return {"id": req_id, "success": True, "result": {"status": "resource_busy", "resource": "serial:COM3", "owner": "desktop-ui", "retryable": True, "message": "owned by UI"}}
+            return {"id": req_id, "success": True, "result": {"status": "detached", "closed_physical": False, "port": params.get("port_name") or "COM3", "owner": "desktop-ui"}}
         elif action == "get_ui_state":
             return {"id": req_id, "success": True, "result": {"status": "ok", "owner": "desktop-ui", "serial_sessions": [{"port": "COM3", "owner": "desktop-ui"}]}}
         elif action == "get_serial_snapshot":
@@ -231,6 +250,8 @@ class McpIntegratedCapabilitiesTests(unittest.TestCase):
             "get_ui_state",
             "get_serial_snapshot",
             "reset_serial",
+            "set_serial_lines",
+            "reconfigure_serial",
         }
         for expected in expected_tools:
             self.assertIn(expected, tool_names, f"Expected MCP tool '{expected}' not found in tools/list")
@@ -288,6 +309,38 @@ class McpIntegratedCapabilitiesTests(unittest.TestCase):
             self.assertIn("open_port", actions)
             self.assertIn("send_serial_data", actions)
             self.assertIn("read_serial_data", actions)
+        finally:
+            bridge.close()
+
+    def test_mcp_desktop_bridge_collaborative_control(self):
+        """Verify shared serial read(TX+RX), write, DTR/RTS lines, reconfigure, and non-destructive detach."""
+        bridge = MockDesktopBridgeServer(collaborative=True)
+        try:
+            self._rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.3.11"}})
+            self._rpc("notifications/initialized", is_notification=True)
+
+            attach = self._rpc("tools/call", {"name": "open_serial_port", "arguments": {"port_name": "COM3", "baudrate": 115200, "access_mode": "control"}})
+            self.assertFalse(attach["result"].get("isError", False))
+            self.assertIn("shared_control", attach["result"]["content"][0]["text"])
+
+            send = self._rpc("tools/call", {"name": "send_serial_data", "arguments": {"port_name": "COM3", "data": "AT", "append_crlf": True}})
+            self.assertFalse(send["result"].get("isError", False))
+
+            read_tx = self._rpc("tools/call", {"name": "read_serial_data", "arguments": {"port_name": "COM3", "include_tx": True}})
+            self.assertFalse(read_tx["result"].get("isError", False))
+            self.assertIn("[TX]", read_tx["result"]["content"][0]["text"])
+
+            lines = self._rpc("tools/call", {"name": "set_serial_lines", "arguments": {"port_name": "COM3", "dtr": True, "rts": False}})
+            self.assertFalse(lines["result"].get("isError", False))
+            self.assertIn('"dtr": true', lines["result"]["content"][0]["text"].lower())
+
+            reconf = self._rpc("tools/call", {"name": "reconfigure_serial", "arguments": {"port_name": "COM3", "baudrate": 921600, "parity": "N"}})
+            self.assertFalse(reconf["result"].get("isError", False))
+            self.assertIn("921600", reconf["result"]["content"][0]["text"])
+
+            detach = self._rpc("tools/call", {"name": "close_serial_port", "arguments": {"port_name": "COM3"}})
+            self.assertFalse(detach["result"].get("isError", False))
+            self.assertIn("detached", detach["result"]["content"][0]["text"])
         finally:
             bridge.close()
 

@@ -108,7 +108,7 @@ const hilPlan = moduleFromSource('src/utils/hilPlan.ts');
     ] };
     const calls = [];
     const seq = functions('src/components/HilTestSequencer.vue', ['runPipeline'], {
-      ...hilPlan, pipeline: { value: pipeline }, isRunning: { value: false }, isTauri: () => true,
+      ...hilPlan, pipeline: { value: pipeline }, isRunning: { value: false }, isTauri: () => true, t: key => key,
       isSubmitting: { value: false }, isStopping: { value: false }, disposed: false,
       rememberRun() {}, runGeneration: new hilPlan.HilRunGeneration(), executionReport: { value: null },
       cancellationDetail: { value: '' }, activeStepId: { value: '' },
@@ -130,7 +130,7 @@ const hilPlan = moduleFromSource('src/utils/hilPlan.ts');
   await test('Sequencer validation rejection never starts hardware', async () => {
     const calls = [];
     const seq = functions('src/components/HilTestSequencer.vue', ['runPipeline'], {
-      ...hilPlan, pipeline: { value: { steps: [] } }, isRunning: { value: false }, isTauri: () => true,
+      ...hilPlan, pipeline: { value: { steps: [] } }, isRunning: { value: false }, isTauri: () => true, t: key => key,
       isSubmitting: { value: false }, isStopping: { value: false }, disposed: false,
       addLog() {}, hilCall: async op => { calls.push(op); throw new Error('invalid target'); },
     });

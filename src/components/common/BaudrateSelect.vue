@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import { t } from '../../utils/i18n';
 
 const props = withDefaults(
   defineProps<{
@@ -79,9 +80,9 @@ function handleDropdownChange(val: string) {
         :disabled="disabled"
         @blur="applyValue(textInput)"
         @keydown="handleInputKeydown"
-        placeholder="波特率"
+        :placeholder="t('baud_placeholder')"
         class="w-20 bg-transparent text-amber-300 font-bold outline-none text-xs text-center"
-        title="可直接输入任意自定义波特率，按回车或失焦生效"
+        :title="t('baud_input_title')"
       />
       <!-- 快速选择预设波特率 -->
       <select
@@ -89,9 +90,9 @@ function handleDropdownChange(val: string) {
         :disabled="disabled"
         @change="(e: any) => handleDropdownChange(e.target.value)"
         class="bg-transparent text-zinc-400 outline-none cursor-pointer w-4 text-[10px] hover:text-zinc-200"
-        title="选择常用标准波特率"
+        :title="t('baud_select_title')"
       >
-        <option value="" disabled class="bg-zinc-900 text-zinc-500">常用预设...</option>
+        <option value="" disabled class="bg-zinc-900 text-zinc-500">{{ t('baud_presets_group') }}</option>
         <option v-for="b in presets" :key="b" :value="b" class="bg-zinc-900 text-zinc-200">
           {{ b >= 1000000 ? (b / 1000000) + 'M' : b }}
         </option>

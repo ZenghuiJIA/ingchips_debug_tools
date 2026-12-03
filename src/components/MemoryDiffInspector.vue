@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue';
 import { safeInvoke } from '../utils/ipc';
 import { notifyWarn } from '../utils/notify';
+import { t } from '../utils/i18n';
 import { readMemoryRange } from '../utils/memorySnapshot';
 import { parseHexUint } from '../utils/hardwareContracts';
 import type { ProbeInfo } from '../types';
@@ -58,21 +59,21 @@ const statusMsg = ref<string>('');
 const statusType = ref<'info' | 'success' | 'error'>('info');
 
 // Data sources
-const snapshotAName = ref<string>('快照 A (基准)');
-const snapshotBName = ref<string>('快照 B (当前)');
+const snapshotAName = ref<string>(t('md_snap_a_default'));
+const snapshotBName = ref<string>(t('md_snap_b_default'));
 const bufferA = ref<number[]>([]);
 const bufferB = ref<number[]>([]);
 const snapshotTarget = ref<{ address: number; count: number; probeId: string } | null>(null);
 const localFilePath = ref<string>('');
 
 // Quick length presets
-const lengthPresets = [
+const lengthPresets = computed(() => [
   { label: '1 KB', val: 1024 },
-  { label: '4 KB (扇区)', val: 4096 },
+  { label: t('md_preset_4k_sector'), val: 4096 },
   { label: '16 KB', val: 16384 },
   { label: '64 KB (Block)', val: 65536 },
   { label: '128 KB', val: 131072 }
-];
+]);
 
 // Calculated Diffs
 interface DiffRow {
@@ -155,7 +156,7 @@ function navigateDiff(direction: 'prev' | 'next') {
 async function captureSnapshotA() {
   if (isLoading.value) return;
   isLoading.value = true;
-  statusMsg.value = '正在从芯片读取快照 A...';
+  statusMsg.value = t('md_status_reading_a');
   statusType.value = 'info';
   try {
     const target = { address: parseHexUint(dumpAddressHex.value), count: Number(dumpLengthBytes.value), probeId: selectedProbeId.value };
@@ -163,11 +164,11 @@ async function captureSnapshotA() {
     snapshotTarget.value = target;
     bufferA.value = bytes;
     bufferB.value = [];
-    snapshotAName.value = `快照 A (${new Date().toLocaleTimeString()}, ${bufferA.value.length} B)`;
-    statusMsg.value = `成功捕获快照 A (${bufferA.value.length} 字节)`;
+    snapshotAName.value = t('md_snap_a_label', { time: new Date().toLocaleTimeString(), bytes: bufferA.value.length });
+    statusMsg.value = t('md_status_a_ok', { bytes: bufferA.value.length });
     statusType.value = 'success';
   } catch (err: any) {
-    statusMsg.value = `读取快照 A 失败: ${err}`;
+    statusMsg.value = t('md_status_a_fail', { err: String(err) });
     statusType.value = 'error';
   } finally {
     isLoading.value = false;
@@ -178,19 +179,19 @@ async function captureSnapshotA() {
 async function captureSnapshotB() {
   if (isLoading.value) return;
   isLoading.value = true;
-  statusMsg.value = '正在从芯片读取快照 B...';
+  statusMsg.value = t('md_status_reading_b');
   statusType.value = 'info';
   try {
     const target = snapshotTarget.value;
     if (!target || target.address !== parseHexUint(dumpAddressHex.value) || target.count !== Number(dumpLengthBytes.value) || target.probeId !== selectedProbeId.value) {
-      throw new Error('地址、长度或探针已改变，请先重新捕获快照 A');
+      throw new Error(t('md_err_target_changed'));
     }
     bufferB.value = await readMemoryRange(safeInvoke, target.address, target.count, target.probeId);
-    snapshotBName.value = `快照 B (${new Date().toLocaleTimeString()}, ${bufferB.value.length} B)`;
-    statusMsg.value = `成功捕获快照 B (${bufferB.value.length} 字节)，差异比对已就绪`;
+    snapshotBName.value = t('md_snap_b_label', { time: new Date().toLocaleTimeString(), bytes: bufferB.value.length });
+    statusMsg.value = t('md_status_b_ok', { bytes: bufferB.value.length });
     statusType.value = 'success';
   } catch (err: any) {
-    statusMsg.value = `读取快照 B 失败: ${err}`;
+    statusMsg.value = t('md_status_b_fail', { err: String(err) });
     statusType.value = 'error';
   } finally {
     isLoading.value = false;
@@ -203,20 +204,20 @@ async function pickLocalFile() {
   isLoading.value = true;
   try {
     const target = snapshotTarget.value;
-    if (!target) throw new Error('请先捕获快照 A');
+    if (!target) throw new Error(t('md_err_need_snap_a'));
     const selected: string | null = await safeInvoke('pick_firmware_file', {
-      title: '选择本地固件或内存镜像文件 (.bin / .hex)'
+      title: t('md_pick_file_title')
     });
     if (!selected) return;
     localFilePath.value = selected;
-    statusMsg.value = `正在加载本地文件: ${selected}...`;
+    statusMsg.value = t('md_status_loading_file', { file: selected });
     const bytes: number[] = await safeInvoke('read_memory_image', { filePath: selected, address: '0x' + target.address.toString(16), count: target.count });
     bufferB.value = bytes;
-    snapshotBName.value = `本地文件: ${selected.split(/[\\/]/).pop()} (${bufferB.value.length} B)`;
-    statusMsg.value = `本地文件加载完成 (${bufferB.value.length} 字节)`;
+    snapshotBName.value = t('md_local_file_label', { name: selected.split(/[\\/]/).pop() || '', bytes: bufferB.value.length });
+    statusMsg.value = t('md_status_file_ok', { bytes: bufferB.value.length });
     statusType.value = 'success';
   } catch (err: any) {
-    statusMsg.value = `加载本地文件失败: ${err}`;
+    statusMsg.value = t('md_status_file_fail', { err: String(err) });
     statusType.value = 'error';
   } finally {
     isLoading.value = false;
@@ -226,7 +227,7 @@ async function pickLocalFile() {
 // 4. Dump Buffer A to local disk
 async function dumpBufferAToDisk() {
   if (bufferA.value.length === 0) {
-    notifyWarn('快照 A 数据为空，请先读取芯片内存');
+    notifyWarn(t('md_warn_snap_a_empty'));
     return;
   }
   try {
@@ -238,10 +239,10 @@ async function dumpBufferAToDisk() {
     a.download = defaultName;
     a.click();
     URL.revokeObjectURL(url);
-    statusMsg.value = `快照 A 已成功转储保存为 ${defaultName}`;
+    statusMsg.value = t('md_status_dump_ok', { file: defaultName });
     statusType.value = 'success';
   } catch (err: any) {
-    statusMsg.value = `转储导出失败: ${err}`;
+    statusMsg.value = t('md_status_dump_fail', { err: String(err) });
     statusType.value = 'error';
   }
 }
@@ -262,9 +263,9 @@ function toAscii(b: number): string {
           <Layers class="w-4 h-4" />
         </div>
         <div>
-          <span class="font-bold text-zinc-100 font-sans">Flash / RAM 内存转储与双栏十六进制 Diff</span>
+          <span class="font-bold text-zinc-100 font-sans">{{ t('md_title') }}</span>
           <p class="text-[10.5px] text-zinc-400 font-sans">
-            支持芯片内存快照两两比对，或芯片实时 Flash 内容与本地待烧录固件镜像比对。
+            {{ t('md_subtitle') }}
           </p>
         </div>
       </div>
@@ -276,9 +277,9 @@ function toAscii(b: number): string {
           <select
             v-model="selectedProbeId"
             class="bg-transparent text-xs text-zinc-300 font-mono outline-none cursor-pointer max-w-[190px] truncate"
-            title="选择调试探针"
+            :title="t('probe_select_title')"
           >
-            <option value="">{{ probes.length === 0 ? '未检测到调试设备' : '默认调试器 (自动识别)' }}</option>
+            <option value="">{{ probes.length === 0 ? t('probe_none_detected') : t('probe_default_auto') }}</option>
             <option v-for="p in probes" :key="p.unique_id" :value="p.unique_id">
               {{ formatProbeLabel(p) }}
             </option>
@@ -287,7 +288,7 @@ function toAscii(b: number): string {
             @click="scanProbes"
             :disabled="isScanningProbes"
             class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200"
-            title="刷新调试设备"
+            :title="t('probe_refresh_title')"
           >
             <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': isScanningProbes }" />
           </button>
@@ -295,7 +296,7 @@ function toAscii(b: number): string {
 
         <!-- Address & Length Input -->
         <div class="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded px-2 py-1">
-          <span class="text-zinc-500">起始地址:</span>
+          <span class="text-zinc-500">{{ t('md_start_addr') }}</span>
           <input
             v-model="dumpAddressHex"
             class="bg-transparent text-cyan-400 w-24 outline-none font-bold"
@@ -304,7 +305,7 @@ function toAscii(b: number): string {
         </div>
 
         <div class="flex items-center gap-1.5 bg-zinc-950 border border-zinc-800 rounded px-2 py-1">
-          <span class="text-zinc-500">大小:</span>
+          <span class="text-zinc-500">{{ t('md_size') }}</span>
           <select
             v-model.number="dumpLengthBytes"
             class="bg-transparent text-zinc-200 outline-none cursor-pointer"
@@ -324,7 +325,7 @@ function toAscii(b: number): string {
           class="flex items-center gap-1.5 px-3 py-1.5 bg-cyan-950 hover:bg-cyan-900 text-cyan-300 border border-cyan-800 rounded transition-colors disabled:opacity-50"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': isLoading }" />
-          <span>读取快照 A</span>
+          <span>{{ t('md_btn_cap_a') }}</span>
         </button>
 
         <button
@@ -333,16 +334,16 @@ function toAscii(b: number): string {
           class="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-950 hover:bg-emerald-900 text-emerald-300 border border-emerald-800 rounded transition-colors disabled:opacity-50"
         >
           <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': isLoading }" />
-          <span>读取快照 B</span>
+          <span>{{ t('md_btn_cap_b') }}</span>
         </button>
 
         <button
           @click="pickLocalFile"
           class="flex items-center gap-1.5 px-3 py-1.5 bg-purple-950 hover:bg-purple-900 text-purple-300 border border-purple-800 rounded transition-colors"
-          title="加载本地 bin/hex 文件作为对比源 B"
+          :title="t('md_btn_pick_file_title')"
         >
           <FolderOpen class="w-3.5 h-3.5" />
-          <span>选择本地文件比对</span>
+          <span>{{ t('md_btn_pick_file') }}</span>
         </button>
 
         <button
@@ -351,7 +352,7 @@ function toAscii(b: number): string {
           class="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded transition-colors disabled:opacity-50"
         >
           <Download class="w-3.5 h-3.5 text-cyan-400" />
-          <span>转储保存快照 A</span>
+          <span>{{ t('md_btn_dump_a') }}</span>
         </button>
       </div>
     </div>
@@ -366,17 +367,17 @@ function toAscii(b: number): string {
             statusType === 'error' ? 'text-rose-400 font-semibold' : ''
           ]"
         >
-          {{ statusMsg || '就绪。请点击“读取快照 A”和“读取快照 B”开始差异比对。' }}
+          {{ statusMsg || t('md_status_idle') }}
         </span>
       </div>
 
       <div class="flex items-center gap-3 font-mono">
         <span class="text-zinc-400">
-          差异字节数: <strong :class="totalDiffBytes > 0 ? 'text-amber-400 font-bold' : 'text-emerald-400'">{{ totalDiffBytes }}</strong> / {{ Math.max(bufferA.length, bufferB.length) }}
+          {{ t('md_diff_bytes') }} <strong :class="totalDiffBytes > 0 ? 'text-amber-400 font-bold' : 'text-emerald-400'">{{ totalDiffBytes }}</strong> / {{ Math.max(bufferA.length, bufferB.length) }}
         </span>
         <span class="text-zinc-500">|</span>
         <span class="text-zinc-400">
-          差异连续行: <strong class="text-amber-400">{{ diffRowIndices.length }}</strong> 处
+          {{ t('md_diff_rows_prefix') }} <strong class="text-amber-400">{{ diffRowIndices.length }}</strong> {{ t('md_diff_rows_unit') }}
         </span>
 
         <!-- Diff Navigator -->
@@ -385,7 +386,7 @@ function toAscii(b: number): string {
             @click="navigateDiff('prev')"
             :disabled="diffRowIndices.length === 0"
             class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200 disabled:opacity-30"
-            title="上一处差异"
+            :title="t('md_prev_diff')"
           >
             <ChevronUp class="w-3.5 h-3.5" />
           </button>
@@ -396,7 +397,7 @@ function toAscii(b: number): string {
             @click="navigateDiff('next')"
             :disabled="diffRowIndices.length === 0"
             class="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-zinc-200 disabled:opacity-30"
-            title="下一处差异"
+            :title="t('md_next_diff')"
           >
             <ChevronDown class="w-3.5 h-3.5" />
           </button>
@@ -408,7 +409,7 @@ function toAscii(b: number): string {
     <div class="flex-1 flex flex-col overflow-hidden">
       <!-- Table Headers -->
       <div class="bg-zinc-900 border-b border-zinc-800 flex items-center text-[11px] text-zinc-400 font-mono py-1 select-none shrink-0">
-        <div class="w-24 text-center text-zinc-500 shrink-0">基地址</div>
+        <div class="w-24 text-center text-zinc-500 shrink-0">{{ t('md_base_addr') }}</div>
         <div class="flex-1 border-r border-zinc-800 px-3 flex items-center justify-between">
           <span class="text-cyan-400 font-bold font-sans">{{ snapshotAName }}</span>
           <span class="text-zinc-500">00 01 02 03 04 05 06 07 | 08 09 0A 0B 0C 0D 0E 0F  ASCII</span>
@@ -487,7 +488,7 @@ function toAscii(b: number): string {
 
         <div v-else class="h-64 flex flex-col items-center justify-center text-zinc-600">
           <Layers class="w-8 h-8 mb-2 stroke-1" />
-          <p>暂无比对数据。请配置地址后点击“读取快照 A”和“读取快照 B”。</p>
+          <p>{{ t('md_empty_hint') }}</p>
         </div>
       </div>
     </div>

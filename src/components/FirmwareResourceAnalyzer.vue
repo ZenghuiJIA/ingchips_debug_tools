@@ -56,7 +56,7 @@ interface ChipPreset {
 }
 
 const chipPresets = computed<ChipPreset[]>(() => [
-  { label: t('fra_preset_auto_adaptive', { default: '自适应 / 不指定规格 (仅分析绝对大小)' }), flashBytes: 0, ramBytes: 0 },
+  { label: t('fra_preset_auto_adaptive'), flashBytes: 0, ramBytes: 0 },
   { label: 'ING9188xx / ING91800 (512KB Flash / 64KB RAM)', flashBytes: 512 * 1024, ramBytes: 64 * 1024 },
   { label: 'ING9168xx / ING91600 (2048KB Flash / 32KB RAM)', flashBytes: 2048 * 1024, ramBytes: 32 * 1024 },
   { label: 'ING208xx / ING2000 (2048KB Flash / 32KB RAM)', flashBytes: 2048 * 1024, ramBytes: 32 * 1024 },
@@ -65,7 +65,7 @@ const chipPresets = computed<ChipPreset[]>(() => [
   { label: 'STM32H743VI (2048KB Flash / 1024KB RAM)', flashBytes: 2048 * 1024, ramBytes: 1024 * 1024 },
   { label: 'RP2040 (2048KB Flash / 264KB RAM)', flashBytes: 2048 * 1024, ramBytes: 264 * 1024 },
   { label: 'NRF52840 (1024KB Flash / 256KB RAM)', flashBytes: 1024 * 1024, ramBytes: 256 * 1024 },
-  { label: t('fra_preset_custom_manual', { default: '自定义容量 (手动指定)' }), flashBytes: -1, ramBytes: -1 },
+  { label: t('fra_preset_custom_manual'), flashBytes: -1, ramBytes: -1 },
 ]);
 
 const selectedPreset = ref<number>(1);
@@ -176,7 +176,7 @@ const filteredModules = computed<FirmwareModule[]>(() => {
 async function analyzeFirmware(pathOverride?: string) {
   const targetPath = pathOverride || filePath.value.trim();
   if (!targetPath) {
-    errorMsg.value = t('fra_err_need_file_path', { default: '请先输入或选择 .axf / .elf / .map 固件文件路径' });
+    errorMsg.value = t('fra_err_need_file_path');
     return;
   }
 
@@ -205,7 +205,7 @@ async function analyzeFirmware(pathOverride?: string) {
       };
     }
   } catch (err: any) {
-    errorMsg.value = t('fra_err_analysis_fail', { err, default: `固件资源分析失败: ${err}` });
+    errorMsg.value = t('fra_err_analysis_fail', { err });
     console.error('Firmware analysis error:', err);
   } finally {
     isAnalyzing.value = false;
@@ -215,7 +215,7 @@ async function analyzeFirmware(pathOverride?: string) {
 async function handlePickFile() {
   try {
     const selected: string | null = await safeInvoke('pick_firmware_file', {
-      title: t('fra_pick_firmware_title', { default: '选择要分析的固件或链接映射文件 (.axf / .elf / .map / .hex / .bin)' })
+      title: t('fra_pick_firmware_title')
     });
     if (selected) {
       filePath.value = selected;
@@ -236,9 +236,9 @@ function getToolchainBadge(type: string) {
     case 'armclang':
       return { label: 'ARMClang (AC6)', bg: 'bg-purple-500/20 text-purple-300 border-purple-500/40' };
     case 'map_file':
-      return { label: t('fra_toolchain_map', { default: 'Keil Linker MAP 映射' }), bg: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40' };
+      return { label: t('fra_toolchain_map'), bg: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40' };
     default:
-      return { label: t('fra_toolchain_elf', { default: 'ELF 编译器' }), bg: 'bg-zinc-700/50 text-zinc-300 border-zinc-600' };
+      return { label: t('fra_toolchain_elf'), bg: 'bg-zinc-700/50 text-zinc-300 border-zinc-600' };
   }
 }
 
@@ -336,7 +336,7 @@ const treemapTiles = computed<LayoutTile[]>(() => {
       const remainder = cat.size - itemsTotal;
       if (remainder > 0) {
         rawList.push({
-          name: t('fra_cat_remainder', { name: cat.name, default: `${cat.name} (其余微小项)` }),
+          name: t('fra_cat_remainder', { name: cat.name }),
           size: remainder,
           size_str: formatBytes(remainder),
           category: cat.name,
@@ -469,29 +469,27 @@ function exportMarkdownReport() {
   const d = analysisData.value;
   const s = d.summary;
 
-  let md = `# 固件资源占用分析报告\n\n`;
-  md += `- **固件文件**: \`${d.file_name}\` (${d.file_size_str})\n`;
-  md += `- **完整路径**: \`${d.file_path}\`\n`;
-  md += `- **编译器**: ${d.toolchain.name}\n`;
-  md += `- **目标架构**: ${d.architecture}\n\n`;
+  let md = t('fra_md_title');
+  md += t('fra_md_file', { name: d.file_name, size: d.file_size_str });
+  md += t('fra_md_path', { path: d.file_path });
+  md += t('fra_md_toolchain', { name: d.toolchain.name });
+  md += t('fra_md_arch', { arch: d.architecture });
 
-  md += `## 1. 总体内存与存储开销 (Memory Footprint)\n\n`;
-  md += `| 资源类型 | 总占用 | 组成细分 | 芯片规格 | 使用率 | 剩余空间 |\n`;
+  md += t('fra_md_sec1');
   md += `| :--- | :--- | :--- | :--- | :--- | :--- |\n`;
   md += `| **ROM (Flash)** | **${s.rom_total_str}** | Code: ${s.code_str} (${s.rom_code_ratio}%)<br>RO-Data: ${s.ro_data_str} (${s.rom_ro_ratio}%)<br>RW-Data: ${s.rw_data_str} (${s.rom_rw_ratio}%) | ${s.chip_flash_str} | **${s.flash_usage_percent ?? 'N/A'}%** | ${s.flash_free_str} |\n`;
   md += `| **RAM (SRAM)** | **${s.ram_total_str}** | RW-Data: ${s.rw_data_str} (${s.ram_rw_ratio}%)<br>ZI-Data: ${s.zi_data_str} (${s.ram_zi_ratio}%) | ${s.chip_ram_str} | **${s.ram_usage_percent ?? 'N/A'}%** | ${s.ram_free_str} |\n\n`;
 
   if (d.top_metrics) {
     const tm = d.top_metrics;
-    md += `## 2. 核心指标概览 (Key Metrics)\n\n`;
-    md += `- **⚡ 最大函数**: \`${tm.max_function?.name || 'N/A'}\` (${tm.max_function?.size_str || '0 B'}) - \`${tm.max_function?.object || ''}\`\n`;
-    md += `- **📦 最大对象**: \`${tm.max_object?.name || 'N/A'}\` (${tm.max_object?.size_str || '0 B'}) - \`${tm.max_object?.section || ''}\`\n`;
-    md += `- **🛡️ 对齐填充 (PAD)**: ${tm.total_padding?.size_str || '0 B'}\n`;
-    md += `- **⚖️ 堆栈安全间隙**: ${tm.heap_stack_gap?.size_str || '0 B'} (${tm.heap_stack_gap?.low_margin ? '⚠️ 存在溢出风险' : '空间充裕'})\n\n`;
+    md += t('fra_md_sec2');
+    md += t('fra_md_max_fn', { name: tm.max_function?.name || 'N/A', size: tm.max_function?.size_str || '0 B', obj: tm.max_function?.object || '' });
+    md += t('fra_md_max_obj', { name: tm.max_object?.name || 'N/A', size: tm.max_object?.size_str || '0 B', sec: tm.max_object?.section || '' });
+    md += t('fra_md_padding', { size: tm.total_padding?.size_str || '0 B' });
+    md += t('fra_md_gap', { size: tm.heap_stack_gap?.size_str || '0 B', status: tm.heap_stack_gap?.low_margin ? t('fra_md_gap_risk') : t('fra_md_gap_ok') });
   }
 
-  md += `## 3. 模块级资源占用排行 (前 20 大模块)\n\n`;
-  md += `| 模块文件 | ROM 占用 | ROM 占比 | RAM 占用 | RAM 占比 | Code | RO-Data | RW-Data | ZI-Data |\n`;
+  md += t('fra_md_sec3');
   md += `| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n`;
 
   const topModules = [...d.modules].sort((a, b) => b.rom_total - a.rom_total).slice(0, 20);
@@ -499,7 +497,7 @@ function exportMarkdownReport() {
     md += `| \`${m.name}\` | **${m.rom_total_str}** | ${m.rom_percent}% | **${m.ram_total_str}** | ${m.ram_percent}% | ${m.code_str} | ${m.ro_data_str} | ${m.rw_data_str} | ${m.zi_data_str} |\n`;
   }
 
-  md += `\n*分析时间: ${new Date().toLocaleString()}*\n`;
+  md += t('fra_md_time', { time: new Date().toLocaleString() });
 
   navigator.clipboard.writeText(md);
   isCopied.value = true;
@@ -711,7 +709,7 @@ onMounted(() => {
             </div>
             <div class="flex justify-between text-[10px] text-slate-500 font-mono">
               <span>{{ t("fra_used_label") }} {{ analysisData.summary.rom_total_str }}</span>
-              <span>{{ analysisData.summary.chip_flash_str ? `规格: ${analysisData.summary.chip_flash_str} (余 ${analysisData.summary.flash_free_str})` : '未指定物理上限'}}</span>
+              <span>{{ analysisData.summary.chip_flash_str ? t('fra_spec_free', { spec: analysisData.summary.chip_flash_str, free: analysisData.summary.flash_free_str }) : t('fra_spec_nolimit') }}</span>
             </div>
           </div>
 
@@ -764,7 +762,7 @@ onMounted(() => {
             </div>
             <div class="flex justify-between text-[10px] text-slate-500 font-mono">
               <span>{{ t("fra_used_label") }} {{ analysisData.summary.ram_total_str }}</span>
-              <span>{{ analysisData.summary.chip_ram_str ? `规格: ${analysisData.summary.chip_ram_str} (余 ${analysisData.summary.ram_free_str})` : '未指定物理上限' }}</span>
+              <span>{{ analysisData.summary.chip_ram_str ? t('fra_spec_free', { spec: analysisData.summary.chip_ram_str, free: analysisData.summary.ram_free_str }) : t('fra_spec_nolimit') }}</span>
             </div>
           </div>
 
@@ -1093,7 +1091,7 @@ onMounted(() => {
                 @click="selectedItem = tile"
                 @mouseenter="hoveredTile = tile"
                 @mouseleave="hoveredTile = null"
-                :title="`${tile.name}\n分类: ${tile.category}\n大小: ${tile.size_str} (${tile.percent}%)\n所属目标: ${tile.object || 'Linker'}`"
+                :title="t('fra_tile_tip', { name: tile.name, cat: tile.category, size: tile.size_str, pct: tile.percent, obj: tile.object || 'Linker' })"
               >
                 <!-- Large tile: Name + Category badge + Size + Percent -->
                 <div v-if="tile.w >= 100 && tile.h >= 45" class="flex flex-col justify-between h-full overflow-hidden pointer-events-none">
@@ -1190,7 +1188,7 @@ onMounted(() => {
                     <span>{{ t("fra_flash_linear_title") }}</span>
                   </span>
                   <span class="font-mono text-slate-400 text-[11px]">
-                    总容量: {{ analysisData.summary.chip_flash_str }} (已用 {{ analysisData.summary.rom_total_str }})
+                    {{ t('fra_total_used', { cap: analysisData.summary.chip_flash_str, used: analysisData.summary.rom_total_str }) }}
                   </span>
                 </div>
 
@@ -1202,7 +1200,7 @@ onMounted(() => {
                     :style="{ width: `${block.percent || 10}%` }"
                     :class="getCategoryColor(block.type).bg"
                     class="h-full border-r border-slate-950/60 transition-all hover:opacity-90 cursor-pointer flex items-center justify-center text-[10px] font-mono text-white font-semibold truncate px-1"
-                    :title="`${block.name}: ${block.size_str} (${block.percent || 0}%)\n地址: ${block.start || ''} - ${block.end || ''}`"
+                    :title="t('fra_block_tip', { name: block.name, size: block.size_str, pct: block.percent || 0, start: block.start || '', end: block.end || '' })"
                     @click="selectedItem = {
                       name: block.name,
                       category: block.type,
@@ -1250,7 +1248,7 @@ onMounted(() => {
                     <span>{{ t("fra_sram_linear_title") }}</span>
                   </span>
                   <span class="font-mono text-slate-400 text-[11px]">
-                    总容量: {{ analysisData.summary.chip_ram_str }} (已用 {{ analysisData.summary.ram_total_str }})
+                    {{ t('fra_total_used', { cap: analysisData.summary.chip_ram_str, used: analysisData.summary.ram_total_str }) }}
                   </span>
                 </div>
 
@@ -1262,7 +1260,7 @@ onMounted(() => {
                     :style="{ width: `${block.percent || 10}%` }"
                     :class="getCategoryColor(block.type).bg"
                     class="h-full border-r border-slate-950/60 transition-all hover:opacity-90 cursor-pointer flex items-center justify-center text-[10px] font-mono text-white font-semibold truncate px-1"
-                    :title="`${block.name}: ${block.size_str} (${block.percent || 0}%)\n地址: ${block.start || ''} - ${block.end || ''}`"
+                    :title="t('fra_block_tip', { name: block.name, size: block.size_str, pct: block.percent || 0, start: block.start || '', end: block.end || '' })"
                     @click="selectedItem = {
                       name: block.name,
                       category: block.type,

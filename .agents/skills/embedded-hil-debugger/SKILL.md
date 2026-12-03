@@ -8,17 +8,29 @@ description: >-
 
 # Embedded HIL Debugger & Hardware MCP Skill
 
-## 0. UI 共享与资源所有权（必须先遵守）
+## 0. UI 硬件桥与协作/锁定模式（必须先遵守）
 
-MCP 与桌面 UI 共享同一个 Rust 串口捕获和状态源。开始任何硬件动作前，先调用 `get_ui_state`；如果目标串口在 `serial_sessions` 中且 `owner` 为 `desktop-ui`，MCP 只能调用 `get_serial_snapshot`、`read_serial_data` 等只读接口。
+MCP 与桌面 UI 共享同一个 Rust `SerialManager` 与环形捕获源 (`Capture`)。开始任何串口或硬件操作前，优先调用 `get_ui_state` 查看实时会话与权限（`control_mode`、`capabilities`）：
 
-- `open_serial_port` 默认使用 `access_mode="observe"`，只能观察已由 UI 打开的串口，不会替 UI 创建会话或改变波特率。
-- `send_serial_data`、`close_serial_port`、`reset_serial`、RTS/DTR 脉冲和通过串口进入 bootloader 都是独占控制；UI 持有资源时必须接受结构化 `resource_busy`，不能重试抢占、关闭或复位。
-- 需要写入、烧录或复位时，先确认 UI 已释放目标并重新调用 `get_ui_state`。探针写操作同样遵守现有 probe lease；不要因 `list_probes` 返回设备就默认可以连接。
-- `get_serial_snapshot` 使用 `after` 游标读取 UI 已采集的数据，不清空 UI 环形日志。快照带有 `session_id`、`latest_seq` 和 `gap` 时，必须报告会话切换或数据丢失，不把旧数据贴到新会话上。
-- 没有桌面 bridge 的独立 daemon 才可使用 `open_serial_port(access_mode="control")` 创建自己的串口会话；这不授权与 UI 并行打开同一物理端口。
+1. **优先二进制入口**：
+   - Windows：优先连接 Rust 原生 `hil-native.exe --mode stdio-mcp`
+   - Linux：优先连接 Rust 原生 `hil-native --mode stdio-mcp`（或 `/usr/bin/hil-native --mode stdio-mcp`）
+   - 原生 runtime 直接处理串口桥接、UI 共享、快照、离线分析与 HIL 计划；仅当需要 PyOCD/J-Link、CMSIS-Pack、SVD 等 Python 能力时，才自动拉起 `hil-python-worker`。
 
-推荐的 AI 调试顺序是：`get_ui_state` → `list_probes`/`list_serial_ports` → 只读快照或寄存器读取 → 明确资源所有权后再执行写、烧录、复位。
+2. **串口共享协同（默认 `control_mode: "shared"`）与只读锁定（`control_mode: "ui_locked"`）**：
+   - **共收共发（RX + TX 共享）**：UI 打开串口期间，`get_serial_snapshot` 与 `read_serial_data(include_tx=true)` 可同时获取硬件 RX 与桌面/MCP 发送的 TX 日志及游标状态，不清空 UI 环形缓冲。
+   - **协同挂载 (`open_serial_port`)**：
+     - `access_mode="observe"`：只读附加到桌面 UI 已打开串口。
+     - `access_mode="control"` 或 `"shared"`：当串口已由 UI 以相同波特率打开且允许协同控制时，以共享读写模式附加（不会抢占或关闭 UI 连接）；当端口尚未打开时，由桌面桥代开并同步显示到 UI；无 UI 运行时则由 MCP 独立打开。若端口已以不同波特率打开，需调用 `reconfigure_serial` 在线修改，禁止静默重配置。
+   - **发送与硬件控制同步**：在 `shared` 模式下，MCP 调用 `send_serial_data`、`set_serial_lines`（实时控制 `DTR` / `RTS`）、`reconfigure_serial`（在线修改波特率 / 数据位 / 停止位 / 校验位）及 `reset_serial` 均通过 Rust 串行事务锁 (`transaction`) 排队执行，并实时将 TX 日志、引脚指示灯与波特率变更推送回 Vue UI 界面。
+   - **非破坏性分离 (`close_serial_port`)**：当目标串口由 UI 持有（`ui_attached=true`）时，MCP 调用 `close_serial_port` 仅分离 MCP 附着句柄 (`status: "detached"`)，保持桌面端串口连接不断开；仅 MCP 独立打开的串口会被物理关闭 (`status: "closed"`)。
+   - **UI 只读保护 (`resource_busy`)**：若用户在 UI 点击切换为 **MCP 只读保护 (`MCP Locked`)**，或串口正在执行请求事务/固件烧录，所有写入/控制调用均会明确返回结构化 `resource_busy`（`isError=true`），此时 **禁止重试抢占**，仅保留 `get_ui_state`、`get_serial_snapshot` 和 `read_serial_data` 只读访问。
+
+3. **SWD 探针与烧录安全边界**：
+   - 探针与 RTS/DTR 复位遵守各自租赁/接线核对契约；不要因 `list_probes` 返回设备就假设独占。
+   - `get_serial_snapshot` 带有 `session_id`、`latest_seq` 和 `gap` 时，必须如实报告会话切换或环形缓冲覆盖。
+
+推荐的 AI 调试顺序是：`get_ui_state` → `list_probes` / `list_serial_ports` → 按 `control_mode` 选择只读观测或协同控制 → 核对所有权与返回结果。
 
 本 Skill 为 AI 助手提供针对 ARM Cortex-M 单片机硬件在环（Hardware-in-the-Loop, HIL）调试、固件烧录、寄存器级状态提取与硬故障（HardFault）根因分析的专业指引与标准操作规程。
 
@@ -159,7 +171,38 @@ MCP 与桌面 UI 共享同一个 Rust 串口捕获和状态源。开始任何硬
 
 ---
 
-## 3. 标准 AI 协同排错工作流 (Standard Workflows)
+### 8. 串口硬件桥接与协同控制工具组 (`Serial Bridge`)
+- `get_ui_state`：查看桌面 UI 当前连接的所有串口 (`serial_sessions`)、`control_mode` (`"shared"` / `"ui_locked"`) 及各项能力开关 (`capabilities`)。
+- `get_serial_snapshot(port_name?, after?, limit?)`：按游标读取桌面端共享环形捕获 (`Capture`，包含 `RX`、`TX`、`INFO`、`ERROR`)，不清空缓冲。
+- `list_serial_ports`：列出系统串口及活跃状态、共享桥接模式与默认标识。
+- `open_serial_port(port_name, baudrate?, data_bits?, stop_bits?, parity?, access_mode?)`：以 `"observe"`（只读观测）或 `"control"`/`"shared"`（协同读写与引脚控制）挂载/打开串口。
+- `close_serial_port(port_name?)`：若 UI 持有串口则仅从 MCP 侧分离 (`status: "detached"`) 而不断开 UI；若仅由 MCP 打开则关闭物理端口。
+- `send_serial_data(data, port_name?, is_hex?, append_crlf?)`：在 `shared` 模式（或独立模式）下发送 ASCII / HEX 数据并同步回 UI 日志；锁定模式返回 `resource_busy`。
+- `read_serial_data(port_name?, max_bytes?, timeout?, format?, clear_buffer?, include_tx?)`：读取增量日志（设为 `include_tx=true` 可同步返回带 `[TX]`/`[RX]` 方向标签的事件列表）。
+- `set_serial_lines(port_name?, dtr?, rts?)`：在不断开 UI 串口的情况下直接置高/拉低 `DTR` 与 `RTS` 流控信号线并同步 UI 状态灯。
+- `reconfigure_serial(port_name?, baudrate?, data_bits?, stop_bits?, parity?)`：在不关闭端口的情况下在线修改当前共享/独立串口波特率与帧格式 (`300..4000000`、`5..8`、`1/2`、`N/E/O`)。
+- `reset_serial(port_name?, sequence?)`：按已验证 DAPLink 适配器极性执行 `"reset"` 或 `"bootloader"` 时序并同步线控状态到 UI。
+
+---
+
+## 3. 全量 MCP 工具索引 (Complete MCP Tool Catalog)
+
+以下列出 `mcp-tools.json` 暴露的全部 54 个工具，按领域归类，供 AI 在规划调用前核对准确名称：
+
+| 类别 | MCP 工具名列表 |
+| --- | --- |
+| **UI 桥接与串口控制** | `get_ui_state`, `get_serial_snapshot`, `list_serial_ports`, `open_serial_port`, `close_serial_port`, `send_serial_data`, `read_serial_data`, `set_serial_lines`, `reconfigure_serial`, `reset_serial` |
+| **SWD 探针、核心与内存** | `list_probes`, `begin_probe_scope`, `read_core_registers`, `read_memory`, `write_memory`, `write_memory_byte`, `dump_memory_to_file`, `load_file_to_memory` |
+| **烧录、复位与故障恢复** | `flash_firmware`, `acknowledge_flash_recovery`, `reset_target`, `diagnose_hardfault`, `capture_hil_evidence`, `analyze_crash_bundle` |
+| **RTT / J-Scope / RTOS / 显示与固件符号** | `start_rtt`, `stop_rtt`, `start_jscope_sampling`, `stop_jscope_sampling`, `detect_rtos_kernel`, `capture_lcd_framebuffer`, `read_framebuffer_raw`, `parse_axf_symbols`, `parse_firmware_functions`, `resolve_symbol`, `analyze_firmware_resources` |
+| **SVD 与 CMSIS-Pack** | `svd_import_pack`, `svd_get_devices`, `svd_get_peripherals`, `svd_get_registers`, `svd_read_register`, `svd_read_all_registers`, `svd_write_register`, `svd_write_field`, `native_svd_assert` |
+| **固件镜像合并与解析** | `read_memory_image`, `inspect_firmware_file`, `merge_hex_files`, `merge_bin_files` |
+| **离线仪器测量与协议插件** | `get_debug_capabilities`, `analyze_power_capture`, `start_debug_analysis`, `get_debug_analysis_status`, `stop_debug_analysis`, `get_debug_analysis_result`, `analyze_instrumentation`, `protocol_plugin_analyze` |
+| **HIL 自动化测试编排** | `validate_hiltest`, `run_hiltest`, `get_hiltest_status`, `get_hiltest_events`, `get_hiltest_report`, `stop_hiltest` |
+
+---
+
+## 4. 标准 AI 协同排错工作流 (Standard Workflows)
 
 ### 工作流 A：单片机 HardFault 智能排障全流程
 
@@ -199,7 +242,7 @@ sequenceDiagram
 
 ---
 
-## 4. 安全防护与最佳实践 (Safety Guidelines)
+## 5. 安全防护与最佳实践 (Safety Guidelines)
 
 1. **写内存前二次校验**：
    - 在调用 `write_memory` 时，严禁随意向芯片 Flash 映射区（如 `0x08000000`）写入普通数据（Flash 写入必须按页擦除并遵循特定解锁时序，应使用 `flash_firmware` 工具）。

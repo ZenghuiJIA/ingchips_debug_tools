@@ -433,13 +433,13 @@ onUnmounted(() => {
               <option v-for="b in baudRates" :key="b" :value="b">
                 {{ b >= 1000000 ? `${(b / 1000000).toFixed(b % 1000000 === 0 ? 0 : 2)}M` : b }} bps
               </option>
-              <option value="custom">自定义 / 手动输入...</option>
+              <option value="custom">{{ t('ing_baud_custom') }}</option>
             </select>
             <input
               v-if="isCustomBaud"
               type="number"
               v-model.number="selectedBaud"
-              placeholder="波特率"
+              :placeholder="t('baud_placeholder')"
               class="w-24 bg-zinc-900 border border-indigo-500/80 rounded px-2 py-1 text-xs text-indigo-300 font-mono focus:outline-hidden"
             />
           </div>
@@ -454,8 +454,8 @@ onUnmounted(() => {
             <span :class="manualBoot ? 'text-amber-300 font-semibold' : 'text-zinc-400'">{{ t('ing_manual_boot') }}</span>
           </label>
         </div>
-        <p id="ing-boot-policy" v-if="manualBoot" class="mt-2 text-xs text-amber-300" role="note">已开启手动 Boot 模式：点击开始烧录后，请在 15 秒等待握手期间手动按复位/BOOT 按键或重新上电。</p>
-        <p id="ing-boot-policy" v-else class="mt-2 text-xs text-emerald-400/90" role="note">自动硬件复位已就绪：点击烧录将自动发送 RTS/DTR 脉冲使芯片进入 Boot 模式。</p>
+        <p id="ing-boot-policy" v-if="manualBoot" class="mt-2 text-xs text-amber-300" role="note">{{ t('ing_policy_manual') }}</p>
+        <p id="ing-boot-policy" v-else class="mt-2 text-xs text-emerald-400/90" role="note">{{ t('ing_policy_auto') }}</p>
       </div>
 
       <!-- Main Config Body (Scrollable) -->
