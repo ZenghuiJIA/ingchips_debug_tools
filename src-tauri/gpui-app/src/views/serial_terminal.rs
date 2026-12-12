@@ -1,4 +1,4 @@
-use crate::i18n::{tr, Locale};
+use crate::i18n::{loc_text, tr, Locale};
 use gpui::{
     div, prelude::*, px, relative, rgb, uniform_list, ClipboardItem, Context, Entity, Hsla,
     MouseButton, MouseMoveEvent, MouseUpEvent, ScrollStrategy, SharedString, Subscription,
@@ -14,7 +14,7 @@ use gpui_component::{
 use hil_desktop_core::{
     checksum::{format_hex_bytes, ChecksumAlgo},
     modbus::{build_ascii_request, build_rtu_request, ModbusFunction},
-    serial::{encode_command, DeviceKind, LineEnding, PortInfo},
+    serial::{encode_command, DeviceKind, LineEnding, PortInfo, SerialFraming},
     BackendEvent, DesktopBackend,
 };
 use std::collections::VecDeque;
@@ -33,12 +33,60 @@ pub enum SplitMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTransport {
+    Serial,
+    TcpClient,
+    TcpServer,
+    Udp,
+    Rtt,
+}
+
+impl SessionTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Serial => "串口",
+            Self::TcpClient => "TCP Client",
+            Self::TcpServer => "TCP Server",
+            Self::Udp => "UDP",
+            Self::Rtt => "SWD RTT",
+        }
+    }
+
+    pub fn next_net(self) -> Self {
+        match self {
+            Self::TcpClient => Self::TcpServer,
+            Self::TcpServer => Self::Udp,
+            Self::Udp => Self::Rtt,
+            Self::Rtt => Self::TcpClient,
+            Self::Serial => Self::TcpClient,
+        }
+    }
+
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::Serial => "",
+            Self::TcpClient => "127.0.0.1:9000",
+            Self::TcpServer => "0.0.0.0:9000",
+            Self::Udp => "127.0.0.1:9001",
+            Self::Rtt => "127.0.0.1:19021",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightDrawer {
     None,
     CommandGroup,
     Triggers,
     Modbus,
     IngFlash,
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomTriggerRule {
+    pub keyword: String,
+    pub reply: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,10 +104,16 @@ pub struct SerialSessionPane {
     tab_id: usize,
     backend: DesktopBackend,
     pub locale: Locale,
+    transport: SessionTransport,
+    net_addr_input: Entity<InputState>,
+    net_stop_flag: Arc<AtomicBool>,
+    net_tx_sender: Arc<Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>>,
     ports: Vec<PortInfo>,
     selected_port_idx: usize,
     active_port_filter: Arc<Mutex<Option<String>>>,
     baud_idx: usize,
+    custom_baud_input: Entity<InputState>,
+    framing: SerialFraming,
     is_connected: Arc<AtomicBool>,
     dtr: bool,
     rts: bool,
@@ -81,6 +135,11 @@ pub struct SerialSessionPane {
     custom_presets: Vec<(String, String, &'static str)>,
     trigger_1_enabled: Arc<AtomicBool>,
     trigger_2_enabled: Arc<AtomicBool>,
+    custom_triggers: Arc<Mutex<Vec<CustomTriggerRule>>>,
+    trig_kw_input: Entity<InputState>,
+    trig_reply_input: Entity<InputState>,
+    ing_file_path: Option<String>,
+    ing_chip_idx: usize,
     modbus_slave: u8,
     modbus_func: ModbusFunction,
     modbus_addr: u16,
@@ -102,6 +161,7 @@ impl SerialSessionPane {
         tab_id: usize,
         backend: DesktopBackend,
         locale: Locale,
+        transport: SessionTransport,
         preferred_port_idx: usize,
         default_drawer: RightDrawer,
         is_connected: Arc<AtomicBool>,
@@ -109,6 +169,17 @@ impl SerialSessionPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let net_addr_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(transport.default_endpoint())
+                .placeholder("host:port (如 127.0.0.1:9000)")
+        });
+        let net_stop_flag = Arc::new(AtomicBool::new(false));
+        let net_tx_sender = Arc::new(Mutex::new(None));
+        let custom_baud_input = cx.new(|cx| InputState::new(window, cx).placeholder("自定义波特率"));
+        let trig_kw_input = cx.new(|cx| InputState::new(window, cx).placeholder("匹配关键词 (如 OK)"));
+        let trig_reply_input = cx.new(|cx| InputState::new(window, cx).placeholder("自动回复 (可选)"));
+        let custom_triggers: Arc<Mutex<Vec<CustomTriggerRule>>> = Arc::new(Mutex::new(Vec::new()));
         let ports = backend.serial.list_ports();
         let selected_port_idx = if ports.is_empty() {
             0
@@ -140,6 +211,8 @@ impl SerialSessionPane {
         let port_filter_ref = Arc::clone(&active_port_filter);
         let trig1_ref = Arc::clone(&trigger_1_enabled);
         let trig2_ref = Arc::clone(&trigger_2_enabled);
+        let custom_trigs_ref = Arc::clone(&custom_triggers);
+        let backend_trig = backend.clone();
         let sim_port_tag = format!("SIM{}", tab_id);
 
         let sub_id = backend.events.subscribe(move |ev| {
@@ -177,6 +250,34 @@ impl SerialSessionPane {
                         raw: Arc::from(&[][..]),
                         timestamp_ms: rx.timestamp_ms,
                     }));
+                }
+                let matched_replies: Vec<(String, String)> = {
+                    let rules = custom_trigs_ref.lock().unwrap();
+                    rules
+                        .iter()
+                        .filter(|r| r.enabled && !r.keyword.is_empty() && text_owned.contains(&r.keyword))
+                        .map(|r| (r.keyword.clone(), r.reply.clone()))
+                        .collect()
+                };
+                for (kw, reply) in matched_replies {
+                    q.push_back(Arc::new(LogEntry {
+                        direction: "SYS",
+                        text: if reply.is_empty() {
+                            format!("[自定义触发] 命中关键词 \"{}\"", kw)
+                        } else {
+                            format!("[自定义触发] 命中 \"{}\" → 自动回复: {}", kw, reply)
+                        }
+                        .into(),
+                        raw: Arc::from(&[][..]),
+                        timestamp_ms: rx.timestamp_ms,
+                    }));
+                    if !reply.is_empty() {
+                        if let Some(ref p) = target_port {
+                            let mut bytes = reply.into_bytes();
+                            bytes.extend_from_slice(b"\r\n");
+                            let _ = backend_trig.serial.send(p, &bytes);
+                        }
+                    }
                 }
                 rx_dirty_ref.store(true, Ordering::Release);
             }
@@ -227,10 +328,16 @@ impl SerialSessionPane {
             tab_id,
             backend,
             locale,
+            transport,
+            net_addr_input,
+            net_stop_flag,
+            net_tx_sender,
             ports,
             selected_port_idx,
             active_port_filter,
             baud_idx: 2, // 115200
+            custom_baud_input,
+            framing: SerialFraming::N81,
             is_connected,
             dtr: false,
             rts: false,
@@ -258,6 +365,11 @@ impl SerialSessionPane {
             ],
             trigger_1_enabled,
             trigger_2_enabled,
+            custom_triggers,
+            trig_kw_input,
+            trig_reply_input,
+            ing_file_path: None,
+            ing_chip_idx: 0,
             modbus_slave: 1,
             modbus_func: ModbusFunction::ReadHoldingRegisters,
             modbus_addr: 0,
@@ -270,10 +382,18 @@ impl SerialSessionPane {
     }
 
     pub fn tab_label(&self) -> String {
-        if let Some(p) = self.ports.get(self.selected_port_idx) {
-            format!("{} @ {}", p.port_name, BAUD_RATES[self.baud_idx])
-        } else {
-            format!("会话 #{} (未选串口)", self.tab_id)
+        match self.transport {
+            SessionTransport::Serial => {
+                if let Some(p) = self.ports.get(self.selected_port_idx) {
+                    format!("{} @ {}", p.port_name, BAUD_RATES[self.baud_idx])
+                } else {
+                    format!("会话 #{} (未选串口)", self.tab_id)
+                }
+            }
+            SessionTransport::TcpClient => format!("TCP #{}", self.tab_id),
+            SessionTransport::TcpServer => format!("TCP-S #{}", self.tab_id),
+            SessionTransport::Udp => format!("UDP #{}", self.tab_id),
+            SessionTransport::Rtt => format!("RTT #{}", self.tab_id),
         }
     }
 
@@ -282,9 +402,13 @@ impl SerialSessionPane {
     }
 
     pub fn disconnect_if_open(&mut self) {
+        self.net_stop_flag.store(true, Ordering::Relaxed);
+        *self.net_tx_sender.lock().unwrap() = None;
         if self.is_connected.load(Ordering::Relaxed) {
-            if let Some(p) = self.ports.get(self.selected_port_idx) {
-                self.backend.serial.close(&p.port_name);
+            if self.transport == SessionTransport::Serial {
+                if let Some(p) = self.ports.get(self.selected_port_idx) {
+                    self.backend.serial.close(&p.port_name);
+                }
             }
             self.is_connected.store(false, Ordering::Relaxed);
         }
@@ -327,10 +451,19 @@ impl SerialSessionPane {
                 self.tx_bytes += bytes.len();
                 let port = self.ports.get(self.selected_port_idx).map(|p| p.port_name.clone());
                 if self.is_connected.load(Ordering::Relaxed) {
-                    if let Some(p) = port {
-                        if let Err(e) = self.backend.serial.send(&p, &bytes) {
-                            self.status_msg = Some(e.clone());
-                            self.push_sys_log(format!("发送失败: {}", e));
+                    if self.transport == SessionTransport::Serial {
+                        if let Some(p) = port {
+                            if let Err(e) = self.backend.serial.send(&p, &bytes) {
+                                self.status_msg = Some(e.clone());
+                                self.push_sys_log(format!("发送失败: {}", e));
+                            }
+                        }
+                    } else {
+                        let net_tx = self.net_tx_sender.lock().unwrap().clone();
+                        if let Some(tx) = net_tx {
+                            if let Err(e) = tx.send(bytes.clone()) {
+                                self.push_sys_log(format!("网络流发送失败: {}", e));
+                            }
                         }
                     }
                 }
@@ -391,12 +524,19 @@ impl SerialSessionPane {
 
     fn toggle_connection(&mut self, cx: &mut Context<Self>) {
         if self.is_connected.load(Ordering::Relaxed) {
-            if let Some(p) = self.ports.get(self.selected_port_idx) {
-                self.backend.serial.close(&p.port_name);
-            }
-            self.is_connected.store(false, Ordering::Relaxed);
-            self.push_sys_log("串口会话已断开");
+            self.disconnect_if_open();
+            self.push_sys_log(format!("{} 会话已断开", self.transport.label()));
             cx.notify();
+            return;
+        }
+        if self.transport != SessionTransport::Serial {
+            let addr = self.net_addr_input.read(cx).value().trim().to_string();
+            let addr = if addr.is_empty() {
+                self.transport.default_endpoint().to_string()
+            } else {
+                addr
+            };
+            self.start_network_session(addr, cx);
             return;
         }
         let Some(port) = self.ports.get(self.selected_port_idx).cloned() else {
@@ -404,12 +544,20 @@ impl SerialSessionPane {
             cx.notify();
             return;
         };
-        let baud = BAUD_RATES[self.baud_idx];
-        match self.backend.serial.open(&port.port_name, baud, port.is_daplink) {
+        let custom_baud = self
+            .custom_baud_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&b| (300..=12_000_000).contains(&b));
+        let baud = custom_baud.unwrap_or(BAUD_RATES[self.baud_idx]);
+        match self.backend.serial.open_with_framing(&port.port_name, baud, self.framing, port.is_daplink) {
             Ok(()) => {
                 *self.active_port_filter.lock().unwrap() = Some(port.port_name.clone());
                 self.is_connected.store(true, Ordering::Relaxed);
-                self.push_sys_log(format!("已连接 {} @ {} bps", port.port_name, baud));
+                self.push_sys_log(format!("已连接 {} @ {} bps ({})", port.port_name, baud, self.framing.label()));
             }
             Err(e) => {
                 self.status_msg = Some(e.clone());
@@ -417,6 +565,150 @@ impl SerialSessionPane {
             }
         }
         cx.notify();
+    }
+
+    fn start_network_session(&mut self, addr: String, cx: &mut Context<Self>) {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        let transport = self.transport;
+        self.net_stop_flag.store(false, Ordering::Relaxed);
+        let stop = Arc::clone(&self.net_stop_flag);
+        let connected_flag = Arc::clone(&self.is_connected);
+        let logs = Arc::clone(&self.logs);
+        let rx_bytes = Arc::clone(&self.rx_bytes);
+        let rx_dirty = Arc::clone(&self.rx_dirty);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        *self.net_tx_sender.lock().unwrap() = Some(tx);
+
+        let push_log = |logs_arc: &Arc<Mutex<VecDeque<Arc<LogEntry>>>>,
+                        dirty: &Arc<AtomicBool>,
+                        dir: &'static str,
+                        text: String,
+                        raw: Vec<u8>| {
+            let mut q = logs_arc.lock().unwrap();
+            if q.len() >= MAX_LOG_LINES {
+                q.pop_front();
+            }
+            q.push_back(Arc::new(LogEntry {
+                direction: dir,
+                text: text.into(),
+                raw: Arc::from(raw.into_boxed_slice()),
+                timestamp_ms: 0,
+            }));
+            dirty.store(true, Ordering::Release);
+        };
+
+        self.is_connected.store(true, Ordering::Relaxed);
+        self.push_sys_log(format!("正在启动 {} -> {} ...", transport.label(), addr));
+        cx.notify();
+
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            match transport {
+                SessionTransport::TcpClient | SessionTransport::Rtt => match TcpStream::connect(&addr) {
+                    Ok(mut stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        push_log(&logs, &rx_dirty, "SYS", format!("{} 已连接 {}", transport.label(), addr), Vec::new());
+                        while !stop.load(Ordering::Relaxed) {
+                            while let Ok(out) = rx.try_recv() {
+                                let _ = stream.write_all(&out);
+                            }
+                            match stream.read(&mut buf) {
+                                Ok(0) => {
+                                    push_log(&logs, &rx_dirty, "SYS", "远端主动断开连接".into(), Vec::new());
+                                    break;
+                                }
+                                Ok(n) => {
+                                    rx_bytes.fetch_add(n, Ordering::Relaxed);
+                                    let chunk = buf[..n].to_vec();
+                                    let text = String::from_utf8_lossy(&chunk).trim_end_matches(['\r', '\n']).to_string();
+                                    push_log(&logs, &rx_dirty, "RX", text, chunk);
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                Err(e) => {
+                                    push_log(&logs, &rx_dirty, "ERR", format!("TCP 读取错误: {}", e), Vec::new());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        push_log(&logs, &rx_dirty, "ERR", format!("{} 连接 {} 失败: {}", transport.label(), addr, e), Vec::new());
+                    }
+                },
+                SessionTransport::TcpServer => match TcpListener::bind(&addr) {
+                    Ok(listener) => {
+                        let _ = listener.set_nonblocking(true);
+                        push_log(&logs, &rx_dirty, "SYS", format!("TCP Server 正在监听 {} ...", addr), Vec::new());
+                        while !stop.load(Ordering::Relaxed) {
+                            match listener.accept() {
+                                Ok((mut stream, peer)) => {
+                                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                    push_log(&logs, &rx_dirty, "SYS", format!("客户端已接入: {}", peer), Vec::new());
+                                    while !stop.load(Ordering::Relaxed) {
+                                        while let Ok(out) = rx.try_recv() {
+                                            let _ = stream.write_all(&out);
+                                        }
+                                        match stream.read(&mut buf) {
+                                            Ok(0) => {
+                                                push_log(&logs, &rx_dirty, "SYS", format!("客户端 {} 断开", peer), Vec::new());
+                                                break;
+                                            }
+                                            Ok(n) => {
+                                                rx_bytes.fetch_add(n, Ordering::Relaxed);
+                                                let chunk = buf[..n].to_vec();
+                                                let text = String::from_utf8_lossy(&chunk).trim_end_matches(['\r', '\n']).to_string();
+                                                push_log(&logs, &rx_dirty, "RX", text, chunk);
+                                            }
+                                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(60));
+                                }
+                                Err(e) => {
+                                    push_log(&logs, &rx_dirty, "ERR", format!("监听异常: {}", e), Vec::new());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        push_log(&logs, &rx_dirty, "ERR", format!("TCP Server 绑定 {} 失败: {}", addr, e), Vec::new());
+                    }
+                },
+                SessionTransport::Udp => match UdpSocket::bind("0.0.0.0:0") {
+                    Ok(sock) => {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = sock.connect(&addr);
+                        push_log(&logs, &rx_dirty, "SYS", format!("UDP 目标已绑定 {}", addr), Vec::new());
+                        while !stop.load(Ordering::Relaxed) {
+                            while let Ok(out) = rx.try_recv() {
+                                let _ = sock.send(&out);
+                            }
+                            match sock.recv(&mut buf) {
+                                Ok(n) if n > 0 => {
+                                    rx_bytes.fetch_add(n, Ordering::Relaxed);
+                                    let chunk = buf[..n].to_vec();
+                                    let text = String::from_utf8_lossy(&chunk).trim_end_matches(['\r', '\n']).to_string();
+                                    push_log(&logs, &rx_dirty, "RX", text, chunk);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        push_log(&logs, &rx_dirty, "ERR", format!("UDP 初始化失败: {}", e), Vec::new());
+                    }
+                },
+                SessionTransport::Serial => {}
+            }
+            connected_flag.store(false, Ordering::Relaxed);
+            rx_dirty.store(true, Ordering::Release);
+        });
     }
 
     fn trigger_reset(&mut self, bootloader: bool, cx: &mut Context<Self>) {
@@ -551,60 +843,148 @@ impl SerialSessionPane {
             RightDrawer::Triggers => {
                 let t1 = self.trigger_1_enabled.load(Ordering::Relaxed);
                 let t2 = self.trigger_2_enabled.load(Ordering::Relaxed);
+                let custom_list = self.custom_triggers.lock().unwrap().clone();
                 v_flex()
-                    .w(px(270.))
+                    .w(px(280.))
                     .h_full()
                     .border_l_1()
                     .border_color(border)
                     .bg(card_bg)
                     .p_2p5()
                     .gap_2()
-                    .child(div().text_xs().font_bold().text_color(rgb(0xf59e0b)).child("智能触发器 (点击启停)"))
+                    .child(div().text_xs().font_bold().text_color(rgb(0xf59e0b)).child(loc_text(
+                        "智能触发器 (内置 + 自定义规则)",
+                        "智慧觸發器 (內建 + 自訂規則)",
+                        "Smart Triggers (Built-in + Custom)",
+                    )))
+                    // Custom rule creator
                     .child(
                         v_flex()
-                            .id(("trig-1", id_base))
-                            .p_2p5()
-                            .gap_1()
+                            .p_2()
+                            .gap_1p5()
                             .rounded_lg()
-                            .cursor_pointer()
                             .border_1()
-                            .border_color(if t1 { Hsla::from(rgb(0x10b981)).opacity(0.6) } else { border })
+                            .border_color(border)
                             .bg(theme.background)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let prev = this.trigger_1_enabled.load(Ordering::Relaxed);
-                                this.trigger_1_enabled.store(!prev, Ordering::Relaxed);
-                                cx.notify();
-                            }))
+                            .child(Input::new(&self.trig_kw_input).xsmall())
+                            .child(Input::new(&self.trig_reply_input).xsmall())
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .child(div().text_xs().font_semibold().child("规则 #1 · 启动握手"))
-                                    .child(if t1 { Tag::success().xsmall().child("ACTIVE") } else { Tag::secondary().xsmall().child("PAUSED") }),
-                            )
-                            .child(div().text_xs().text_color(muted_fg).child("Contains(\"READY\") → 自动提示/回复 AT+START")),
+                                Button::new(("trig-add", id_base))
+                                    .xsmall()
+                                    .primary()
+                                    .label("+ 添加触发规则")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let kw = this.trig_kw_input.read(cx).value().trim().to_string();
+                                        let reply = this.trig_reply_input.read(cx).value().trim().to_string();
+                                        if kw.is_empty() {
+                                            this.backend.notify_warn("请输入触发匹配关键词");
+                                            return;
+                                        }
+                                        this.custom_triggers.lock().unwrap().push(CustomTriggerRule {
+                                            keyword: kw.clone(),
+                                            reply,
+                                            enabled: true,
+                                        });
+                                        this.trig_kw_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.trig_reply_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.backend.notify_success(format!("已添加触发规则: {}", kw));
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
-                        v_flex()
-                            .id(("trig-2", id_base))
-                            .p_2p5()
-                            .gap_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if t2 { Hsla::from(rgb(0xf59e0b)).opacity(0.6) } else { border })
-                            .bg(theme.background)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let prev = this.trigger_2_enabled.load(Ordering::Relaxed);
-                                this.trigger_2_enabled.store(!prev, Ordering::Relaxed);
-                                cx.notify();
-                            }))
+                        div()
+                            .id(("trig-scroll", id_base))
+                            .flex_1()
+                            .overflow_y_scroll()
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .child(div().text_xs().font_semibold().child("规则 #2 · 异常捕获"))
-                                    .child(if t2 { Tag::warning().xsmall().child("ERR") } else { Tag::secondary().xsmall().child("PAUSED") }),
-                            )
-                            .child(div().text_xs().text_color(muted_fg).child("Contains(\"ERR:\") → 高亮告警并标记时间戳")),
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        v_flex()
+                                            .id(("trig-1", id_base))
+                                            .p_2()
+                                            .gap_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if t1 { Hsla::from(rgb(0x10b981)).opacity(0.6) } else { border })
+                                            .bg(theme.background)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let prev = this.trigger_1_enabled.load(Ordering::Relaxed);
+                                                this.trigger_1_enabled.store(!prev, Ordering::Relaxed);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(div().text_xs().font_semibold().child("规则 #1 · 启动握手"))
+                                                    .child(if t1 { Tag::success().xsmall().child("ACTIVE") } else { Tag::secondary().xsmall().child("PAUSED") }),
+                                            )
+                                            .child(div().text_size(px(10.5)).text_color(muted_fg).child("Contains(\"READY\") → 提示/回复 AT+START")),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .id(("trig-2", id_base))
+                                            .p_2()
+                                            .gap_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if t2 { Hsla::from(rgb(0xf59e0b)).opacity(0.6) } else { border })
+                                            .bg(theme.background)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let prev = this.trigger_2_enabled.load(Ordering::Relaxed);
+                                                this.trigger_2_enabled.store(!prev, Ordering::Relaxed);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(div().text_xs().font_semibold().child("规则 #2 · 异常捕获"))
+                                                    .child(if t2 { Tag::warning().xsmall().child("ERR") } else { Tag::secondary().xsmall().child("PAUSED") }),
+                                            )
+                                            .child(div().text_size(px(10.5)).text_color(muted_fg).child("Contains(\"ERR:\") → 高亮告警并标记")),
+                                    )
+                                    .children(custom_list.into_iter().enumerate().map(|(i, rule)| {
+                                        let enabled = rule.enabled;
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .p_2()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(if enabled { Hsla::from(rgb(0x38bdf8)).opacity(0.6) } else { border })
+                                            .bg(theme.background)
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(div().text_xs().font_semibold().child(format!("匹配: {}", rule.keyword)))
+                                                    .child(div().text_size(px(10.5)).text_color(muted_fg).child(if rule.reply.is_empty() {
+                                                        "仅日志标记".into()
+                                                    } else {
+                                                        format!("回复 → {}", rule.reply)
+                                                    })),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(Button::new(("ctrig-tog", id_base + i)).xsmall().ghost().label(if enabled { "开" } else { "关" }).on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(r) = this.custom_triggers.lock().unwrap().get_mut(i) {
+                                                            r.enabled = !r.enabled;
+                                                        }
+                                                        cx.notify();
+                                                    })))
+                                                    .child(Button::new(("ctrig-del", id_base + i)).xsmall().ghost().icon(IconName::Close).on_click(cx.listener(move |this, _, _, cx| {
+                                                        let mut list = this.custom_triggers.lock().unwrap();
+                                                        if i < list.len() {
+                                                            list.remove(i);
+                                                        }
+                                                        cx.notify();
+                                                    }))),
+                                            )
+                                    })),
+                            ),
                     )
                     .child(
                         Button::new(("trig-test", id_base))
@@ -753,37 +1133,135 @@ impl SerialSessionPane {
                         ),
                 )
                 .into_any_element(),
-            RightDrawer::IngFlash => v_flex()
-                .w(px(270.))
-                .h_full()
-                .border_l_1()
-                .border_color(border)
-                .bg(card_bg)
-                .p_2p5()
-                .gap_2()
-                .child(div().text_xs().font_bold().text_color(rgb(0x10b981)).child("INGChips 串口烧录 (ING918/916)"))
-                .child(
-                    div()
-                        .p_2p5()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(border)
-                        .bg(theme.background)
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child("自动解析 flash_download.ini，烧录期间安全暂停串口终端并在完成后自动恢复监听。"),
-                )
-                .child(
-                    Button::new(("ing-ini", id_base))
-                        .small()
-                        .primary()
-                        .label("导入 INI 烧录配置")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.push_sys_log("ING 原生烧录引擎已就绪 (hil-runtime::ing)");
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
+            RightDrawer::IngFlash => {
+                let ing_chips = ["ING9188xx", "ING9168xx", "ING20xx"];
+                let chip = ing_chips[self.ing_chip_idx % ing_chips.len()];
+                v_flex()
+                    .w(px(280.))
+                    .h_full()
+                    .border_l_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .p_2p5()
+                    .gap_2()
+                    .child(div().text_xs().font_bold().text_color(rgb(0x10b981)).child(loc_text(
+                        "INGChips 串口 ISP 烧录",
+                        "INGChips 序列埠 ISP 燒錄",
+                        "INGChips UART ISP Flasher",
+                    )))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(muted_fg).child("目标芯片:"))
+                            .child(Button::new(("ing-chip", id_base)).xsmall().label(chip).on_click(cx.listener(|this, _, _, cx| {
+                                this.ing_chip_idx = (this.ing_chip_idx + 1) % 3;
+                                cx.notify();
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(border)
+                            .bg(theme.background)
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(
+                                self.ing_file_path
+                                    .clone()
+                                    .unwrap_or_else(|| "尚未选择 flash_download.ini 或 .bin 固件文件。烧录期间自动安全暂停串口监听，完成后自动恢复。".into()),
+                            ),
+                    )
+                    .child(
+                        Button::new(("ing-ini", id_base))
+                            .small()
+                            .label("选择 INI / BIN 固件")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let backend = this.backend.clone();
+                                cx.spawn(async move |view, cx| {
+                                    let picked = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            rfd::FileDialog::new()
+                                                .add_filter("ING Flash Config / Bin", &["ini", "bin", "hex"])
+                                                .pick_file()
+                                        })
+                                        .await;
+                                    if let Some(p) = picked {
+                                        let p_str = p.display().to_string();
+                                        let _ = view.update(cx, |v, cx| {
+                                            v.ing_file_path = Some(p_str.clone());
+                                            v.push_sys_log(format!("[ING] 已载入烧录文件: {}", p_str));
+                                            backend.notify_success("已选择 ING 烧录固件");
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        Button::new(("ing-flash-go", id_base))
+                            .small()
+                            .primary()
+                            .label("执行 UART ISP 烧录")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(file_path) = this.ing_file_path.clone() else {
+                                    this.backend.notify_warn("请先选择 flash_download.ini 或 .bin 文件");
+                                    return;
+                                };
+                                let was_open = this.is_connected.load(Ordering::Relaxed);
+                                let port_name = this
+                                    .ports
+                                    .get(this.selected_port_idx)
+                                    .map(|p| p.port_name.clone())
+                                    .unwrap_or_default();
+                                if was_open {
+                                    this.disconnect_if_open();
+                                    this.push_sys_log(format!("[ING] 已安全暂停 {} 终端监听，准备进入 ISP 烧录...", port_name));
+                                }
+                                let backend = this.backend.clone();
+                                let chip_s = chip.to_string();
+                                cx.notify();
+                                cx.spawn(async move |view, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            backend.daemon.call_tool(
+                                                "flash_firmware",
+                                                serde_json::json!({
+                                                    "firmware_path": file_path,
+                                                    "target": chip_s,
+                                                    "port": port_name,
+                                                    "mode": "ing_uart_isp"
+                                                }),
+                                            )
+                                        })
+                                        .await;
+                                    let _ = view.update(cx, |v, cx| {
+                                        match res {
+                                            Ok(val) => {
+                                                v.push_sys_log(format!("[ING] 烧录完成: {}", val));
+                                                v.backend.notify_success("ING UART ISP 烧录完成");
+                                            }
+                                            Err(e) => {
+                                                v.push_sys_log(format!("[ING] 烧录返回: {}", e));
+                                                v.backend.notify_warn(format!("ING 烧录提示: {}", e));
+                                            }
+                                        }
+                                        if was_open {
+                                            v.toggle_connection(cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }
@@ -851,49 +1329,85 @@ impl Render for SerialSessionPane {
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
-                            .child(
-                                Button::new(("port-cyc", id_base))
-                                    .xsmall()
-                                    .label(current_port_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.ports.is_empty() {
-                                            this.disconnect_if_open();
-                                            this.selected_port_idx = (this.selected_port_idx + 1) % this.ports.len();
-                                            *this.active_port_filter.lock().unwrap() = this
-                                                .ports
-                                                .get(this.selected_port_idx)
-                                                .map(|p| p.port_name.clone());
+                            .when(self.transport == SessionTransport::Serial, |this| {
+                                this.child(
+                                    Button::new(("port-cyc", id_base))
+                                        .xsmall()
+                                        .label(current_port_label.clone())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.ports.is_empty() {
+                                                this.disconnect_if_open();
+                                                this.selected_port_idx = (this.selected_port_idx + 1) % this.ports.len();
+                                                *this.active_port_filter.lock().unwrap() = this
+                                                    .ports
+                                                    .get(this.selected_port_idx)
+                                                    .map(|p| p.port_name.clone());
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("port-ref", id_base))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Redo2)
+                                        .on_click(cx.listener(|this, _, _, cx| this.refresh_ports(cx))),
+                                )
+                                .child(
+                                    Button::new(("baud-cyc", id_base))
+                                        .xsmall()
+                                        .label(format!("{} bps", current_baud))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.baud_idx = (this.baud_idx + 1) % BAUD_RATES.len();
                                             cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(("port-ref", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Redo2)
-                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_ports(cx))),
-                            )
-                            .child(
-                                Button::new(("baud-cyc", id_base))
-                                    .xsmall()
-                                    .label(format!("{} bps", current_baud))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.baud_idx = (this.baud_idx + 1) % BAUD_RATES.len();
-                                        cx.notify();
-                                    })),
-                            )
+                                        })),
+                                )
+                                .child(div().w(px(92.)).child(Input::new(&self.custom_baud_input).xsmall()))
+                                .child(
+                                    Button::new(("framing-cyc", id_base))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(self.framing.label())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.framing = this.framing.next();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(self.transport != SessionTransport::Serial, |this| {
+                                this.child(
+                                    Button::new(("net-mode", id_base))
+                                        .xsmall()
+                                        .label(format!("协议: {}", self.transport.label()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.disconnect_if_open();
+                                            this.transport = this.transport.next_net();
+                                            let ep = this.transport.default_endpoint();
+                                            this.net_addr_input.update(cx, |inp, cx| inp.set_value(ep, window, cx));
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().w(px(170.)).child(Input::new(&self.net_addr_input).xsmall()))
+                            })
                             .child(if connected {
                                 Button::new(("ser-tog", id_base))
                                     .xsmall()
                                     .danger()
-                                    .label(tr(self.locale, "disconnect"))
+                                    .label(if self.transport == SessionTransport::Serial {
+                                        tr(self.locale, "disconnect")
+                                    } else {
+                                        "断开"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_connection(cx)))
                             } else {
                                 Button::new(("ser-tog", id_base))
                                     .xsmall()
                                     .primary()
-                                    .label(tr(self.locale, "connect"))
+                                    .label(if self.transport == SessionTransport::Serial {
+                                        tr(self.locale, "connect")
+                                    } else {
+                                        "连接 / 监听"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_connection(cx)))
                             })
                             .child(div().w(px(1.)).h(px(16.)).bg(border))
@@ -1411,6 +1925,16 @@ impl SerialTerminalView {
     }
 
     pub fn add_tab(&mut self, default_drawer: RightDrawer, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.add_tab_with_transport(SessionTransport::Serial, default_drawer, window, cx)
+    }
+
+    pub fn add_tab_with_transport(
+        &mut self,
+        transport: SessionTransport,
+        default_drawer: RightDrawer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let preferred_port_idx = self.tabs.len();
@@ -1421,6 +1945,7 @@ impl SerialTerminalView {
                 id,
                 self.backend.clone(),
                 self.locale,
+                transport,
                 preferred_port_idx,
                 default_drawer,
                 Arc::clone(&is_connected),
@@ -1495,8 +2020,14 @@ impl SerialTerminalView {
         self.split_mode
     }
 
-    pub fn set_locale(&mut self, locale: Locale) {
+    pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
         self.locale = locale;
+        for tab in &self.tabs {
+            tab.pane.update(cx, |p, cx| {
+                p.set_locale(locale);
+                cx.notify();
+            });
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -1682,9 +2213,27 @@ impl Render for SerialTerminalView {
                                 Button::new("add-serial-tab")
                                     .xsmall()
                                     .icon(IconName::Plus)
-                                    .label("新建串口标签")
+                                    .label("串口")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_tab(RightDrawer::None, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-tcp-tab")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("+TCP/UDP")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_tab_with_transport(SessionTransport::TcpClient, RightDrawer::None, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("add-rtt-tab")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("+RTT")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_tab_with_transport(SessionTransport::Rtt, RightDrawer::None, window, cx);
                                     })),
                             )
                             .child(

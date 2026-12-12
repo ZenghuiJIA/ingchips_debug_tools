@@ -1,8 +1,37 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Locale {
     ZhCn,
     ZhTw,
     En,
+}
+
+static ACTIVE_LOCALE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_current_locale(locale: Locale) {
+    let code = match locale {
+        Locale::ZhCn => 0,
+        Locale::ZhTw => 1,
+        Locale::En => 2,
+    };
+    ACTIVE_LOCALE.store(code, Ordering::Relaxed);
+}
+
+pub fn current_locale() -> Locale {
+    match ACTIVE_LOCALE.load(Ordering::Relaxed) {
+        1 => Locale::ZhTw,
+        2 => Locale::En,
+        _ => Locale::ZhCn,
+    }
+}
+
+pub fn loc_text(zh_cn: &'static str, zh_tw: &'static str, en: &'static str) -> &'static str {
+    match current_locale() {
+        Locale::ZhCn => zh_cn,
+        Locale::ZhTw => zh_tw,
+        Locale::En => en,
+    }
 }
 
 impl Locale {
@@ -157,21 +186,65 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (Locale::En, "tab_ai") => "AI Copilot",
 
         // 15 Tab Descriptions (for Ctrl+K Quick Nav cards)
-        (_, "desc_terminal") => "高波特率多会话串口终端、DTR/RTS 硬件复位、命令组与 Modbus 抽屉",
-        (_, "desc_plotter") => "GPU 60FPS 多通道实时示波器、50Hz 仿真信号与实时 DSP/FFT 频谱",
-        (_, "desc_ble_rf") => "BLE 射频 DTM 定频发射/接收测试与 HCI 命令交互控制台",
-        (_, "desc_flasher") => "PyOCD / DAPLink / J-Link SWD 一键固件烧录与 Reset & Halt 控制",
-        (_, "desc_merger") => "多段 BIN / HEX 按物理基址合并、空洞 0xFF 填充与镜像预览",
-        (_, "desc_analyzer") => "ELF / AXF / MAP 静态 Flash & SRAM 占用分析与符号排行",
-        (_, "desc_svd") => "CMSIS-Pack / SVD 外设寄存器树状浏览、位域解析与实时读写",
-        (_, "desc_rtos") => "FreeRTOS / Zephyr 任务状态、优先级与栈高水位线监控",
-        (_, "desc_lcd") => "SWD 读取目标 MCU 显存并实时镜像渲染 RGB565 / ARGB8888 画面",
-        (_, "desc_hardfault") => "一键抓取 Cortex-M 核心寄存器与 CFSR/HFSR/BFAR 崩溃溯源诊断",
-        (_, "desc_memory") => "16 字节对齐 Hex/ASCII 内存检视、Dump 导出与快照差异对比",
-        (_, "desc_profiler") => "无侵入 SWD PC 采样热点函数占比分析与性能瓶颈定位",
-        (_, "desc_sequencer") => "YAML/JSON 自动化 HIL 测试计划校验、步进执行与报告生成",
-        (_, "desc_calculator") => "32 位寄存器位翻转矩阵、HEX/DEC/OCT/Float32 与 CRC/SUM 校验",
-        (_, "desc_ai") => "原生 MCP stdio JSON-RPC 2.0 硬件工具集与 AI Agent 协同调试",
+        (Locale::ZhCn, "desc_terminal") => "高波特率多会话串口/TCP/UDP/RTT 终端、DTR/RTS 硬件复位、命令组与 Modbus 抽屉",
+        (Locale::ZhTw, "desc_terminal") => "高鮑率多工作階段序列埠/TCP/UDP/RTT 終端、DTR/RTS 硬體復位、指令組與 Modbus 抽屜",
+        (Locale::En, "desc_terminal") => "Multi-tab split Serial / TCP / UDP / RTT terminal with DTR/RTS reset, macros & Modbus",
+
+        (Locale::ZhCn, "desc_plotter") => "GPU 60FPS 多通道实时示波器、50Hz 仿真信号与实时 Radix-2 FFT 频谱",
+        (Locale::ZhTw, "desc_plotter") => "GPU 60FPS 多通道即時示波器、50Hz 模擬訊號與即時 Radix-2 FFT 頻譜",
+        (Locale::En, "desc_plotter") => "60FPS GPU multi-channel oscilloscope with live Radix-2 FFT spectrum & CSV export",
+
+        (Locale::ZhCn, "desc_ble_rf") => "BLE 射频 DTM 定频发射/接收测试、HCI 串口绑定与 PCAP 导出",
+        (Locale::ZhTw, "desc_ble_rf") => "BLE 射頻 DTM 定頻發射/接收測試、HCI 序列埠綁定與 PCAP 匯出",
+        (Locale::En, "desc_ble_rf") => "BLE RF DTM TX/RX console with HCI serial binding & Wireshark PCAP export",
+
+        (Locale::ZhCn, "desc_flasher") => "PyOCD / DAPLink / J-Link SWD 一键固件烧录与 Reset & Halt 控制",
+        (Locale::ZhTw, "desc_flasher") => "PyOCD / DAPLink / J-Link SWD 一鍵韌體燒錄與 Reset & Halt 控制",
+        (Locale::En, "desc_flasher") => "SWD firmware flasher for DAPLink / J-Link with CMSIS-Pack & Reset/Halt",
+
+        (Locale::ZhCn, "desc_merger") => "多段 BIN 按物理基址合并、空洞 0xFF 填充、重叠检测与镜像导出",
+        (Locale::ZhTw, "desc_merger") => "多段 BIN 按實體基址合併、空洞 0xFF 填充、重疊偵測與映像匯出",
+        (Locale::En, "desc_merger") => "Multi-segment binary firmware merger with 0xFF gap fill & overlap detection",
+
+        (Locale::ZhCn, "desc_analyzer") => "ELF / AXF / MAP 静态 Flash & SRAM 占用分析与 Markdown 报告导出",
+        (Locale::ZhTw, "desc_analyzer") => "ELF / AXF / MAP 靜態 Flash & SRAM 佔用分析與 Markdown 報告匯出",
+        (Locale::En, "desc_analyzer") => "Static Flash & SRAM usage analyzer for ELF / AXF / MAP with Markdown export",
+
+        (Locale::ZhCn, "desc_svd") => "CMSIS-Pack / SVD 外设寄存器搜索、实时 SWD 读取与 32 位位域解析",
+        (Locale::ZhTw, "desc_svd") => "CMSIS-Pack / SVD 周邊暫存器搜尋、即時 SWD 讀取與 32 位元位域解析",
+        (Locale::En, "desc_svd") => "SVD peripheral register explorer with live SWD read & 32-bit bitfield view",
+
+        (Locale::ZhCn, "desc_rtos") => "FreeRTOS / Zephyr 任务状态、优先级与栈高水位线监控",
+        (Locale::ZhTw, "desc_rtos") => "FreeRTOS / Zephyr 任務狀態、優先級與堆疊高水位線監控",
+        (Locale::En, "desc_rtos") => "FreeRTOS / Zephyr task state, priority & stack high-watermark monitor",
+
+        (Locale::ZhCn, "desc_lcd") => "SWD 读取目标 MCU 显存并实时 GPU 渲染 RGB565 画面",
+        (Locale::ZhTw, "desc_lcd") => "SWD 讀取目標 MCU 顯存並即時 GPU 渲染 RGB565 畫面",
+        (Locale::En, "desc_lcd") => "Live SWD framebuffer capture & GPU RGB565 LCD screen mirror",
+
+        (Locale::ZhCn, "desc_hardfault") => "一键抓取 Cortex-M 核心寄存器与 CFSR/HFSR/BFAR 崩溃溯源诊断",
+        (Locale::ZhTw, "desc_hardfault") => "一鍵抓取 Cortex-M 核心暫存器與 CFSR/HFSR/BFAR 崩潰溯源診斷",
+        (Locale::En, "desc_hardfault") => "Cortex-M HardFault register capture & CFSR/HFSR/BFAR root-cause analyzer",
+
+        (Locale::ZhCn, "desc_memory") => "16 字节对齐 Hex/ASCII 内存检视、在线写字、Dump 导出与快照 Diff",
+        (Locale::ZhTw, "desc_memory") => "16 位元組對齊 Hex/ASCII 記憶體檢視、線上寫入、Dump 匯出與快照 Diff",
+        (Locale::En, "desc_memory") => "Live SWD Hex/ASCII memory inspector with 32-bit write, dump & snapshot diff",
+
+        (Locale::ZhCn, "desc_profiler") => "无侵入 SWD PC 采样热点函数占比分析与性能瓶颈定位",
+        (Locale::ZhTw, "desc_profiler") => "無侵入 SWD PC 採樣熱點函式佔比分析與效能瓶頸定位",
+        (Locale::En, "desc_profiler") => "Non-intrusive SWD PC sampling hotspot profiler & ELF symbol lookup",
+
+        (Locale::ZhCn, "desc_sequencer") => "动态步骤编排、YAML/JSON 计划导入导出与实时 hil-runtime 执行",
+        (Locale::ZhTw, "desc_sequencer") => "動態步驟編排、YAML/JSON 計畫匯入匯出與即時 hil-runtime 執行",
+        (Locale::En, "desc_sequencer") => "Automated HIL test sequencer with YAML/JSON import/export & live runner",
+
+        (Locale::ZhCn, "desc_calculator") => "32 位寄存器位翻转矩阵、HEX/DEC/OCT/Float32 与 CRC/SUM 校验",
+        (Locale::ZhTw, "desc_calculator") => "32 位元暫存器位翻轉矩陣、HEX/DEC/OCT/Float32 與 CRC/SUM 校驗",
+        (Locale::En, "desc_calculator") => "32-bit register bitfield toggle matrix, multi-radix & CRC/checksum calculator",
+
+        (Locale::ZhCn, "desc_ai") => "原生 MCP stdio JSON-RPC 2.0 硬件工具台、自定义参数与对话式诊断",
+        (Locale::ZhTw, "desc_ai") => "原生 MCP stdio JSON-RPC 2.0 硬體工具台、自訂參數與對話式診斷",
+        (Locale::En, "desc_ai") => "Native MCP JSON-RPC 2.0 hardware tool console & conversational Copilot",
 
         // Common actions
         (Locale::ZhCn, "connect") => "打开串口",

@@ -1,3 +1,4 @@
+use crate::i18n::loc_text;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, size, Bounds, ClipboardItem, Context, Entity,
     Hsla, Subscription, Window,
@@ -12,6 +13,18 @@ use gpui_component::{
 use hil_desktop_core::DesktopBackend;
 use serde_json::json;
 use std::time::Duration;
+
+fn translate_swd_title(s: &'static str) -> &'static str {
+    match s {
+        "SVD 外设寄存器检视器" => loc_text("SVD 外设寄存器检视器", "SVD 周邊暫存器檢視器", "SVD Peripheral Register Inspector"),
+        "RTOS 任务与栈水位追踪器" => loc_text("RTOS 任务与栈水位追踪器", "RTOS 任務與堆疊水位追蹤器", "RTOS Task & Stack Tracer"),
+        "LCD 显存实时镜像" => loc_text("LCD 显存实时镜像", "LCD 顯存即時鏡像", "LCD Framebuffer Screen Mirror"),
+        "Cortex-M HardFault 崩溃溯源诊断" => loc_text("Cortex-M HardFault 崩溃溯源诊断", "Cortex-M HardFault 崩潰溯源診斷", "Cortex-M HardFault Root-Cause Analyzer"),
+        "SWD 实时内存检视器 (Hex / ASCII)" => loc_text("SWD 实时内存检视器 (Hex / ASCII)", "SWD 即時記憶體檢視器 (Hex / ASCII)", "Live SWD Memory Inspector (Hex / ASCII)"),
+        "MCU PC 采样热点剖析器" => loc_text("MCU PC 采样热点剖析器", "MCU PC 採樣熱點剖析器", "MCU PC Sampling Hotspot Profiler"),
+        other => other,
+    }
+}
 
 fn section_header(
     icon: IconName,
@@ -41,7 +54,7 @@ fn section_header(
         .child(
             v_flex()
                 .gap_0p5()
-                .child(div().text_sm().font_bold().child(title))
+                .child(div().text_sm().font_bold().child(translate_swd_title(title)))
                 .child(div().text_size(px(11.)).text_color(muted).child(subtitle)),
         )
         .bg(card_bg)

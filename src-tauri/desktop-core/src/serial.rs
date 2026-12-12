@@ -41,6 +41,34 @@ impl PortInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialFraming {
+    N81,
+    E81,
+    O81,
+    N82,
+}
+
+impl SerialFraming {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::N81 => "8N1",
+            Self::E81 => "8E1",
+            Self::O81 => "8O1",
+            Self::N82 => "8N2",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::N81 => Self::E81,
+            Self::E81 => Self::O81,
+            Self::O81 => Self::N82,
+            Self::N82 => Self::N81,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineEnding {
     Crlf,
     Lf,
@@ -237,8 +265,27 @@ impl SerialService {
     }
 
     pub fn open(&self, port_name: &str, baud_rate: u32, is_daplink: bool) -> Result<(), String> {
+        self.open_with_framing(port_name, baud_rate, SerialFraming::N81, is_daplink)
+    }
+
+    pub fn open_with_framing(
+        &self,
+        port_name: &str,
+        baud_rate: u32,
+        framing: SerialFraming,
+        is_daplink: bool,
+    ) -> Result<(), String> {
         self.close(port_name);
+        let (parity, stop_bits) = match framing {
+            SerialFraming::N81 => (serialport::Parity::None, serialport::StopBits::One),
+            SerialFraming::E81 => (serialport::Parity::Even, serialport::StopBits::One),
+            SerialFraming::O81 => (serialport::Parity::Odd, serialport::StopBits::One),
+            SerialFraming::N82 => (serialport::Parity::None, serialport::StopBits::Two),
+        };
         let port = serialport::new(port_name, baud_rate)
+            .data_bits(serialport::DataBits::Eight)
+            .parity(parity)
+            .stop_bits(stop_bits)
             .timeout(Duration::from_millis(30))
             .open()
             .map_err(|e| format!("无法打开串口 {}: {}", port_name, e))?;

@@ -1,5 +1,5 @@
 use crate::{
-    i18n::{tr, Locale},
+    i18n::{loc_text, set_current_locale, tr, Locale},
     tabs::{AppTab, TabCategory},
     theme::{apply_font_size, apply_theme_preset, ThemePreset},
     views::{
@@ -42,6 +42,7 @@ pub struct MainApp {
     pub show_quick_nav: bool,
     pub rss_mb: f64,
     pub trim_notice: Option<String>,
+    update_status: Option<String>,
     nav_search_input: Entity<InputState>,
     focus_handle: FocusHandle,
     toasts: Arc<Mutex<Vec<ToastItem>>>,
@@ -81,6 +82,7 @@ impl MainApp {
             AppConfig::load()
         };
         let locale = Locale::from_id(&cfg.locale_id);
+        set_current_locale(locale);
         let theme_preset = ThemePreset::from_id(&cfg.theme_id);
         let font_size_px = cfg.font_size_px.clamp(11, 18);
         backend.debug_probe.set_mode(cfg.debug_backend);
@@ -138,9 +140,9 @@ impl MainApp {
         let hardfault = cx.new(|_| HardFaultInspectorView::new(backend.clone()));
         let memory = cx.new(|cx| MemoryInspectorView::new(backend.clone(), window, cx));
         let profiler = cx.new(|_| McuProfilerView::new(backend.clone()));
-        let sequencer = cx.new(|_| HilTestSequencerView::new());
+        let sequencer = cx.new(|cx| HilTestSequencerView::new(backend.clone(), window, cx));
         let calculator = cx.new(|cx| RadixCalculatorView::new(window, cx));
-        let ai = cx.new(|_| AiCopilotView::new(backend.clone()));
+        let ai = cx.new(|cx| AiCopilotView::new(backend.clone(), window, cx));
 
         // Lightweight toast expiry + RAM refresh loop
         cx.spawn(async move |this, cx| {
@@ -187,6 +189,7 @@ impl MainApp {
             show_quick_nav: false,
             rss_mb: metrics.total_rss_mb,
             trim_notice: None,
+            update_status: None,
             nav_search_input,
             focus_handle: cx.focus_handle(),
             toasts,
@@ -239,8 +242,9 @@ impl MainApp {
 
     pub fn set_locale(&mut self, locale: Locale, cx: &mut Context<Self>) {
         self.locale = locale;
+        set_current_locale(locale);
         self.terminal.update(cx, |v, cx| {
-            v.set_locale(locale);
+            v.set_locale(locale, cx);
             cx.notify();
         });
         self.plotter.update(cx, |v, cx| {
@@ -913,7 +917,111 @@ impl MainApp {
                                                     .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(mode.description()))
                                             })),
                                     )
-                            }),
+                            })
+                            // 5. About & Update Checker (UpdateManager)
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.background)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(div().text_xs().font_bold().child(loc_text(
+                                                        "关于与版本更新 (v1.3.12 · Native GPUI)",
+                                                        "關於與版本更新 (v1.3.12 · Native GPUI)",
+                                                        "About & Updates (v1.3.12 · Native GPUI)",
+                                                    )))
+                                                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(
+                                                        self.update_status
+                                                            .clone()
+                                                            .unwrap_or_else(|| "GitHub: ZenghuiJIA/ingchips_debug_tools".into()),
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new("settings-check-upd")
+                                                            .xsmall()
+                                                            .primary()
+                                                            .label(loc_text("检查更新", "檢查更新", "Check Updates"))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.update_status = Some("正在检查 GitHub 最新 Release...".into());
+                                                                let backend = this.backend.clone();
+                                                                cx.notify();
+                                                                cx.spawn(async move |view, cx| {
+                                                                    let result: Result<String, String> = cx
+                                                                        .background_executor()
+                                                                        .spawn(async move {
+                                                                            let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+                                                                            let out = std::process::Command::new(curl_bin)
+                                                                                .args([
+                                                                                    "-fsSL",
+                                                                                    "--max-time",
+                                                                                    "5",
+                                                                                    "-H",
+                                                                                    "User-Agent: ai-hil-debugger",
+                                                                                    "https://api.github.com/repos/ZenghuiJIA/ingchips_debug_tools/releases/latest",
+                                                                                ])
+                                                                                .output();
+                                                                            match out {
+                                                                                Ok(o) if o.status.success() => {
+                                                                                    let body = String::from_utf8_lossy(&o.stdout);
+                                                                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                                                                                        if let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) {
+                                                                                            if tag == "v1.3.12" || tag == "1.3.12" {
+                                                                                                return Ok(format!("当前已是最新版本 ({})", tag));
+                                                                                            } else {
+                                                                                                return Ok(format!("发现新版本: {} (当前 v1.3.12)", tag));
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                    Ok("当前版本 v1.3.12 (未发布更新标签)".into())
+                                                                                }
+                                                                                _ => Err("无法连接 GitHub API，请检查网络或手动访问仓库 Release".into()),
+                                                                            }
+                                                                        })
+                                                                        .await;
+                                                                    let _ = view.update(cx, |app, cx| {
+                                                                        match result {
+                                                                            Ok(msg) => {
+                                                                                app.update_status = Some(msg.clone());
+                                                                                backend.notify_success(msg);
+                                                                            }
+                                                                            Err(err) => {
+                                                                                app.update_status = Some(err.clone());
+                                                                                backend.notify_warn(err);
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                })
+                                                                .detach();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("settings-copy-repo")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(loc_text("复制仓库", "複製倉庫", "Copy URL"))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                                    "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases".into(),
+                                                                ));
+                                                                this.backend.notify_info("已复制 GitHub Release 地址");
+                                                            })),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
                     )
                     // Modal Footer
                     .child(

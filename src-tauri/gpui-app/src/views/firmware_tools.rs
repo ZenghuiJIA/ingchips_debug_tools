@@ -1,3 +1,4 @@
+use crate::i18n::loc_text;
 use gpui::{div, prelude::*, px, rgb, Context, Entity, Hsla, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -9,22 +10,101 @@ use gpui_component::{
 use hil_desktop_core::DesktopBackend;
 use serde_json::json;
 
-// 1. BLE RF / HCI Console
+// 1. BLE RF / HCI Console (Serial Binding + TX Power/Length/Payload + Real HCI H4 + PCAP Export)
+const BLE_PAYLOADS: [(&str, u8); 6] = [
+    ("PRBS9", 0x00),
+    ("11110000", 0x01),
+    ("10101010", 0x02),
+    ("PRBS15", 0x03),
+    ("All 1s", 0x04),
+    ("All 0s", 0x05),
+];
+const BLE_LENGTHS: [u8; 4] = [37, 64, 128, 255];
+const BLE_TX_POWERS: [i8; 5] = [-20, -8, 0, 4, 8];
+
 pub struct BleRfHciConsoleView {
-    _backend: DesktopBackend,
+    backend: DesktopBackend,
+    ports: Vec<String>,
+    selected_port_idx: usize,
     channel: u8,
     phy_idx: usize,
+    payload_idx: usize,
+    len_idx: usize,
+    tx_power_idx: usize,
+    hci_frames: Vec<Vec<u8>>,
     logs: Vec<String>,
 }
 
 impl BleRfHciConsoleView {
     pub fn new(backend: DesktopBackend) -> Self {
+        let ports: Vec<String> = backend
+            .serial
+            .list_ports()
+            .into_iter()
+            .map(|p| p.port_name)
+            .collect();
         Self {
-            _backend: backend,
+            backend,
+            ports,
+            selected_port_idx: 0,
             channel: 19,
             phy_idx: 0,
-            logs: vec!["[HCI] BLE RF DTM & HCI 控制台就绪 — 支持 LE Transmitter/Receiver Test 与 2M/Coded PHY".into()],
+            payload_idx: 0,
+            len_idx: 0,
+            tx_power_idx: 2, // 0 dBm
+            hci_frames: Vec::new(),
+            logs: vec!["[HCI] BLE RF DTM & HCI 控制台就绪 — 支持绑定串口直接下发 H4 指令与导出 Wireshark PCAP".into()],
         }
+    }
+
+    fn send_hci_frame(&mut self, label: &str, h4_bytes: Vec<u8>) {
+        let hex_str: String = h4_bytes
+            .iter()
+            .map(|b| format!("{:02X}", b))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.hci_frames.push(h4_bytes.clone());
+
+        if let Some(port) = self.ports.get(self.selected_port_idx).cloned() {
+            match self.backend.serial.send(&port, &h4_bytes) {
+                Ok(n) => {
+                    self.logs.push(format!("[TX → {} ({}B)] {} | H4: {}", port, n, label, hex_str));
+                }
+                Err(_) => {
+                    self.logs.push(format!("[SIM {} 未打开] {} | H4: {}", port, label, hex_str));
+                }
+            }
+        } else {
+            self.logs.push(format!("[SIM 无串口] {} | H4: {}", label, hex_str));
+        }
+    }
+
+    fn build_pcap_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + frames.len() * 32);
+        // Standard PCAP Global Header (Little Endian, LinkType 201 = BLUETOOTH_HCI_H4_WITH_PHDR)
+        out.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes()); // version major
+        out.extend_from_slice(&4u16.to_le_bytes()); // version minor
+        out.extend_from_slice(&0i32.to_le_bytes()); // thiszone
+        out.extend_from_slice(&0u32.to_le_bytes()); // sigfigs
+        out.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
+        out.extend_from_slice(&201u32.to_le_bytes()); // network: DLT_BLUETOOTH_HCI_H4_WITH_PHDR
+
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(0);
+        for (i, frame) in frames.iter().enumerate() {
+            let incl_len = (4 + frame.len()) as u32;
+            out.extend_from_slice(&now_sec.to_le_bytes());
+            out.extend_from_slice(&((i as u32) * 1000).to_le_bytes());
+            out.extend_from_slice(&incl_len.to_le_bytes());
+            out.extend_from_slice(&incl_len.to_le_bytes());
+            // 4-byte direction pseudo-header (0x00000000 = Host -> Controller)
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(frame);
+        }
+        out
     }
 }
 
@@ -32,8 +112,18 @@ impl Render for BleRfHciConsoleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let blue: Hsla = rgb(0x3b82f6).into();
-        let phys = ["LE 1M", "LE 2M", "LE Coded S=8", "LE Coded S=2"];
+        let phys = [("LE 1M", 1u8), ("LE 2M", 2u8), ("LE Coded S=8", 3u8), ("LE Coded S=2", 4u8)];
+        let (phy_name, phy_code) = phys[self.phy_idx % phys.len()];
+        let (payload_name, payload_code) = BLE_PAYLOADS[self.payload_idx % BLE_PAYLOADS.len()];
+        let pkt_len = BLE_LENGTHS[self.len_idx % BLE_LENGTHS.len()];
+        let tx_dbm = BLE_TX_POWERS[self.tx_power_idx % BLE_TX_POWERS.len()];
         let freq_mhz = 2402 + (self.channel as u16) * 2;
+        let active_port = self
+            .ports
+            .get(self.selected_port_idx)
+            .cloned()
+            .unwrap_or_else(|| "无串口".into());
+
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -62,16 +152,117 @@ impl Render for BleRfHciConsoleView {
                             )
                             .child(
                                 v_flex()
-                                    .child(div().text_sm().font_bold().child("BLE RF 射频定频 & HCI 控制台"))
-                                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("DTM 发射/接收测试 · 频道 0–39 (2402–2480 MHz)")),
+                                    .child(div().text_sm().font_bold().child(loc_text(
+                                        "BLE RF 射频定频 & HCI 控制台",
+                                        "BLE RF 射頻定頻 & HCI 控制台",
+                                        "BLE RF DTM & HCI Console",
+                                    )))
+                                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("绑定 HCI 串口直发 H4 指令 · 支持 DTM TX/RX、功率/包长/Payload 配置与 PCAP 导出")),
                             ),
                     )
-                    .child(Tag::info().small().child(format!("CH {} ({} MHz) · {}", self.channel, freq_mhz, phys[self.phy_idx]))),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(Tag::info().small().child(format!(
+                                "CH {} ({} MHz) · {} · {:+} dBm",
+                                self.channel, freq_mhz, phy_name, tx_dbm
+                            )))
+                            .child(
+                                Button::new("ble-export-pcap")
+                                    .small()
+                                    .label(format!("导出 PCAP ({})", self.hci_frames.len()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.hci_frames.is_empty() {
+                                            this.backend.notify_warn("当前暂无 HCI 帧可导出，请先发送测试指令");
+                                            return;
+                                        }
+                                        let pcap = BleRfHciConsoleView::build_pcap_bytes(&this.hci_frames);
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |_, cx| {
+                                            let saved = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let p = rfd::FileDialog::new()
+                                                        .add_filter("Wireshark PCAP", &["pcap"])
+                                                        .set_file_name("ble_hci_capture.pcap")
+                                                        .save_file()?;
+                                                    Some((p.clone(), std::fs::write(&p, pcap)))
+                                                })
+                                                .await;
+                                            if let Some((p, res)) = saved {
+                                                match res {
+                                                    Ok(()) => backend.notify_success(format!("HCI PCAP 已导出至 {}", p.display())),
+                                                    Err(e) => backend.notify_error(format!("导出失败: {}", e)),
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    ),
             )
+            // Row 1: Port binding & RF Parameters
             .child(
                 h_flex()
                     .gap_2()
-                    .p_3()
+                    .p_2p5()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        Button::new("ble-port-cycle")
+                            .xsmall()
+                            .label(format!("HCI 串口: {}", active_port))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.ports.is_empty() {
+                                    this.selected_port_idx = (this.selected_port_idx + 1) % this.ports.len();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ble-port-refresh")
+                            .xsmall()
+                            .ghost()
+                            .label("刷新串口")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ports = this
+                                    .backend
+                                    .serial
+                                    .list_ports()
+                                    .into_iter()
+                                    .map(|p| p.port_name)
+                                    .collect();
+                                if this.selected_port_idx >= this.ports.len() {
+                                    this.selected_port_idx = 0;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(Button::new("ble-phy").xsmall().label(format!("PHY: {}", phy_name)).on_click(cx.listener(|this, _, _, cx| {
+                        this.phy_idx = (this.phy_idx + 1) % 4;
+                        cx.notify();
+                    })))
+                    .child(Button::new("ble-payload").xsmall().label(format!("Payload: {}", payload_name)).on_click(cx.listener(|this, _, _, cx| {
+                        this.payload_idx = (this.payload_idx + 1) % BLE_PAYLOADS.len();
+                        cx.notify();
+                    })))
+                    .child(Button::new("ble-len").xsmall().label(format!("包长: {} B", pkt_len)).on_click(cx.listener(|this, _, _, cx| {
+                        this.len_idx = (this.len_idx + 1) % BLE_LENGTHS.len();
+                        cx.notify();
+                    })))
+                    .child(Button::new("ble-pwr").xsmall().label(format!("功率: {:+} dBm", tx_dbm)).on_click(cx.listener(|this, _, _, cx| {
+                        this.tx_power_idx = (this.tx_power_idx + 1) % BLE_TX_POWERS.len();
+                        cx.notify();
+                    }))),
+            )
+            // Row 2: Channel & DTM Action triggers
+            .child(
+                h_flex()
+                    .gap_2()
+                    .p_2p5()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
@@ -96,25 +287,36 @@ impl Render for BleRfHciConsoleView {
                         this.channel = 39;
                         cx.notify();
                     })))
-                    .child(Button::new("ble-phy").small().label(format!("PHY: {}", phys[self.phy_idx])).on_click(cx.listener(|this, _, _, cx| {
-                        this.phy_idx = (this.phy_idx + 1) % 4;
+                    .child(Button::new("ble-reset").small().label("HCI Reset").on_click(cx.listener(|this, _, _, cx| {
+                        this.send_hci_frame("HCI_Reset", vec![0x01, 0x03, 0x0C, 0x00]);
                         cx.notify();
                     })))
-                    .child(Button::new("ble-tx").small().primary().label("启动 DTM TX").on_click(cx.listener(|this, _, _, cx| {
-                        this.logs.push(format!("[TX] HCI_LE_Enhanced_Transmitter_Test ch={} ({} MHz) payload=PRBS9", this.channel, 2402 + (this.channel as u16) * 2));
+                    .child(Button::new("ble-tx").small().primary().label("启动 DTM TX").on_click(cx.listener(move |this, _, _, cx| {
+                        let h4 = vec![0x01, 0x34, 0x20, 0x04, this.channel, pkt_len, payload_code, phy_code];
+                        let label = format!(
+                            "HCI_LE_Enhanced_TX ch={} ({} MHz) len={} payload={} phy={} pwr={:+}dBm",
+                            this.channel, freq_mhz, pkt_len, payload_name, phy_name, tx_dbm
+                        );
+                        this.send_hci_frame(&label, h4);
                         cx.notify();
                     })))
-                    .child(Button::new("ble-rx").small().label("启动 DTM RX").on_click(cx.listener(|this, _, _, cx| {
-                        this.logs.push(format!("[RX] HCI_LE_Enhanced_Receiver_Test ch={} ({} MHz)", this.channel, 2402 + (this.channel as u16) * 2));
+                    .child(Button::new("ble-rx").small().label("启动 DTM RX").on_click(cx.listener(move |this, _, _, cx| {
+                        let h4 = vec![0x01, 0x33, 0x20, 0x03, this.channel, phy_code, 0x00];
+                        let label = format!(
+                            "HCI_LE_Enhanced_RX ch={} ({} MHz) phy={}",
+                            this.channel, freq_mhz, phy_name
+                        );
+                        this.send_hci_frame(&label, h4);
                         cx.notify();
                     })))
                     .child(Button::new("ble-end").small().danger().label("停止测试").on_click(cx.listener(|this, _, _, cx| {
-                        this.logs.push("[TX] HCI_LE_Test_End -> Packet Count = 0".into());
+                        this.send_hci_frame("HCI_LE_Test_End", vec![0x01, 0x1F, 0x20, 0x00]);
                         cx.notify();
                     })))
                     .child(div().flex_1())
                     .child(Button::new("ble-clr").xsmall().ghost().label("清空").on_click(cx.listener(|this, _, _, cx| {
                         this.logs.clear();
+                        this.hci_frames.clear();
                         cx.notify();
                     }))),
             )
@@ -203,7 +405,11 @@ impl Render for PyocdFlasherView {
                             )
                             .child(
                                 v_flex()
-                                    .child(div().text_sm().font_bold().child("SWD 固件烧录器 (DAPLink & J-Link)"))
+                                    .child(div().text_sm().font_bold().child(loc_text(
+                                        "SWD 固件烧录器 (DAPLink & J-Link)",
+                                        "SWD 韌體燒錄器 (DAPLink & J-Link)",
+                                        "SWD Firmware Flasher (DAPLink & J-Link)",
+                                    )))
                                     .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("PyOCD / CMSIS-Pack 一键烧录、校验与 Reset & Halt")),
                             ),
                     )
@@ -778,7 +984,11 @@ impl Render for FirmwareResourceAnalyzerView {
                             )
                             .child(
                                 v_flex()
-                                    .child(div().text_sm().font_bold().child("固件 Flash / RAM 静态资源分析器"))
+                                    .child(div().text_sm().font_bold().child(loc_text(
+                                        "固件 Flash / RAM 静态资源分析器",
+                                        "韌體 Flash / RAM 靜態資源分析器",
+                                        "Firmware Flash / RAM Resource Analyzer",
+                                    )))
                                     .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(
                                         self.loaded_file
                                             .clone()
