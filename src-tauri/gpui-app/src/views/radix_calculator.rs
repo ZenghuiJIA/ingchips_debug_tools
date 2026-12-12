@@ -333,6 +333,8 @@ fn radix_card(
     let copy_val = val.clone();
     v_flex()
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .p_3()
         .gap_1()
         .rounded_lg()

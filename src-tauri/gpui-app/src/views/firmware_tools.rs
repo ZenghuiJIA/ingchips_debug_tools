@@ -1153,6 +1153,8 @@ fn usage_bar_card(
 ) -> impl IntoElement {
     v_flex()
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .p_3()
         .gap_2()
         .rounded_xl()

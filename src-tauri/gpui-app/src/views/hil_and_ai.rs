@@ -1004,10 +1004,12 @@ impl Render for AiCopilotView {
                                                 let selected = self.selected_tool_idx == i;
                                                 h_flex()
                                                     .id(("mcp-card", i))
+                                                    .w_full()
                                                     .p_2()
                                                     .justify_between()
                                                     .items_center()
                                                     .rounded_lg()
+                                                    .overflow_hidden()
                                                     .cursor_pointer()
                                                     .border_1()
                                                     .border_color(if selected { fuchsia } else { theme.border })
@@ -1022,9 +1024,12 @@ impl Render for AiCopilotView {
                                                     }))
                                                     .child(
                                                         v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
                                                             .gap_0p5()
-                                                            .child(div().font_family(mono.clone()).text_xs().font_semibold().text_color(fuchsia).child(*tool))
-                                                            .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(*desc)),
+                                                            .child(div().w_full().truncate().font_family(mono.clone()).text_xs().font_semibold().text_color(fuchsia).child(*tool))
+                                                            .child(div().w_full().text_size(px(10.5)).text_color(theme.muted_foreground).child(*desc)),
                                                     )
                                             })),
                                     ),
@@ -1120,6 +1125,9 @@ impl Render for AiCopilotView {
                                                     _ => fuchsia,
                                                 };
                                                 v_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .p_2p5()
                                                     .gap_1()
                                                     .rounded_lg()
@@ -1130,11 +1138,15 @@ impl Render for AiCopilotView {
                                                         h_flex()
                                                             .gap_2()
                                                             .items_center()
-                                                            .child(div().text_size(px(10.)).font_bold().text_color(accent).child(m.role))
-                                                            .child(div().text_xs().font_semibold().child(m.title.clone())),
+                                                            .min_w_0()
+                                                            .child(div().flex_shrink_0().text_size(px(10.)).font_bold().text_color(accent).child(m.role))
+                                                            .child(div().flex_1().min_w_0().truncate().text_xs().font_semibold().child(m.title.clone())),
                                                     )
                                                     .child(
                                                         div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
                                                             .font_family(mono.clone())
                                                             .text_size(px(11.))
                                                             .text_color(theme.foreground)

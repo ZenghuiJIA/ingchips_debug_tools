@@ -1571,8 +1571,10 @@ impl SerialSessionPane {
         let emerald: Hsla = rgb(0x10b981).into();
         let sky: Hsla = rgb(0x38bdf8).into();
         v_flex()
+            .flex_shrink_0()
             .w(px(295.))
             .h_full()
+            .overflow_hidden()
             .border_l_1()
             .border_color(border)
             .bg(card_bg)
@@ -1792,8 +1794,10 @@ impl SerialSessionPane {
         .unwrap_or_else(|e| format!("ERR: {}", e));
         let purple: Hsla = rgb(0xa855f7).into();
         v_flex()
+            .flex_shrink_0()
             .w(px(295.))
             .h_full()
+            .overflow_hidden()
             .border_l_1()
             .border_color(border)
             .bg(card_bg)
@@ -2033,6 +2037,8 @@ impl SerialSessionPane {
                 v_flex()
                     .w(px(280.))
                     .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .border_l_1()
                     .border_color(border)
                     .bg(card_bg)
@@ -2186,6 +2192,8 @@ impl SerialSessionPane {
             RightDrawer::Modbus => v_flex()
                 .w(px(270.))
                 .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
                 .border_l_1()
                 .border_color(border)
                 .bg(card_bg)
@@ -2325,6 +2333,8 @@ impl SerialSessionPane {
                 v_flex()
                     .w(px(280.))
                     .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .border_l_1()
                     .border_color(border)
                     .bg(card_bg)
@@ -2622,6 +2632,8 @@ impl Render for SerialSessionPane {
 
         v_flex()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .bg(bg)
             // Row 1: Connection, Pins & Drawers Toolbar
             .child(

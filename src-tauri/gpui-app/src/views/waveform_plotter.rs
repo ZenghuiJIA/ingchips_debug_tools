@@ -917,6 +917,8 @@ fn kpi_card(
 ) -> impl IntoElement {
     v_flex()
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .px_3()
         .py_2()
         .gap_0p5()
@@ -924,6 +926,6 @@ fn kpi_card(
         .border_1()
         .border_color(border)
         .bg(card_bg)
-        .child(div().text_size(px(10.5)).text_color(muted_fg).child(title))
-        .child(div().text_sm().font_bold().text_color(accent).child(val))
+        .child(div().w_full().truncate().text_size(px(10.5)).text_color(muted_fg).child(title))
+        .child(div().w_full().truncate().text_sm().font_bold().text_color(accent).child(val))
 }

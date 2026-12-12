@@ -945,9 +945,11 @@ impl MainApp {
                                                     .child(
                                                         v_flex()
                                                             .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
                                                             .gap_1()
-                                                            .child(div().text_xs().font_bold().text_color(if active { emerald } else { theme.foreground }).child(mode.label()))
-                                                            .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(mode.description())),
+                                                            .child(div().w_full().text_xs().font_bold().text_color(if active { emerald } else { theme.foreground }).child(mode.label()))
+                                                            .child(div().w_full().text_size(px(11.)).text_color(theme.muted_foreground).child(mode.description())),
                                                     )
                                                     .child(
                                                         div()
@@ -981,13 +983,16 @@ impl MainApp {
                                             .items_center()
                                             .child(
                                                 v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
                                                     .gap_0p5()
-                                                    .child(div().text_xs().font_bold().child(loc_text(
+                                                    .child(div().w_full().text_xs().font_bold().child(loc_text(
                                                         "关于与版本更新 (v1.3.12 · Native GPUI)",
                                                         "關於與版本更新 (v1.3.12 · Native GPUI)",
                                                         "About & Updates (v1.3.12 · Native GPUI)",
                                                     )))
-                                                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(
+                                                    .child(div().w_full().truncate().text_size(px(10.5)).text_color(theme.muted_foreground).child(
                                                         self.update_status
                                                             .clone()
                                                             .unwrap_or_else(|| "GitHub: ZenghuiJIA/ingchips_debug_tools".into()),
@@ -1155,8 +1160,9 @@ impl MainApp {
             )
             .child(
                 v_flex()
-                    .w(px(780.))
-                    .max_h(px(620.))
+                    .w(px(840.))
+                    .max_w(relative(0.92))
+                    .max_h(relative(0.88))
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
@@ -1239,11 +1245,12 @@ impl MainApp {
                                                             let accent = tab.accent_color();
                                                             h_flex()
                                                                 .id(("qnav-card", tab.index()))
-                                                                .w(px(238.))
+                                                                .w(px(256.))
                                                                 .p_2p5()
                                                                 .gap_2p5()
                                                                 .items_start()
                                                                 .rounded_lg()
+                                                                .overflow_hidden()
                                                                 .cursor_pointer()
                                                                 .border_1()
                                                                 .border_color(if active { cyan } else { theme.border })
@@ -1254,6 +1261,7 @@ impl MainApp {
                                                                 }))
                                                                 .child(
                                                                     div()
+                                                                        .flex_shrink_0()
                                                                         .p_1p5()
                                                                         .rounded_md()
                                                                         .bg(theme.secondary)
@@ -1264,13 +1272,22 @@ impl MainApp {
                                                                 .child(
                                                                     v_flex()
                                                                         .flex_1()
+                                                                        .min_w_0()
+                                                                        .overflow_hidden()
                                                                         .gap_1()
                                                                         .child(
                                                                             h_flex()
+                                                                                .w_full()
+                                                                                .min_w_0()
                                                                                 .justify_between()
                                                                                 .items_center()
+                                                                                .gap_1()
                                                                                 .child(
                                                                                     div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .overflow_hidden()
+                                                                                        .truncate()
                                                                                         .text_xs()
                                                                                         .font_bold()
                                                                                         .text_color(if active { cyan } else { theme.foreground })
@@ -1279,6 +1296,7 @@ impl MainApp {
                                                                                 .when(active, |this| {
                                                                                     this.child(
                                                                                         div()
+                                                                                            .flex_shrink_0()
                                                                                             .px_1()
                                                                                             .rounded_sm()
                                                                                             .bg(cyan.opacity(0.18))
@@ -1290,6 +1308,9 @@ impl MainApp {
                                                                         )
                                                                         .child(
                                                                             div()
+                                                                                .w_full()
+                                                                                .min_w_0()
+                                                                                .overflow_hidden()
                                                                                 .text_size(px(10.5))
                                                                                 .text_color(theme.muted_foreground)
                                                                                 .child(tr(self.locale, tab.desc_key())),
@@ -1362,11 +1383,12 @@ impl MainApp {
                     .gap_2()
                     .items_center()
                     .rounded_lg()
+                    .overflow_hidden()
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(accent.opacity(0.6))
-                    .child(Icon::new(icon).small().text_color(accent))
-                    .child(div().flex_1().text_xs().text_color(theme.foreground).child(item.message))
+                    .child(div().flex_shrink_0().child(Icon::new(icon).small().text_color(accent)))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_xs().text_color(theme.foreground).child(item.message))
                     .child(
                         Button::new(("toast-x", tid as usize))
                             .xsmall()

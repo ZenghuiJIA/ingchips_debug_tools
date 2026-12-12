@@ -53,9 +53,12 @@ fn section_header(
         )
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .gap_0p5()
-                .child(div().text_sm().font_bold().child(translate_swd_title(title)))
-                .child(div().text_size(px(11.)).text_color(muted).child(subtitle)),
+                .child(div().w_full().truncate().text_sm().font_bold().child(translate_swd_title(title)))
+                .child(div().w_full().truncate().text_size(px(11.)).text_color(muted).child(subtitle)),
         )
         .bg(card_bg)
         .border_color(border)
