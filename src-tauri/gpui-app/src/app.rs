@@ -18,7 +18,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
     AppConfig, BackendEvent, DebugBackendMode, DesktopBackend, ToastLevel, WorkspaceProfile,
@@ -47,9 +47,12 @@ pub struct MainApp {
     settings_h: f32,
     is_resizing_settings: bool,
     saved_win_size: (f32, f32),
+    pending_win_size: Option<(f32, f32, Instant)>,
+    last_exclusive_op: Option<String>,
     pub rss_mb: f64,
     pub trim_notice: Option<String>,
     update_status: Option<String>,
+    update_checking: bool,
     nav_search_input: Entity<InputState>,
     focus_handle: FocusHandle,
     toasts: Arc<Mutex<Vec<ToastItem>>>,
@@ -73,6 +76,20 @@ pub struct MainApp {
     pub sequencer: Entity<HilTestSequencerView>,
     pub calculator: Entity<RadixCalculatorView>,
     pub ai: Entity<AiCopilotView>,
+}
+
+impl Drop for MainApp {
+    fn drop(&mut self) {
+        self.backend.events.unsubscribe(self._toast_sub_id);
+        if let Some((vw, vh, _)) = self.pending_win_size.take() {
+            if vw >= 960.0 && vh >= 640.0 {
+                let _ = AppConfig::update(|cfg| {
+                    cfg.window_width = vw;
+                    cfg.window_height = vh;
+                });
+            }
+        }
+    }
 }
 
 impl Focusable for MainApp {
@@ -137,9 +154,9 @@ impl MainApp {
 
         let terminal = cx.new(|cx| SerialTerminalView::new(backend.clone(), locale, window, cx));
         let plotter = cx.new(|cx| WaveformPlotterView::new(backend.clone(), locale, window, cx));
-        let ble_rf = cx.new(|_| BleRfHciConsoleView::new(backend.clone()));
+        let ble_rf = cx.new(|cx| BleRfHciConsoleView::new(backend.clone(), cx));
         let flasher = cx.new(|cx| PyocdFlasherView::new(backend.clone(), window, cx));
-        let merger = cx.new(|_| FirmwareMergerView::new(backend.clone()));
+        let merger = cx.new(|cx| FirmwareMergerView::new(backend.clone(), window, cx));
         let analyzer = cx.new(|_| FirmwareResourceAnalyzerView::new(backend.clone()));
         let svd = cx.new(|cx| SvdRegisterInspectorView::new(backend.clone(), window, cx));
         let rtos = cx.new(|_| RTOSTracerView::new(backend.clone()));
@@ -167,6 +184,23 @@ impl MainApp {
                             if list.len() != before {
                                 changed = true;
                             }
+                        }
+                        // Debounced window-size persistence on background thread (never in render)
+                        if let Some((vw, vh, ts)) = app.pending_win_size {
+                            if ts.elapsed() >= Duration::from_secs(1) {
+                                app.pending_win_size = None;
+                                std::thread::spawn(move || {
+                                    let _ = AppConfig::update(|cfg| {
+                                        cfg.window_width = vw;
+                                        cfg.window_height = vh;
+                                    });
+                                });
+                            }
+                        }
+                        let cur_exclusive = app.backend.debug_probe.active_exclusive_operation();
+                        if cur_exclusive != app.last_exclusive_op {
+                            app.last_exclusive_op = cur_exclusive;
+                            changed = true;
                         }
                         // Refresh RAM every ~5s (42 * 120ms)
                         if ticks % 42 == 0 {
@@ -198,9 +232,12 @@ impl MainApp {
             settings_h: 640.0,
             is_resizing_settings: false,
             saved_win_size: (cfg.window_width, cfg.window_height),
+            pending_win_size: None,
+            last_exclusive_op: None,
             rss_mb: metrics.total_rss_mb,
             trim_notice: None,
             update_status: None,
+            update_checking: false,
             nav_search_input,
             focus_handle: cx.focus_handle(),
             toasts,
@@ -229,17 +266,39 @@ impl MainApp {
         if cfg!(test) {
             return;
         }
-        let mut cfg = AppConfig::load();
-        cfg.theme_id = self.theme_preset.as_id().into();
-        cfg.locale_id = self.locale.as_id().into();
-        cfg.font_size_px = self.font_size_px;
-        cfg.debug_backend = self.backend.debug_probe.mode();
-        let _ = cfg.save();
+        let theme_id = self.theme_preset.as_id().to_string();
+        let locale_id = self.locale.as_id().to_string();
+        let font_size_px = self.font_size_px;
+        let debug_backend = self.backend.debug_probe.mode();
+        let (win_w, win_h) = self.saved_win_size;
+        std::thread::spawn(move || {
+            let _ = AppConfig::update(|cfg| {
+                cfg.theme_id = theme_id;
+                cfg.locale_id = locale_id;
+                cfg.font_size_px = font_size_px;
+                cfg.debug_backend = debug_backend;
+                if win_w >= 960.0 && win_h >= 640.0 {
+                    cfg.window_width = win_w;
+                    cfg.window_height = win_h;
+                }
+            });
+        });
+    }
+
+    fn reload_views_from_config(&mut self, cfg: &AppConfig, cx: &mut Context<Self>) {
+        self.terminal.update(cx, |v, cx| v.reload_from_config(cfg, cx));
+        self.flasher.update(cx, |v, cx| v.reload_from_config(cfg, cx));
+        self.memory.update(cx, |v, cx| v.reload_from_config(cfg, cx));
+        cx.notify();
     }
 
     pub fn select_tab(&mut self, tab: AppTab, cx: &mut Context<Self>) {
         self.current_tab = tab;
         self.show_quick_nav = false;
+        self.plotter.update(cx, |p, cx| {
+            p.set_visible(tab == AppTab::Plotter);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -261,6 +320,19 @@ impl MainApp {
             v.set_locale(locale);
             cx.notify();
         });
+        self.ble_rf.update(cx, |_, cx| cx.notify());
+        self.flasher.update(cx, |_, cx| cx.notify());
+        self.merger.update(cx, |_, cx| cx.notify());
+        self.analyzer.update(cx, |_, cx| cx.notify());
+        self.svd.update(cx, |_, cx| cx.notify());
+        self.rtos.update(cx, |_, cx| cx.notify());
+        self.lcd.update(cx, |_, cx| cx.notify());
+        self.hardfault.update(cx, |_, cx| cx.notify());
+        self.memory.update(cx, |_, cx| cx.notify());
+        self.profiler.update(cx, |_, cx| cx.notify());
+        self.sequencer.update(cx, |_, cx| cx.notify());
+        self.calculator.update(cx, |_, cx| cx.notify());
+        self.ai.update(cx, |_, cx| cx.notify());
         self.persist_config();
         cx.notify();
     }
@@ -295,6 +367,10 @@ impl MainApp {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         if ctrl && ks.key.eq_ignore_ascii_case("k") {
             self.open_quick_nav(window, cx);
+        } else if ctrl && ks.key == "," {
+            self.show_settings = !self.show_settings;
+            self.show_quick_nav = false;
+            cx.notify();
         } else if ctrl && ks.key.eq_ignore_ascii_case("f") && self.current_tab == AppTab::Terminal {
             self.terminal.update(cx, |v, cx| v.focus_active_search(window, cx));
         } else if ctrl && ks.key.len() == 1 {
@@ -316,7 +392,11 @@ impl MainApp {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let active_count = self.backend.serial.active_ports().len();
+        let active_count = self
+            .terminal
+            .read(cx)
+            .active_connection_count()
+            .max(self.backend.serial.active_ports().len() + self.backend.network.active_count());
         let under_budget = self.rss_mb < 100.0;
         let emerald: Hsla = rgb(0x10b981).into();
         let amber: Hsla = rgb(0xf59e0b).into();
@@ -414,7 +494,28 @@ impl MainApp {
                             .when_some(self.trim_notice.clone(), |this, note| {
                                 this.child(div().text_size(px(10.)).text_color(cyan).child(format!("({})", note)))
                             }),
-                    ),
+                    )
+                    .when_some(self.backend.debug_probe.active_exclusive_operation(), |this, op| {
+                        this.child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_1()
+                                .items_center()
+                                .rounded_md()
+                                .bg(amber.opacity(0.14))
+                                .border_1()
+                                .border_color(amber.opacity(0.45))
+                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(amber))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(amber)
+                                        .child(format!("SWD 独占: {}", op)),
+                                ),
+                        )
+                    }),
             )
             // Right: Active Connections + Theme + Locale + Settings
             .child(
@@ -579,6 +680,16 @@ impl MainApp {
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let os_arch = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        let bridge_label = match self.backend.bridge.listen_port() {
+            Some(p) => format!(
+                "MCP Bridge :{} ({})",
+                p,
+                if self.backend.bridge.is_mcp_shared() { "共享" } else { "独占锁定" }
+            ),
+            None => "MCP Bridge 未启动".into(),
+        };
+        let active_serials = self.backend.serial.active_ports().len();
+        let active_net = self.backend.network.active_count();
         h_flex()
             .w_full()
             .px_4()
@@ -596,11 +707,19 @@ impl MainApp {
                     .items_center()
                     .child(os_arch)
                     .child("•")
-                    .child("AI-HIL v1.4.0 (GPUI)")
+                    .child(concat!("AI-HIL v", env!("CARGO_PKG_VERSION"), " (GPUI)"))
                     .child("•")
                     .child(format!("SWD: {}", self.backend.debug_probe.mode().short_badge()))
                     .child("•")
-                    .child("MCP stdio RPC 2.0"),
+                    .child(format!("串口: {} · 网络: {}", active_serials, active_net))
+                    .child("•")
+                    .child(bridge_label),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.muted_foreground)
+                    .child("Ctrl+K 导航 · Ctrl+, 设置 · Ctrl+1~9 切页"),
             )
     }
 
@@ -993,10 +1112,10 @@ impl MainApp {
                                                     .min_w_0()
                                                     .overflow_hidden()
                                                     .gap_0p5()
-                                                    .child(div().w_full().text_xs().font_bold().child(loc_text(
-                                                        "关于与版本更新 (v1.4.0 · Native GPUI)",
-                                                        "關於與版本更新 (v1.4.0 · Native GPUI)",
-                                                        "About & Updates (v1.4.0 · Native GPUI)",
+                                                    .child(div().w_full().text_xs().font_bold().child(format!(
+                                                        "{} (v{} · Native GPUI)",
+                                                        loc_text("关于与版本更新", "關於與版本更新", "About & Updates"),
+                                                        env!("CARGO_PKG_VERSION")
                                                     )))
                                                     .child(div().w_full().truncate().text_size(px(10.5)).text_color(theme.muted_foreground).child(
                                                         self.update_status
@@ -1011,8 +1130,17 @@ impl MainApp {
                                                         Button::new("settings-check-upd")
                                                             .xsmall()
                                                             .primary()
-                                                            .label(loc_text("检查更新", "檢查更新", "Check Updates"))
+                                                            .disabled(self.update_checking)
+                                                            .label(if self.update_checking {
+                                                                loc_text("检查中...", "檢查中...", "Checking...")
+                                                            } else {
+                                                                loc_text("检查更新", "檢查更新", "Check Updates")
+                                                            })
                                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                                if this.update_checking {
+                                                                    return;
+                                                                }
+                                                                this.update_checking = true;
                                                                 this.update_status = Some("正在检查 GitHub 最新 Release...".into());
                                                                 let backend = this.backend.clone();
                                                                 cx.notify();
@@ -1021,35 +1149,54 @@ impl MainApp {
                                                                         .background_executor()
                                                                         .spawn(async move {
                                                                             let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-                                                                            let out = std::process::Command::new(curl_bin)
-                                                                                .args([
-                                                                                    "-fsSL",
-                                                                                    "--max-time",
-                                                                                    "5",
-                                                                                    "-H",
-                                                                                    "User-Agent: ai-hil-debugger",
-                                                                                    "https://api.github.com/repos/ZenghuiJIA/ingchips_debug_tools/releases/latest",
-                                                                                ])
-                                                                                .output();
+                                                                            let mut cmd = std::process::Command::new(curl_bin);
+                                                                            cmd.args([
+                                                                                "-fsSL",
+                                                                                "--max-time",
+                                                                                "5",
+                                                                                "-H",
+                                                                                "User-Agent: ai-hil-debugger",
+                                                                                "https://api.github.com/repos/ZenghuiJIA/ingchips_debug_tools/releases/latest",
+                                                                            ]);
+                                                                            #[cfg(windows)]
+                                                                            {
+                                                                                use std::os::windows::process::CommandExt;
+                                                                                cmd.creation_flags(0x0800_0000);
+                                                                            }
+                                                                            let out = cmd.output();
+                                                                            let current_ver = env!("CARGO_PKG_VERSION");
                                                                             match out {
                                                                                 Ok(o) if o.status.success() => {
                                                                                     let body = String::from_utf8_lossy(&o.stdout);
                                                                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
                                                                                         if let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) {
-                                                                                            if tag == "v1.4.0" || tag == "1.4.0" {
-                                                                                                return Ok(format!("当前已是最新版本 ({})", tag));
-                                                                                            } else {
-                                                                                                return Ok(format!("发现新版本: {} (当前 v1.4.0)", tag));
+                                                                                            match (parse_semver_tuple(tag), parse_semver_tuple(current_ver)) {
+                                                                                                (Some(remote), Some(local)) if remote > local => {
+                                                                                                    return Ok(format!("发现新版本: {} (当前 v{})", tag, current_ver));
+                                                                                                }
+                                                                                                (Some(remote), Some(local)) if remote == local => {
+                                                                                                    return Ok(format!("当前已是最新版本 ({})", tag));
+                                                                                                }
+                                                                                                (Some(remote), Some(local)) if remote < local => {
+                                                                                                    return Ok(format!("当前版本 v{} 已领先于远端发布 ({})", current_ver, tag));
+                                                                                                }
+                                                                                                _ => {
+                                                                                                    if tag.trim_start_matches('v') == current_ver {
+                                                                                                        return Ok(format!("当前已是最新版本 ({})", tag));
+                                                                                                    }
+                                                                                                    return Ok(format!("远端发布版本: {} (当前 v{})", tag, current_ver));
+                                                                                                }
                                                                                             }
                                                                                         }
                                                                                     }
-                                                                                    Ok("当前版本 v1.4.0 (未发布更新标签)".into())
+                                                                                    Ok(format!("当前版本 v{} (未发布更新标签)", current_ver))
                                                                                 }
                                                                                 _ => Err("无法连接 GitHub API，请检查网络或手动访问仓库 Release".into()),
                                                                             }
                                                                         })
                                                                         .await;
                                                                     let _ = view.update(cx, |app, cx| {
+                                                                        app.update_checking = false;
                                                                         match result {
                                                                             Ok(msg) => {
                                                                                 app.update_status = Some(msg.clone());
@@ -1066,7 +1213,33 @@ impl MainApp {
                                                                 .detach();
                                                             })),
                                                     )
-                                                     .child(
+                                                    .child(
+                                                        Button::new("settings-open-release")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(loc_text("打开发布页", "開啟發布頁", "Open Releases"))
+                                                            .on_click(cx.listener(|this, _, _, _| {
+                                                                let url = "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases/latest";
+                                                                #[cfg(windows)]
+                                                                {
+                                                                    use std::os::windows::process::CommandExt;
+                                                                    let _ = std::process::Command::new("explorer.exe")
+                                                                        .arg(url)
+                                                                        .creation_flags(0x0800_0000)
+                                                                        .spawn();
+                                                                }
+                                                                #[cfg(target_os = "linux")]
+                                                                {
+                                                                    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+                                                                }
+                                                                #[cfg(target_os = "macos")]
+                                                                {
+                                                                    let _ = std::process::Command::new("open").arg(url).spawn();
+                                                                }
+                                                                this.backend.notify_info("正在浏览器中打开 GitHub Release 页面");
+                                                            })),
+                                                    )
+                                                    .child(
                                                         Button::new("settings-copy-repo")
                                                             .xsmall()
                                                             .ghost()
@@ -1150,7 +1323,7 @@ impl MainApp {
                                                             .label("导入工程")
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 let backend = this.backend.clone();
-                                                                cx.spawn(async move |_view, cx| {
+                                                                cx.spawn(async move |view, cx| {
                                                                     let res = cx
                                                                         .background_executor()
                                                                         .spawn(async move {
@@ -1167,8 +1340,11 @@ impl MainApp {
                                                                                 let mut cfg = AppConfig::load();
                                                                                 prof.apply_to_config(&mut cfg);
                                                                                 let _ = cfg.save();
+                                                                                let _ = view.update(cx, |app, cx| {
+                                                                                    app.reload_views_from_config(&cfg, cx);
+                                                                                });
                                                                                 backend.notify_success(format!(
-                                                                                    "已导入工程 `{}` ({}) — 新建会话与烧录器即刻生效",
+                                                                                    "已导入工程 `{}` ({}) 并热重载至所有页面",
                                                                                     prof.project_name,
                                                                                     p.file_name().and_then(|s| s.to_str()).unwrap_or("profile")
                                                                                 ));
@@ -1202,6 +1378,7 @@ impl MainApp {
                                     .ghost()
                                     .label("恢复默认设置")
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        this.backend.debug_probe.set_mode(DebugBackendMode::PyOcd);
                                         this.set_font_size(13, cx);
                                         this.set_locale(Locale::ZhCn, cx);
                                         this.set_theme(ThemePreset::DarkSlate, window, cx);
@@ -1524,7 +1701,8 @@ impl MainApp {
                         let mut cfg = AppConfig::load();
                         prof.apply_to_config(&mut cfg);
                         let _ = cfg.save();
-                        self.backend.notify_success(format!("已拖放导入工程档案 `{}`", prof.project_name));
+                        self.reload_views_from_config(&cfg, cx);
+                        self.backend.notify_success(format!("已拖放导入并热重载工程档案 `{}`", prof.project_name));
                     }
                     Err(e) => self.backend.notify_error(e),
                 }
@@ -1534,10 +1712,20 @@ impl MainApp {
             } else if ext == "elf" || ext == "axf" || ext == "out" {
                 self.flasher.update(cx, |f, cx| f.load_firmware_path(path_str.clone(), window, cx));
                 self.memory.update(cx, |m, cx| m.load_elf_file_path(path, cx));
+                self.analyzer.update(cx, |a, cx| a.load_file_path(path.to_path_buf(), cx));
                 self.select_tab(AppTab::Memory, cx);
+            } else if ext == "svd" || ext == "pack" {
+                self.svd.update(cx, |s, cx| s.load_svd_path(path.to_path_buf(), cx));
+                self.select_tab(AppTab::Svd, cx);
+            } else if ext == "map" {
+                self.analyzer.update(cx, |a, cx| a.load_file_path(path.to_path_buf(), cx));
+                self.select_tab(AppTab::Analyzer, cx);
+            } else if ext == "yaml" || ext == "yml" {
+                self.sequencer.update(cx, |s, cx| s.load_plan_path(path, cx));
+                self.select_tab(AppTab::Sequencer, cx);
             } else {
                 self.backend.notify_info(format!(
-                    "已拖入文件: {} (支持自动路由 .bin/.hex/.elf/.axf/.hilproj.json)",
+                    "已拖入文件: {} (支持自动路由 .bin/.hex/.elf/.axf/.svd/.pack/.map/.yaml/.hilproj.json)",
                     path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
                 ));
             }
@@ -1558,10 +1746,7 @@ impl Render for MainApp {
                     || (self.saved_win_size.1 - vh).abs() > 24.0)
             {
                 self.saved_win_size = (vw, vh);
-                let mut cfg = AppConfig::load();
-                cfg.window_width = vw;
-                cfg.window_height = vh;
-                let _ = cfg.save();
+                self.pending_win_size = Some((vw, vh, Instant::now()));
             }
         }
         div()
@@ -1581,8 +1766,18 @@ impl Render for MainApp {
                     .child(div().flex_1().w_full().overflow_hidden().child(self.render_active_workspace()))
                     .child(self.render_footer(cx)),
             )
-            .child(self.render_toasts(cx))
             .when(self.show_settings, |this| this.child(self.render_settings_overlay(cx)))
             .when(self.show_quick_nav, |this| this.child(self.render_quick_nav_overlay(cx)))
+            .child(self.render_toasts(cx))
     }
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    Some((major, minor, patch))
 }

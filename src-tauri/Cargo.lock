@@ -73,6 +73,7 @@ dependencies = [
 name = "ai-hil-debugger-gpui"
 version = "1.4.0"
 dependencies = [
+ "encoding_rs",
  "gpui",
  "gpui-component",
  "gpui-component-assets",
@@ -2419,6 +2420,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
 dependencies = [
  "fallible-iterator",
+ "indexmap",
  "stable_deref_trait",
 ]
 
@@ -2992,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "hil-debug-core"
-version = "1.0.0"
+version = "1.4.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3003,7 +3005,9 @@ dependencies = [
 name = "hil-desktop-core"
 version = "1.4.0"
 dependencies = [
+ "addr2line 0.24.2",
  "base64 0.22.1",
+ "gimli 0.31.1",
  "hil-debug-core",
  "hil-runtime",
  "log",
@@ -3015,6 +3019,7 @@ dependencies = [
  "serde_json",
  "serialport",
  "sysinfo 0.33.1",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

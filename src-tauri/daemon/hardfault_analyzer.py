@@ -92,25 +92,47 @@ class HardFaultAnalyzer:
         +0x1C: xPSR
         """
         word_count = 26 if has_fpu else 8
+        read_error = None
         try:
             words = target.read_memory_block32(sp_val, word_count)
         except Exception as e:
             logger.warning(f"Failed to read exception frame at 0x{sp_val:08X}: {e}")
-            words = [0] * word_count
+            read_error = str(e)
+            words = []
 
-        r0 = words[0] if len(words) > 0 else 0
-        r1 = words[1] if len(words) > 1 else 0
-        r2 = words[2] if len(words) > 2 else 0
-        r3 = words[3] if len(words) > 3 else 0
-        r12 = words[4] if len(words) > 4 else 0
-        lr = words[5] if len(words) > 5 else 0
-        pc = words[6] if len(words) > 6 else 0
-        xpsr = words[7] if len(words) > 7 else 0
+        if read_error or len(words) < 8:
+            return {
+                "valid": False,
+                "has_fpu": has_fpu,
+                "read_error": read_error or f"Incomplete exception frame read ({len(words)}/{word_count} words)",
+                "sp_address": f"0x{sp_val:08X}",
+                "stacked_r0": None,
+                "stacked_r1": None,
+                "stacked_r2": None,
+                "stacked_r3": None,
+                "stacked_r12": None,
+                "stacked_lr": None,
+                "stacked_pc": None,
+                "stacked_xpsr": None,
+                "pc_val": None,
+                "lr_val": None,
+            }
+
+        r0 = words[0]
+        r1 = words[1]
+        r2 = words[2]
+        r3 = words[3]
+        r12 = words[4]
+        lr = words[5]
+        pc = words[6]
+        xpsr = words[7]
 
         clean_pc = pc & ~1
         clean_lr = lr & ~1
 
         return {
+            "valid": True,
+            "has_fpu": has_fpu,
             "sp_address": f"0x{sp_val:08X}",
             "stacked_r0": f"0x{r0:08X}",
             "stacked_r1": f"0x{r1:08X}",
@@ -189,6 +211,7 @@ class HardFaultAnalyzer:
                         
                         file_entries = lp.header["file_entry"]
                         dir_entries = lp.header.get("include_directory", [])
+                        dwarf_ver = int(lp.header.get("version", 4) or 4)
 
                         prev_entry = None
                         for entry in lp.get_entries():
@@ -196,14 +219,16 @@ class HardFaultAnalyzer:
                             if state and not state.end_sequence:
                                 if prev_entry:
                                     p_state = prev_entry.state
-                                    f_idx = p_state.file - 1
+                                    f_idx = p_state.file if dwarf_ver >= 5 else (p_state.file - 1)
                                     fname = "unknown"
                                     fdir = ""
                                     if 0 <= f_idx < len(file_entries):
                                         fe = file_entries[f_idx]
                                         fname = fe.name.decode("utf-8", "ignore")
-                                        if fe.dir_index > 0 and (fe.dir_index - 1) < len(dir_entries):
-                                            fdir = dir_entries[fe.dir_index - 1].decode("utf-8", "ignore")
+                                        d_idx = fe.dir_index if dwarf_ver >= 5 else (fe.dir_index - 1)
+                                        if 0 <= d_idx < len(dir_entries):
+                                            d_raw = dir_entries[d_idx]
+                                            fdir = d_raw.decode("utf-8", "ignore") if isinstance(d_raw, (bytes, bytearray)) else str(d_raw)
 
                                     full_path = os.path.normpath(os.path.join(fdir, fname)) if fdir else fname
                                     line_entries.append({
@@ -464,8 +489,8 @@ class HardFaultAnalyzer:
         if is_active_stack and exc_frame.get("lr_val"):
             seen_addrs.add(exc_frame["lr_val"] & ~1)
 
-        # Skip the exception frame words if active stack
-        start_word_idx = 8 if is_active_stack else 0
+        # Skip the hardware exception frame words if active stack (26 words when FPU extended frame is stacked)
+        start_word_idx = (26 if exc_frame.get("has_fpu") else 8) if is_active_stack else 0
         for i in range(start_word_idx, len(stack_words)):
             w = stack_words[i]
             if (w & 1) and is_in_code_range(w):
@@ -530,13 +555,31 @@ class HardFaultAnalyzer:
         msp_val = int(msp_str, 16) if msp_str.startswith("0x") else 0
         psp_val = int(psp_str, 16) if psp_str.startswith("0x") else 0
 
-        # 2. Decode EXC_RETURN
-        exc_return_info = cls.decode_exc_return(lr_val)
-        active_sp_name = exc_return_info["active_sp_name"]
-        active_sp_val = psp_val if exc_return_info["is_psp"] else msp_val
-
-        # 3. Extract hardware exception stack frame
-        exc_frame = cls.extract_exception_frame(target, active_sp_val, has_fpu=exc_return_info["has_fpu_frame"])
+        # 2. Decode EXC_RETURN only when LR actually holds a Cortex-M exception return sentinel
+        is_exc_return = (lr_val & 0xFFFFFF00) == 0xFFFFFF00 or (lr_val & 0xF0000000) == 0xF0000000
+        if is_exc_return:
+            exc_return_info = cls.decode_exc_return(lr_val)
+            active_sp_name = exc_return_info["active_sp_name"]
+            active_sp_val = psp_val if exc_return_info["is_psp"] else msp_val
+            # 3. Extract hardware exception stack frame
+            exc_frame = cls.extract_exception_frame(target, active_sp_val, has_fpu=exc_return_info["has_fpu_frame"])
+        else:
+            exc_return_info = {
+                "raw_hex": f"0x{lr_val:08X}",
+                "is_exc_return": False,
+                "is_psp": False,
+                "active_sp_name": "MSP",
+                "has_fpu_frame": False,
+                "description": "非异常返回魔数（目标当前未处于中断/HardFault 异常上下文，LR 为普通函数返回地址）",
+            }
+            active_sp_name = "MSP"
+            active_sp_val = msp_val
+            exc_frame = {
+                "valid": False,
+                "read_error": "Target is not in exception context (LR is not EXC_RETURN)",
+                "pc_val": None,
+                "lr_val": None,
+            }
 
         # 4. Load AXF context if provided
         axf_ctx = cls.load_axf_context(axf_path) if axf_path else None
@@ -562,10 +605,11 @@ class HardFaultAnalyzer:
             axf_ctx=axf_ctx
         )
 
-        # 6. Disassemble the crash PC instruction
-        crash_pc = exc_frame["pc_val"] if exc_frame["pc_val"] != 0 else pc_val
-        crash_disasm = cls.disassemble_code(target, crash_pc, count_instructions=8, axf_ctx=axf_ctx)
-        crash_loc = cls.resolve_address(crash_pc, axf_ctx)
+        # 6. Disassemble the crash PC instruction (guard against None when exception frame read fails)
+        stacked_pc = exc_frame.get("pc_val") if isinstance(exc_frame, dict) else None
+        crash_pc = stacked_pc if (isinstance(stacked_pc, int) and stacked_pc != 0) else pc_val
+        crash_disasm = cls.disassemble_code(target, crash_pc, count_instructions=8, axf_ctx=axf_ctx) if isinstance(crash_pc, int) else []
+        crash_loc = cls.resolve_address(crash_pc, axf_ctx) if isinstance(crash_pc, int) else {"func_name": "unknown", "offset_str": ""}
 
         # 7. Disassemble current PC in register (often HardFault_Handler loop)
         handler_disasm = cls.disassemble_code(target, pc_val, count_instructions=4, axf_ctx=axf_ctx) if pc_val != crash_pc else []

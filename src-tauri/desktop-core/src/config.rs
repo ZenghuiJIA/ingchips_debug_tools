@@ -1,7 +1,47 @@
 use crate::probe_backend::DebugBackendMode;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn config_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("创建临时文件失败: {}", e))?
+    };
+    #[cfg(not(unix))]
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {}", e))?;
+    f.write_all(data).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    let _ = f.sync_all();
+    drop(f);
+    fs::rename(&tmp, path).or_else(|_| {
+        // Fallback if target is temporarily locked on Windows
+        let res = fs::copy(&tmp, path).map(|_| ());
+        let _ = fs::remove_file(&tmp);
+        res
+    }).map_err(|e| format!("原子替换文件失败: {}", e))
+}
 
 fn default_window_width() -> f32 {
     1440.0
@@ -124,6 +164,20 @@ pub struct PersistedWatchVar {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedCommandGroupItem {
+    pub name: String,
+    pub payload: String,
+    pub mode: String, // "CRLF" | "LF" | "RAW" | "HEX"
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedCommandGroup {
+    pub name: String,
+    pub items: Vec<PersistedCommandGroupItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub theme_id: String,
@@ -149,7 +203,13 @@ pub struct AppConfig {
     #[serde(default = "default_flow_control")]
     pub serial_default_flow_control: String,
     #[serde(default)]
+    pub serial_clear_on_open: bool,
+    #[serde(default)]
+    pub serial_shell_send_mode: bool,
+    #[serde(default)]
     pub cmd_history: Vec<String>,
+    #[serde(default)]
+    pub command_groups: Vec<PersistedCommandGroup>,
     #[serde(default)]
     pub recent_firmware_files: Vec<String>,
     #[serde(default)]
@@ -167,7 +227,16 @@ pub struct AppConfig {
     #[serde(default)]
     pub custom_protocol_fields: Vec<PersistedProtoField>,
     #[serde(default)]
+    pub custom_protocol_rx_decode: bool,
+    #[serde(default)]
     pub live_watch_vars: Vec<PersistedWatchVar>,
+    /// Local-only optional LLM API settings (NEVER exported into shared .hilproj.json)
+    #[serde(default)]
+    pub ai_api_base_url: String,
+    #[serde(default)]
+    pub ai_api_model: String,
+    #[serde(default)]
+    pub ai_api_key: String,
 }
 
 impl Default for AppConfig {
@@ -186,7 +255,10 @@ impl Default for AppConfig {
             serial_default_framing: default_framing(),
             serial_default_data_bits: default_data_bits(),
             serial_default_flow_control: default_flow_control(),
+            serial_clear_on_open: false,
+            serial_shell_send_mode: false,
             cmd_history: Vec::new(),
+            command_groups: Vec::new(),
             recent_firmware_files: Vec::new(),
             custom_widgets: Vec::new(),
             custom_triggers: Vec::new(),
@@ -195,7 +267,11 @@ impl Default for AppConfig {
             custom_protocol_tail: default_proto_tail(),
             custom_protocol_checksum: default_proto_checksum(),
             custom_protocol_fields: Vec::new(),
+            custom_protocol_rx_decode: false,
             live_watch_vars: Vec::new(),
+            ai_api_base_url: String::new(),
+            ai_api_model: String::new(),
+            ai_api_key: String::new(),
         }
     }
 }
@@ -213,6 +289,7 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        let _guard = config_io_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
@@ -223,14 +300,39 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        let _guard = config_io_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = Self::config_path() else {
             return Err("无法定位用户配置目录".into());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
-        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| format!("写入配置文件失败: {}", e))
+        atomic_write_bytes(&path, json.as_bytes())
+    }
+
+    /// Atomic locked read-modify-write helper so concurrent view mutations never clobber each other.
+    pub fn update<F>(mutate: F) -> Result<Self, String>
+    where
+        F: FnOnce(&mut Self),
+    {
+        let _guard = config_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = Self::config_path() else {
+            return Err("无法定位用户配置目录".into());
+        };
+        let mut cfg = match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    // Back up corrupted config.json before resetting so user data is never silently lost
+                    let bak = path.with_extension("json.bak");
+                    let _ = fs::copy(&path, &bak);
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        };
+        mutate(&mut cfg);
+        let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&path, json.as_bytes())?;
+        Ok(cfg)
     }
 
     pub fn push_cmd_history(&mut self, cmd: &str) {
@@ -271,6 +373,8 @@ pub struct WorkspaceProfile {
     #[serde(default)]
     pub cmd_history: Vec<String>,
     #[serde(default)]
+    pub command_groups: Vec<PersistedCommandGroup>,
+    #[serde(default)]
     pub custom_widgets: Vec<PersistedControlWidget>,
     #[serde(default)]
     pub custom_triggers: Vec<PersistedTriggerRule>,
@@ -285,6 +389,8 @@ pub struct WorkspaceProfile {
     #[serde(default)]
     pub custom_protocol_fields: Vec<PersistedProtoField>,
     #[serde(default)]
+    pub custom_protocol_rx_decode: bool,
+    #[serde(default)]
     pub recent_firmware_files: Vec<String>,
     #[serde(default)]
     pub live_watch_vars: Vec<PersistedWatchVar>,
@@ -292,6 +398,22 @@ pub struct WorkspaceProfile {
 
 impl WorkspaceProfile {
     pub fn from_config(cfg: &AppConfig, project_name: impl Into<String>, target_mcu: impl Into<String>) -> Self {
+        // Strip potentially sensitive local command history entries (passwords/tokens/PSKs)
+        // and omit machine-specific local paths from team-shared .hilproj.json files.
+        let safe_history: Vec<String> = cfg
+            .cmd_history
+            .iter()
+            .filter(|cmd| {
+                let low = cmd.to_ascii_lowercase();
+                !(low.contains("pass")
+                    || low.contains("psk")
+                    || low.contains("token")
+                    || low.contains("secret")
+                    || low.contains("apikey")
+                    || low.contains("api_key"))
+            })
+            .cloned()
+            .collect();
         Self {
             schema_version: 1,
             project_name: project_name.into(),
@@ -300,7 +422,8 @@ impl WorkspaceProfile {
             serial_framing: cfg.serial_default_framing.clone(),
             serial_data_bits: cfg.serial_default_data_bits,
             serial_flow_control: cfg.serial_default_flow_control.clone(),
-            cmd_history: cfg.cmd_history.clone(),
+            cmd_history: safe_history,
+            command_groups: cfg.command_groups.clone(),
             custom_widgets: cfg.custom_widgets.clone(),
             custom_triggers: cfg.custom_triggers.clone(),
             highlight_rules: cfg.highlight_rules.clone(),
@@ -308,7 +431,8 @@ impl WorkspaceProfile {
             custom_protocol_tail: cfg.custom_protocol_tail.clone(),
             custom_protocol_checksum: cfg.custom_protocol_checksum.clone(),
             custom_protocol_fields: cfg.custom_protocol_fields.clone(),
-            recent_firmware_files: cfg.recent_firmware_files.clone(),
+            custom_protocol_rx_decode: cfg.custom_protocol_rx_decode,
+            recent_firmware_files: Vec::new(),
             live_watch_vars: cfg.live_watch_vars.clone(),
         }
     }
@@ -319,32 +443,39 @@ impl WorkspaceProfile {
         cfg.serial_default_data_bits = self.serial_data_bits;
         cfg.serial_default_flow_control = self.serial_flow_control.clone();
         cfg.cmd_history = self.cmd_history.clone();
-        if !self.custom_widgets.is_empty() {
-            cfg.custom_widgets = self.custom_widgets.clone();
+        if !self.command_groups.is_empty() {
+            cfg.command_groups = self.command_groups.clone();
         }
+        cfg.custom_widgets = self.custom_widgets.clone();
         cfg.custom_triggers = self.custom_triggers.clone();
-        if !self.highlight_rules.is_empty() {
-            cfg.highlight_rules = self.highlight_rules.clone();
-        }
+        cfg.highlight_rules = self.highlight_rules.clone();
         cfg.custom_protocol_header = self.custom_protocol_header.clone();
         cfg.custom_protocol_tail = self.custom_protocol_tail.clone();
         cfg.custom_protocol_checksum = self.custom_protocol_checksum.clone();
         cfg.custom_protocol_fields = self.custom_protocol_fields.clone();
-        cfg.recent_firmware_files = self.recent_firmware_files.clone();
+        cfg.custom_protocol_rx_decode = self.custom_protocol_rx_decode;
+        if !self.recent_firmware_files.is_empty() {
+            cfg.recent_firmware_files = self.recent_firmware_files.clone();
+        }
         cfg.live_watch_vars = self.live_watch_vars.clone();
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
-        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| format!("保存工程文件失败: {}", e))
+        atomic_write_bytes(path, json.as_bytes())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|e| format!("读取工程文件失败: {}", e))?;
-        serde_json::from_str::<Self>(&raw).map_err(|e| format!("工程文件 JSON 解析失败: {}", e))
+        let profile = serde_json::from_str::<Self>(&raw)
+            .map_err(|e| format!("工程文件 JSON 解析失败: {}", e))?;
+        if profile.schema_version != 1 {
+            return Err(format!(
+                "不支持的工程文件 schema_version={}（当前支持版本: 1）",
+                profile.schema_version
+            ));
+        }
+        Ok(profile)
     }
 }
 

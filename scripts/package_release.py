@@ -103,6 +103,14 @@ def prepare_signing_env(env: dict) -> dict:
 
 
 def package(custom_version: str = None, daemon_source=None):
+    if not (ROOT_DIR / "package.json").exists():
+        print(
+            "[DEPRECATED] scripts/package_release.py is a legacy v1.3 Tauri packager.\n"
+            "In v1.4+ (Native GPUI), use:\n"
+            "  python scripts/package_gpui_release.py v1.4.0 --require-sidecars",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     version = custom_version or get_release_version()
     pkg_name, target_dir, zip_path = get_release_paths(version)
 

@@ -1,17 +1,13 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0\.."
 
 echo ========================================================
-echo     AI-HIL Embedded Debugger (Development Mode)
+echo     AI-HIL Embedded Debugger v1.4+ (Native GPUI Mode)
 echo ========================================================
+echo [INFO] v1.4 migrated from Tauri/Vite to Native Rust GPUI.
+echo [INFO] Launching: cargo run --manifest-path src-tauri/Cargo.toml -p ai-hil-debugger-gpui
 
-if not exist "%~dp0node_modules" (
-    echo [INFO] Installing frontend dependencies...
-    call pnpm install
-)
-
-echo [INFO] Starting Tauri Dev with Vite Hot Reload...
-call pnpm tauri dev
+cargo run --manifest-path src-tauri/Cargo.toml -p ai-hil-debugger-gpui --bin ai-hil-debugger-gpui
 
 pause

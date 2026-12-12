@@ -12,6 +12,7 @@ import tempfile
 import logging
 import gc
 import traceback
+import collections
 from pathlib import Path
 from collections import defaultdict
 from typing import Dict, Any, List, Optional
@@ -161,7 +162,7 @@ _DISCOVERED_PACKS = []
 _PACKS_LOCK = threading.Lock()
 
 def get_primary_packs_dir() -> str:
-    """Returns the primary packs directory alongside the executable or project root."""
+    """Returns a writable primary packs directory (falling back to user data dir on read-only installs)."""
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
         primary = os.path.join(exe_dir, "packs")
@@ -172,9 +173,20 @@ def get_primary_packs_dir() -> str:
     primary = os.path.abspath(primary)
     try:
         os.makedirs(primary, exist_ok=True)
+        if os.access(primary, os.W_OK):
+            return primary
     except Exception:
         pass
-    return primary
+    if os.name == "nt":
+        user_base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        user_base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    fallback = os.path.abspath(os.path.join(user_base, "AI-HIL-Debugger", "packs"))
+    try:
+        os.makedirs(fallback, exist_ok=True)
+    except Exception:
+        pass
+    return fallback
 
 _PACKS_LAST_SCAN: float = 0.0
 _PACKS_SCAN_TTL_SEC: float = 30.0
@@ -197,6 +209,11 @@ def discover_and_load_packs(force: bool = False) -> List[str]:
             exe_dir = os.path.dirname(os.path.abspath(sys.executable))
             candidates.append(os.path.join(exe_dir, "packs"))
             candidates.append(os.path.join(exe_dir, "..", "packs"))
+            candidates.append(os.path.join(exe_dir, "..", "lib", "ai-hil-debugger-gpui", "packs"))
+            candidates.append(os.path.join(exe_dir, "..", "share", "ai-hil-debugger-gpui", "packs"))
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                candidates.append(os.path.join(meipass, "packs"))
         script_dir = os.path.dirname(os.path.abspath(__file__))
         candidates.append(os.path.join(script_dir, "packs"))
         candidates.append(os.path.join(script_dir, "..", "packs"))
@@ -453,6 +470,7 @@ class _PersistentProbePool:
     _session: Any = None
     _last_used: float = 0.0
     _idle_ttl_sec: float = 15.0
+    _active_breakpoints: set = set()
 
     @classmethod
     def active_probe_id(cls) -> Optional[str]:
@@ -485,12 +503,14 @@ class _PersistentProbePool:
         frequency: Optional[int],
         pack_path: Optional[str],
         fn,
+        retryable: bool = True,
     ):
         key = (probe_id, target_override, frequency, pack_path)
         with cls._lock:
             now = time.monotonic()
+            eff_ttl = 300.0 if cls._active_breakpoints else cls._idle_ttl_sec
             if cls._session is not None and (
-                cls._key != key or (now - cls._last_used) > cls._idle_ttl_sec
+                cls._key != key or (now - cls._last_used) > eff_ttl
             ):
                 try:
                     cls._session.close()
@@ -499,7 +519,8 @@ class _PersistentProbePool:
                 cls._session = None
                 cls._key = None
 
-            for attempt in range(2):
+            max_attempts = 2 if retryable else 1
+            for attempt in range(max_attempts):
                 try:
                     if cls._session is None:
                         sess = PyOCDController._create_session_raw(
@@ -508,8 +529,16 @@ class _PersistentProbePool:
                         sess.open()
                         cls._session = sess
                         cls._key = key
+                        if cls._active_breakpoints:
+                            for bp_addr in list(cls._active_breakpoints):
+                                try:
+                                    cls._session.board.target.set_breakpoint(bp_addr)
+                                except Exception:
+                                    pass
                     cls._last_used = time.monotonic()
                     return fn(cls._session.board.target)
+                except ValueError:
+                    raise
                 except Exception:
                     if cls._session is not None:
                         try:
@@ -518,7 +547,7 @@ class _PersistentProbePool:
                             pass
                         cls._session = None
                         cls._key = None
-                    if attempt == 1:
+                    if attempt == max_attempts - 1:
                         raise
 
 
@@ -552,15 +581,16 @@ class PyOCDController:
             options["pack"] = pack
         if frequency:
             options["frequency"] = int(frequency)
-        return LeasedSession(Session(probe, auto_open=auto_open, options=options), probe.unique_id)
+        # Always pass auto_open=False so LeasedSession.open() acquires ProbeLease BEFORE opening USB
+        return LeasedSession(Session(probe, auto_open=False, options=options), probe.unique_id)
 
     @classmethod
     def _create_session(cls, probe_id: Optional[str] = None, target_override: Optional[str] = None,
-                        auto_open: bool = True, pack: Optional[str] = None, frequency: Optional[int] = None):
+                        auto_open: bool = False, pack: Optional[str] = None, frequency: Optional[int] = None):
         # Release any cached read-only persistent session before exclusive probe ops (flash/reset/etc.)
         _PersistentProbePool.release_all()
         return cls._create_session_raw(
-            probe_id, target_override, auto_open=auto_open, pack=pack, frequency=frequency
+            probe_id, target_override, auto_open=False, pack=pack, frequency=frequency
         )
 
     @staticmethod
@@ -603,8 +633,11 @@ class PyOCDController:
             return []
 
     @staticmethod
-    def read_core_registers(probe_id: Optional[str] = None, target_override: Optional[str] = None) -> Dict[str, Any]:
-        def _do_read_regs(target):
+    def read_core_registers(probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                            frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency, pack=pack_path)
+        with session:
+            target = session.board.target
             was_running = target.is_running()
             if was_running:
                 target.halt()
@@ -650,10 +683,6 @@ class PyOCDController:
                 if was_running:
                     target.resume()
 
-        return _PersistentProbePool.execute_with_session(
-            probe_id, target_override, None, None, _do_read_regs
-        )
-
     @staticmethod
     def read_memory(address: int, count: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None, compact: bool = False) -> Dict[str, Any]:
         if count < 1 or count > 4096:
@@ -687,7 +716,7 @@ class PyOCDController:
         }
 
     @staticmethod
-    def write_memory(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
+    def write_memory(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
         if not 0 <= address <= 0xFFFFFFFC or address % 4 or not 0 <= value <= 0xFFFFFFFF:
             raise ValueError('32-bit write requires an aligned address and uint32 value')
 
@@ -696,11 +725,11 @@ class PyOCDController:
             return {"address": f"0x{address:08X}", "value": f"0x{value:08X}", "status": "success"}
 
         return _PersistentProbePool.execute_with_session(
-            probe_id, target_override, frequency, None, _do_write
+            probe_id, target_override, frequency, pack_path, _do_write, retryable=False
         )
 
     @staticmethod
-    def write_memory_byte(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
+    def write_memory_byte(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
         if not 0 <= address <= 0xFFFFFFFF or not 0 <= value <= 255:
             raise ValueError('Byte write requires a 32-bit address and uint8 value')
 
@@ -709,11 +738,16 @@ class PyOCDController:
             return {"address": f"0x{address:08X}", "value": f"0x{value & 0xFF:02X}", "status": "success"}
 
         return _PersistentProbePool.execute_with_session(
-            probe_id, target_override, frequency, None, _do_write_byte
+            probe_id, target_override, frequency, pack_path, _do_write_byte, retryable=False
         )
 
     @staticmethod
-    def dump_memory_to_file(address: int, count: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
+    def dump_memory_to_file(address: int, count: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        if count <= 0 or count > 64 * 1024 * 1024:
+            raise ValueError("dump_memory_to_file count must be between 1 and 64 MiB")
+        if address < 0 or address + count > 0x100000000:
+            raise ValueError("dump_memory_to_file address range exceeds 32-bit address space")
+
         def _do_dump(target):
             chunk_size = 4096
             bytes_written = 0
@@ -723,11 +757,13 @@ class PyOCDController:
                     cur_addr = address + bytes_written
                     if (cur_addr % 4 == 0) and (to_read % 4 == 0):
                         words = target.read_memory_block32(cur_addr, to_read // 4)
-                        f.write(struct.pack(f"<{len(words)}I", *words))
+                        raw = struct.pack(f"<{len(words)}I", *words)
                     else:
-                        chunk = target.read_memory_block8(cur_addr, to_read)
-                        f.write(bytes(chunk))
-                    bytes_written += to_read
+                        raw = bytes(target.read_memory_block8(cur_addr, to_read))
+                    if len(raw) != to_read:
+                        raise RuntimeError(f"Short memory read at 0x{cur_addr:08X}: expected {to_read}, got {len(raw)}")
+                    f.write(raw)
+                    bytes_written += len(raw)
             return {
                 "status": "success",
                 "address": f"0x{address:08X}",
@@ -736,15 +772,20 @@ class PyOCDController:
             }
 
         return _PersistentProbePool.execute_with_session(
-            probe_id, target_override, frequency, None, _do_dump
+            probe_id, target_override, frequency, pack_path, _do_dump
         )
 
     @staticmethod
-    def load_file_to_memory(address: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None) -> Dict[str, Any]:
+    def load_file_to_memory(address: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        file_size = os.path.getsize(file_path)
+        if file_size <= 0 or file_size > 64 * 1024 * 1024:
+            raise ValueError("load_file_to_memory file size must be between 1 byte and 64 MiB")
+        if address < 0 or address + file_size > 0x100000000:
+            raise ValueError("load_file_to_memory address range exceeds 32-bit address space")
         with open(file_path, "rb") as f:
             data = f.read()
 
-        session = PyOCDController._create_session(probe_id, target_override)
+        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency, pack=pack_path)
         with session:
             target = session.board.target
             chunk_size = 4096
@@ -774,9 +815,235 @@ class PyOCDController:
             return {"status": "success", "halted": halt}
 
     @staticmethod
+    def halt_target(probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                    frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        def _do(target):
+            target.halt()
+            pc = target.read_core_register("pc")
+            sp = target.read_core_register("sp")
+            lr = target.read_core_register("lr")
+            return {
+                "status": "halted",
+                "pc": f"0x{pc:08X}",
+                "sp": f"0x{sp:08X}",
+                "lr": f"0x{lr:08X}",
+            }
+        return _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do, retryable=False)
+
+    @staticmethod
+    def resume_target(probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                      frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        def _do(target):
+            target.resume()
+            return {"status": "running"}
+        return _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do, retryable=False)
+
+    @staticmethod
+    def step_target(count: int = 1, probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                    frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        steps = max(1, min(int(count), 64))
+        def _do(target):
+            if not target.is_halted():
+                target.halt()
+            for _ in range(steps):
+                target.step()
+            pc = target.read_core_register("pc")
+            lr = target.read_core_register("lr")
+            sp = target.read_core_register("sp")
+            return {
+                "status": "halted",
+                "steps_executed": steps,
+                "pc": f"0x{pc:08X}",
+                "lr": f"0x{lr:08X}",
+                "sp": f"0x{sp:08X}",
+            }
+        return _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do, retryable=False)
+
+    @staticmethod
+    def set_breakpoint(address: int, probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                       frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        if isinstance(address, bool):
+            raise ValueError("Breakpoint address must be an integer, not bool")
+        addr = int(address) & ~1
+        if addr < 0 or addr > 0xFFFFFFFF:
+            raise ValueError(f"Breakpoint address out of 32-bit range: {address}")
+        def _do(target):
+            ok = target.set_breakpoint(addr)
+            if ok is False:
+                raise RuntimeError(f"Hardware breakpoint slots exhausted or unsupported at 0x{addr:08X}")
+            _PersistentProbePool._active_breakpoints.add(addr)
+            return {"status": "breakpoint_set", "address": f"0x{addr:08X}", "active_count": len(_PersistentProbePool._active_breakpoints)}
+        return _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do, retryable=False)
+
+    @staticmethod
+    def clear_breakpoint(address: int, probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                         frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        if isinstance(address, bool):
+            raise ValueError("Breakpoint address must be an integer, not bool")
+        addr = int(address) & ~1
+        if addr < 0 or addr > 0xFFFFFFFF:
+            raise ValueError(f"Breakpoint address out of 32-bit range: {address}")
+        def _do(target):
+            target.remove_breakpoint(addr)
+            _PersistentProbePool._active_breakpoints.discard(addr)
+            return {"status": "breakpoint_cleared", "address": f"0x{addr:08X}", "active_count": len(_PersistentProbePool._active_breakpoints)}
+        return _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do, retryable=False)
+
+    @staticmethod
+    def backtrace(axf_path: Optional[str] = None, max_depth: int = 16,
+                  probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                  frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        depth = max(1, min(int(max_depth), 32))
+        def _do(target):
+            was_halted = target.is_halted()
+            if not was_halted:
+                target.halt()
+            try:
+                pc = target.read_core_register("pc")
+                lr = target.read_core_register("lr")
+                sp = target.read_core_register("sp")
+                frames = [{"level": 0, "address": f"0x{pc & ~1:08X}", "raw_address": pc & ~1, "source": "PC"}]
+                if lr not in (0, 0xFFFFFFFF) and (lr & 0xF0000000) != 0xF0000000:
+                    frames.append({"level": 1, "address": f"0x{lr & ~1:08X}", "raw_address": lr & ~1, "source": "LR"})
+                # Scan up to 256 bytes of stack for plausible Thumb return addresses (odd addresses in Flash/code)
+                try:
+                    words = target.read_memory_block32(sp & ~3, 64)
+                    seen = {f["raw_address"] for f in frames}
+                    for w in words:
+                        if len(frames) >= depth:
+                            break
+                        if (w & 1) == 1 and 0x00000100 <= w < 0x20000000:
+                            cand = (w & ~1) - 2
+                            if cand not in seen:
+                                seen.add(cand)
+                                frames.append({"level": len(frames), "address": f"0x{cand:08X}", "raw_address": cand, "source": "SP_heuristic"})
+                except Exception:
+                    pass
+                return {
+                    "was_halted": was_halted,
+                    "pc": f"0x{pc:08X}",
+                    "lr": f"0x{lr:08X}",
+                    "sp": f"0x{sp:08X}",
+                    "frames": frames,
+                }
+            finally:
+                if not was_halted:
+                    try:
+                        target.resume()
+                    except Exception:
+                        pass
+        res = _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do, retryable=False)
+        if axf_path and Path(axf_path).is_file():
+            try:
+                fn_res = AxfSymbolParser.parse_functions(axf_path)
+                funcs = sorted(fn_res.get("functions", []), key=lambda f: f.get("raw_address", 0))
+                for fr in res["frames"]:
+                    ra = fr["raw_address"]
+                    for fn in funcs:
+                        start = fn.get("raw_address", 0)
+                        end = start + max(2, int(fn.get("size", 0)))
+                        if start <= ra < end:
+                            fr["function"] = fn.get("name")
+                            fr["offset"] = ra - start
+                            break
+            except Exception as e:
+                res["symbol_note"] = f"Symbolization skipped: {e}"
+        return res
+
+    @staticmethod
+    def verify_flash(file_path: str, base_address: Optional[int] = None,
+                     probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                     pack_path: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
+        import zlib
+        p = Path(file_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Firmware file not found: {file_path}")
+        ext = p.suffix.lower()
+        segments: List[tuple] = []
+        if ext == ".hex":
+            if not ensure_intelhex():
+                raise RuntimeError("intelhex is required to verify .hex images")
+            ih = IntelHex(str(p))
+            for start, end in ih.segments():
+                if end > start:
+                    segments.append((int(start), bytes(ih.tobinarray(start=start, end=end - 1))))
+        elif ext == ".bin":
+            if base_address is None:
+                raise ValueError("verify_flash requires `offset`/`base_address` for .bin files")
+            if isinstance(base_address, bool) or int(base_address) < 0:
+                raise ValueError("Invalid base_address for .bin verification")
+            segments.append((int(base_address), p.read_bytes()))
+        elif ext in (".elf", ".axf"):
+            from elftools.elf.elffile import ELFFile
+            with open(p, "rb") as ef:
+                elf = ELFFile(ef)
+                for seg in elf.iter_segments():
+                    if seg["p_type"] == "PT_LOAD" and seg["p_filesz"] > 0:
+                        load_addr = int(seg["p_paddr"] or seg["p_vaddr"])
+                        seg_data = seg.data()[: int(seg["p_filesz"])]
+                        if seg_data:
+                            segments.append((load_addr, bytes(seg_data)))
+            if not segments:
+                raise ValueError("ELF/AXF contains no loadable PT_LOAD segments")
+        else:
+            raise ValueError(f"verify_flash supports .bin, .hex, .elf, and .axf files (got '{ext}')")
+
+        total_bytes = sum(len(d) for _, d in segments)
+        if total_bytes == 0:
+            raise ValueError("Firmware image has 0 bytes")
+        if total_bytes > 16 * 1024 * 1024:
+            raise ValueError("verify_flash exceeds 16 MiB limit")
+        for seg_addr, seg_data in segments:
+            if seg_addr < 0 or seg_addr + len(seg_data) > 0x100000000:
+                raise ValueError(f"Segment 0x{seg_addr:X} + {len(seg_data)} exceeds 32-bit address space")
+
+        def _do(target):
+            verified = 0
+            mismatches = 0
+            first_mismatch = None
+            file_crc = 0
+            flash_crc = 0
+            for seg_addr, expected in segments:
+                off = 0
+                while off < len(expected):
+                    chunk_exp = expected[off : off + 4096]
+                    addr = seg_addr + off
+                    if (addr % 4 == 0) and (len(chunk_exp) % 4 == 0):
+                        words = target.read_memory_block32(addr, len(chunk_exp) // 4)
+                        actual = struct.pack(f"<{len(words)}I", *words)
+                    else:
+                        actual = bytes(target.read_memory_block8(addr, len(chunk_exp)))
+                    file_crc = zlib.crc32(chunk_exp, file_crc)
+                    flash_crc = zlib.crc32(actual[: len(chunk_exp)], flash_crc)
+                    if actual[: len(chunk_exp)] != chunk_exp:
+                        for i in range(len(chunk_exp)):
+                            got = actual[i] if i < len(actual) else -1
+                            if got != chunk_exp[i]:
+                                mismatches += 1
+                                if first_mismatch is None:
+                                    first_mismatch = {
+                                        "address": f"0x{addr + i:08X}",
+                                        "expected": f"0x{chunk_exp[i]:02X}",
+                                        "actual": f"0x{got:02X}" if got >= 0 else "EOF",
+                                    }
+                    verified += len(chunk_exp)
+                    off += len(chunk_exp)
+            return {
+                "verified": mismatches == 0,
+                "total_bytes": verified,
+                "mismatched_bytes": mismatches,
+                "first_mismatch": first_mismatch,
+                "file_crc32": f"0x{file_crc & 0xFFFFFFFF:08X}",
+                "flash_crc32": f"0x{flash_crc & 0xFFFFFFFF:08X}",
+                "segment_count": len(segments),
+            }
+        return _PersistentProbePool.execute_with_session(probe_id, target_override, frequency, pack_path, _do)
+
+    @staticmethod
     def flash_firmware(file_path: str, target_override: Optional[str] = None, probe_id: Optional[str] = None,
                         pack_path: Optional[str] = None, frequency: Optional[int] = None,
-                        after_flash: str = 'reset', control: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                        after_flash: str = 'reset', control: Optional[Dict[str, Any]] = None,
+                        base_address: Optional[int] = None) -> Dict[str, Any]:
         if after_flash not in ('reset', 'halt', 'none'):
             raise ValueError('after_flash must be reset, halt or none')
         from flash_control import require_recovered
@@ -817,7 +1084,10 @@ class PyOCDController:
                 session.board.target.halt()
                 programmer = FileProgrammer(session, progress=lambda _pct: None,
                                             chip_erase='sector', keep_unwritten=True, no_reset=True)
-                programmer.program(file_path)
+                if base_address is not None and str(file_path).lower().endswith('.bin'):
+                    programmer.program(file_path, base_address=base_address)
+                else:
+                    programmer.program(file_path)
 
             if control is not None:
                 from flash_control import FlashControl, FlashCancelled
@@ -852,9 +1122,31 @@ class PyOCDController:
             }
 
     @staticmethod
-    def diagnose_hardfault(probe_id: Optional[str] = None, target_override: Optional[str] = None, axf_path: Optional[str] = None) -> Dict[str, Any]:
+    def erase_flash(target_override: Optional[str] = None, probe_id: Optional[str] = None,
+                    pack_path: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
+        """Perform explicit SWD chip erase via PyOCD FlashEraser."""
+        if isinstance(target_override, str) and target_override.strip().lower().replace('-', '').replace('_', '') in ('ing20', 'ing200', 'ing2000'):
+            raise RuntimeError('ING20 SWD flash/erase is unsupported; use ING UART ISP flasher instead.')
+        from flash_control import require_recovered
+        require_recovered(probe_id)
+        session = PyOCDController._create_session(probe_id, target_override, pack=pack_path, frequency=frequency)
+        with session:
+            from pyocd.flash.eraser import FlashEraser
+            session.board.target.halt()
+            eraser = FlashEraser(session, FlashEraser.Mode.CHIP)
+            eraser.erase()
+            trim_process_memory()
+            return {
+                "status": "success",
+                "target": session.board.target.part_number or target_override or "Cortex-M",
+                "message": "Chip flash erase completed successfully.",
+            }
+
+    @staticmethod
+    def diagnose_hardfault(probe_id: Optional[str] = None, target_override: Optional[str] = None, axf_path: Optional[str] = None,
+                           frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
         """Comprehensive HardFault diagnosis with call stack unwinding, EXC_RETURN decode, and address2line."""
-        session = PyOCDController._create_session(probe_id, target_override)
+        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency, pack=pack_path)
         with session:
             target = session.board.target
             was_running = target.is_running()
@@ -1071,6 +1363,37 @@ class RTTController:
     _ram_start = 0x20000000
     _ram_size = 0x20000
     _block_address = None
+    _rx_buf = bytearray()
+    _tx_queue: List[bytes] = []
+    _buf_lock = threading.Lock()
+    _max_rx_buf = 262144
+
+    @classmethod
+    def read_rtt(cls, max_bytes: int = 4096, clear_buffer: bool = True) -> Dict[str, Any]:
+        if not cls._running:
+            raise RuntimeError("RTT stream is not active; call start_rtt first")
+        limit = max(1, min(int(max_bytes), cls._max_rx_buf))
+        with cls._buf_lock:
+            chunk = bytes(cls._rx_buf[:limit])
+            if clear_buffer and chunk:
+                del cls._rx_buf[:len(chunk)]
+            remaining = len(cls._rx_buf)
+        return {
+            "status": "ok",
+            "bytes_read": len(chunk),
+            "remaining_bytes": remaining,
+            "data": chunk.decode("utf-8", errors="replace"),
+            "hex": chunk.hex(" ").upper(),
+        }
+
+    @classmethod
+    def send_rtt(cls, data: str) -> Dict[str, Any]:
+        if not cls._running:
+            raise RuntimeError("RTT stream is not active; call start_rtt first")
+        raw = data.encode("utf-8")
+        with cls._buf_lock:
+            cls._tx_queue.append(raw)
+        return {"status": "queued", "bytes": len(raw)}
 
     @classmethod
     def start_rtt(cls, probe_id: Optional[str] = None, target_override: Optional[str] = None,
@@ -1130,6 +1453,7 @@ class RTTController:
 
     @classmethod
     def _start_jlink(cls, probe_id: Optional[str], target_override: Optional[str], block_address: Optional[int]):
+        _PersistentProbePool.release_all()
         cls._lease = ProbeLease(probe_id)
         cls._jlink = pylink.JLink()
         if probe_id and probe_id.isdigit():
@@ -1147,112 +1471,194 @@ class RTTController:
     @classmethod
     def _start_pyocd(cls, probe_id: Optional[str], target_override: Optional[str], block_address: Optional[int]):
         norm_target = normalize_target(target_override) or "cortex_m"
-        cls._session = PyOCDController._create_session(probe_id, norm_target, auto_open=True)
+        cls._session = PyOCDController._create_session(probe_id, norm_target, auto_open=False)
         cls._session.open()
         logger.info(f"PyOCD session opened for RTT on target {norm_target}")
 
     @classmethod
     def _rtt_worker_loop(cls):
-        """Worker thread that accepts TCP client and pumps bytes between RTT and TCP socket."""
+        """Worker thread that pumps RTT Up/Down buffers into both an in-memory ring (for MCP read_rtt/send_rtt)
+        and an optional non-blocking local TCP client."""
         logger.info(f"RTT TCP Bridge listening on 127.0.0.1:{cls._tcp_port}")
-        cls._server_sock.settimeout(3.0)
-
-        # 1. Accept client connection (Rust backend or local tool)
+        cls._server_sock.setblocking(False)
         client = None
-        while cls._running:
-            try:
-                client, addr = cls._server_sock.accept()
-                logger.info(f"RTT TCP Bridge connected by client: {addr}")
-                client.setblocking(False)
-                cls._client_sock = client
-                break
-            except socket.timeout:
-                continue
-            except Exception as e:
-                logger.error(f"Error accepting RTT TCP client: {e}")
-                break
-
-        if not client:
-            logger.warning("No RTT client connected, shutting down worker.")
-            cls.stop_rtt()
-            return
-
-        # 2. RTT streaming loop
         cb_address = cls._block_address
         up_buf_ptr = None
         up_buf_size = 0
+        down_cb_offset = None
+        down_buf_ptr = None
+        down_buf_size = 0
+
+        def _load_rtt_cb_descriptors(target_obj, addr: int):
+            nonlocal up_buf_ptr, up_buf_size, down_cb_offset, down_buf_ptr, down_buf_size
+            hdr = bytes(target_obj.read_memory_block8(addr, 48))
+            if len(hdr) < 48 or hdr[:10] != b"SEGGER RTT":
+                return False
+            max_up = int.from_bytes(hdr[16:20], "little")
+            max_down = int.from_bytes(hdr[20:24], "little")
+            if max_up == 0 or max_up > 16 or max_down > 16:
+                return False
+            u_ptr = int.from_bytes(hdr[28:32], "little")
+            u_sz = int.from_bytes(hdr[32:36], "little")
+            if not u_ptr or not (0 < u_sz <= 1024 * 1024):
+                return False
+            up_buf_ptr = u_ptr
+            up_buf_size = u_sz
+            down_cb_offset = 24 + 24 * max_up
+            if max_down > 0:
+                ddesc = bytes(target_obj.read_memory_block8(addr + down_cb_offset, 24))
+                if len(ddesc) >= 12:
+                    d_ptr = int.from_bytes(ddesc[4:8], "little")
+                    d_sz = int.from_bytes(ddesc[8:12], "little")
+                    if d_ptr and 2 <= d_sz <= 1024 * 1024:
+                        down_buf_ptr = d_ptr
+                        down_buf_size = d_sz
+            return True
 
         while cls._running:
             try:
-                # A. Read outgoing RTT data from Target MCU -> send to TCP Client
+                if client is None and cls._server_sock is not None:
+                    try:
+                        accepted, addr = cls._server_sock.accept()
+                        logger.info(f"RTT TCP Bridge connected by client: {addr}")
+                        accepted.setblocking(False)
+                        client = accepted
+                        cls._client_sock = accepted
+                    except BlockingIOError:
+                        pass
+                    except Exception:
+                        pass
+
+                rx_chunk = b""
+                # A. Read outgoing RTT data from Target MCU
                 if cls._mode == "jlink" and cls._jlink:
                     try:
                         data = cls._jlink.rtt_read(0, 1024)
                         if data:
-                            client.sendall(bytes(data))
+                            rx_chunk = bytes(data)
                     except Exception as e:
                         logger.debug(f"JLink RTT read error: {e}")
 
                 elif cls._mode == "pyocd" and cls._session:
                     target = cls._session.board.target
                     if cb_address is None:
-                        # Scan RAM range for "SEGGER RTT" signature in chunks (up to cls._ram_size)
                         try:
                             start_ram = cls._ram_start
                             total_len = cls._ram_size
-                            chunk_size = 0x8000  # 32KB per scan chunk
+                            chunk_size = 0x8000
+                            overlap = 16
                             offset = 0
-
                             while offset < total_len and cb_address is None:
                                 cur_addr = start_ram + offset
                                 cur_len = min(chunk_size, total_len - offset)
-                                words = target.read_memory_block32(cur_addr, cur_len // 4)
+                                words = target.read_memory_block32(cur_addr, max(1, cur_len // 4))
                                 raw_bytes = bytearray()
                                 for w in words:
                                     raw_bytes.extend(w.to_bytes(4, 'little'))
-                                magic_idx = raw_bytes.find(b"SEGGER RTT")
-                                if magic_idx != -1:
-                                    cb_address = cur_addr + magic_idx
-                                    up_buf_ptr = int.from_bytes(raw_bytes[magic_idx+28:magic_idx+32], 'little')
-                                    up_buf_size = int.from_bytes(raw_bytes[magic_idx+32:magic_idx+36], 'little')
-                                    logger.info(f"PyOCD found SEGGER RTT CB at 0x{cb_address:08X} (UpBuffer: 0x{up_buf_ptr:08X}, size {up_buf_size}B)")
+                                search_pos = 0
+                                while True:
+                                    magic_idx = raw_bytes.find(b"SEGGER RTT\x00\x00\x00\x00\x00\x00", search_pos)
+                                    if magic_idx == -1:
+                                        break
+                                    cand = cur_addr + magic_idx
+                                    if _load_rtt_cb_descriptors(target, cand):
+                                        cb_address = cand
+                                        logger.info(f"PyOCD found SEGGER RTT CB at 0x{cb_address:08X} (UpBuffer: 0x{up_buf_ptr:08X}, size {up_buf_size}B)")
+                                        break
+                                    search_pos = magic_idx + 1
+                                if cur_len < chunk_size:
                                     break
-                                offset += cur_len
+                                offset += chunk_size - overlap
                         except Exception as e:
                             logger.debug(f"Scanning for RTT CB failed: {e}")
+                    elif up_buf_ptr is None:
+                        try:
+                            _load_rtt_cb_descriptors(target, cb_address)
+                        except Exception as e:
+                            logger.debug(f"Reading explicit RTT CB at 0x{cb_address:08X} failed: {e}")
 
                     if cb_address and up_buf_ptr and up_buf_size > 0:
                         try:
-                            # Read WrOff and RdOff: offset 24 + 12 = 36 from cb_address
                             wr_off = target.read32(cb_address + 36)
                             rd_off = target.read32(cb_address + 40)
-                            if wr_off != rd_off:
+                            if wr_off != rd_off and wr_off < up_buf_size and rd_off < up_buf_size:
                                 if wr_off > rd_off:
-                                    to_read = wr_off - rd_off
+                                    to_read = min(4096, wr_off - rd_off)
                                     data = target.read_memory_block8(up_buf_ptr + rd_off, to_read)
-                                    target.write32(cb_address + 40, wr_off)
+                                    target.write32(cb_address + 40, rd_off + len(data))
                                 else:
-                                    to_read1 = up_buf_size - rd_off
+                                    to_read1 = min(4096, up_buf_size - rd_off)
                                     d1 = target.read_memory_block8(up_buf_ptr + rd_off, to_read1)
-                                    d2 = target.read_memory_block8(up_buf_ptr, wr_off) if wr_off > 0 else []
+                                    new_rd = (rd_off + len(d1)) % up_buf_size
+                                    d2 = []
+                                    if new_rd == 0 and wr_off > 0 and len(d1) < 4096:
+                                        d2 = target.read_memory_block8(up_buf_ptr, min(4096 - len(d1), wr_off))
+                                        new_rd = len(d2)
                                     data = d1 + d2
-                                    target.write32(cb_address + 40, wr_off)
-
+                                    target.write32(cb_address + 40, new_rd)
                                 if data:
-                                    client.sendall(bytes(data))
+                                    rx_chunk = bytes(data)
                         except Exception as e:
                             logger.debug(f"PyOCD RTT read cycle: {e}")
 
-                # B. Read incoming data from TCP Client -> write into Target MCU RTT Down Buffer
-                try:
-                    client_data = client.recv(1024)
-                    if client_data:
-                        if cls._mode == "jlink" and cls._jlink:
-                            cls._jlink.rtt_write(0, list(client_data))
-                except (BlockingIOError, socket.error):
-                    pass
+                if rx_chunk:
+                    with cls._buf_lock:
+                        cls._rx_buf.extend(rx_chunk)
+                        if len(cls._rx_buf) > cls._max_rx_buf:
+                            del cls._rx_buf[:len(cls._rx_buf) - cls._max_rx_buf]
+                    if client is not None:
+                        try:
+                            client.sendall(rx_chunk)
+                        except Exception:
+                            try:
+                                client.close()
+                            except Exception:
+                                pass
+                            client = None
+                            cls._client_sock = None
 
-                time.sleep(0.01)  # 10ms polling interval
+                # B. Flush MCP queued TX and optional TCP client TX -> Target MCU RTT Down Buffer
+                pending_tx: List[bytes] = []
+                with cls._buf_lock:
+                    if cls._tx_queue:
+                        pending_tx.extend(cls._tx_queue)
+                        cls._tx_queue.clear()
+                if client is not None:
+                    try:
+                        client_data = client.recv(1024)
+                        if client_data:
+                            pending_tx.append(client_data)
+                        elif client_data == b"":
+                            client.close()
+                            client = None
+                            cls._client_sock = None
+                    except (BlockingIOError, socket.error):
+                        pass
+                for chunk_out in pending_tx:
+                    if cls._mode == "jlink" and cls._jlink:
+                        cls._jlink.rtt_write(0, list(chunk_out))
+                    elif cls._mode == "pyocd" and cls._session and cb_address and down_cb_offset and down_buf_ptr and down_buf_size >= 2:
+                        try:
+                            target = cls._session.board.target
+                            wr_addr = cb_address + down_cb_offset + 12
+                            wr_off = target.read32(wr_addr)
+                            rd_off = target.read32(wr_addr + 4)
+                            if wr_off < down_buf_size and rd_off < down_buf_size:
+                                free_sp = (rd_off - wr_off - 1) if rd_off > wr_off else (down_buf_size - wr_off + rd_off - 1)
+                                to_w = min(len(chunk_out), free_sp, 256)
+                                if to_w > 0:
+                                    first_n = min(to_w, down_buf_size - wr_off)
+                                    target.write_memory_block8(down_buf_ptr + wr_off, list(chunk_out[:first_n]))
+                                    new_wr = (wr_off + first_n) % down_buf_size
+                                    if first_n < to_w:
+                                        rem = to_w - first_n
+                                        target.write_memory_block8(down_buf_ptr, list(chunk_out[first_n:to_w]))
+                                        new_wr = rem
+                                    target.write32(wr_addr, new_wr)
+                        except Exception as e:
+                            logger.debug(f"PyOCD RTT down-channel write error: {e}")
+
+                time.sleep(0.01)
             except Exception as e:
                 logger.error(f"RTT streaming loop exception: {e}")
                 break
@@ -1262,15 +1668,16 @@ class RTTController:
 
     @classmethod
     def stop_rtt(cls) -> Dict[str, Any]:
+        worker = None
         with cls._lock:
             cls._running = False
+            worker = cls._thread
             if cls._client_sock:
                 try:
                     cls._client_sock.close()
                 except Exception:
                     pass
                 cls._client_sock = None
-
             if cls._server_sock:
                 try:
                     cls._server_sock.close()
@@ -1278,6 +1685,12 @@ class RTTController:
                     pass
                 cls._server_sock = None
 
+        if worker and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=2.5)
+
+        with cls._lock:
+            if cls._thread is worker and (not worker or not worker.is_alive()):
+                cls._thread = None
             if cls._jlink:
                 try:
                     cls._jlink.rtt_stop()
@@ -1296,6 +1709,9 @@ class RTTController:
             if cls._lease:
                 cls._lease.close()
                 cls._lease = None
+            with cls._buf_lock:
+                cls._rx_buf.clear()
+                cls._tx_queue.clear()
             cls._tcp_port = 0
             cls._mode = None
             trim_process_memory()
@@ -2187,7 +2603,8 @@ class FirmwareMerger:
             raise ValueError("未指定要合并的 HEX 文件")
 
         merged = IntelHex()
-        merge_mode = overlap_strategy if overlap_strategy in ("error", "ignore", "replace") else "error"
+        norm_overlap = "replace" if overlap_strategy == "overwrite" else overlap_strategy
+        merge_mode = norm_overlap if norm_overlap in ("error", "ignore", "replace") else "error"
         file_summaries = []
 
         for item in files:
@@ -2273,7 +2690,8 @@ class FirmwareMerger:
             raise RuntimeError("Python intelhex 模块未就绪，无法执行 BIN 地址合并")
 
         merged = IntelHex()
-        merge_mode = overlap_strategy if overlap_strategy in ("error", "ignore", "replace") else "error"
+        norm_overlap = "replace" if overlap_strategy == "overwrite" else overlap_strategy
+        merge_mode = norm_overlap if norm_overlap in ("error", "ignore", "replace") else "error"
         file_summaries = []
 
         for item in files:
@@ -2362,6 +2780,55 @@ class JScopeController:
     _jlink = None
     _session = None
     _lease = None
+    _ring_lock = threading.Lock()
+    _sample_ring = collections.deque(maxlen=1000)
+    _total_samples = 0
+    _last_error: Optional[str] = None
+
+    @classmethod
+    def read_samples(cls, max_samples: int = 200, clear: bool = False) -> Dict[str, Any]:
+        limit = max(1, min(int(max_samples), 1000))
+        with cls._ring_lock:
+            items = list(cls._sample_ring)[-limit:]
+            total = cls._total_samples
+            last_err = cls._last_error
+            if clear:
+                cls._sample_ring.clear()
+        stats: Dict[str, Dict[str, Any]] = {}
+        for rec in items:
+            vals = rec.get("values") or {}
+            for k, v in vals.items():
+                if v is None or isinstance(v, bool):
+                    continue
+                fv = float(v)
+                st = stats.get(k)
+                if st is None:
+                    stats[k] = {"count": 1, "min": fv, "max": fv, "sum": fv, "last": v}
+                else:
+                    st["count"] += 1
+                    if fv < st["min"]:
+                        st["min"] = fv
+                    if fv > st["max"]:
+                        st["max"] = fv
+                    st["sum"] += fv
+                    st["last"] = v
+        summary = {}
+        for k, st in stats.items():
+            summary[k] = {
+                "count": st["count"],
+                "min": round(st["min"], 6),
+                "max": round(st["max"], 6),
+                "mean": round(st["sum"] / st["count"], 6),
+                "last": st["last"],
+            }
+        return {
+            "running": cls._running,
+            "total_samples": total,
+            "returned_count": len(items),
+            "last_error": last_err,
+            "stats": summary,
+            "samples": items,
+        }
 
     @classmethod
     def start_sampling(cls, variables: List[Dict[str, Any]], interval_ms: int = 20,
@@ -2403,6 +2870,7 @@ class JScopeController:
 
             if chosen_type == "jlink" and ensure_pylink():
                 try:
+                    _PersistentProbePool.release_all()
                     cls._lease = ProbeLease(probe_id)
                     cls._jlink = pylink.JLink()
                     if probe_id and probe_id.isdigit():
@@ -2422,11 +2890,15 @@ class JScopeController:
                 except Exception as e:
                     raise RuntimeError(f"JScope J-Link start failed: {e}") from e
             else:
-                cls._session = PyOCDController._create_session(probe_id, target_override, auto_open=True, frequency=cls._swd_frequency_hz)
+                cls._session = PyOCDController._create_session(probe_id, target_override, auto_open=False, frequency=cls._swd_frequency_hz)
                 cls._session.open()
                 logger.info(f"JScope PyOCD SWD frequency set to {cls._swd_frequency_hz} Hz")
                 cls._mode = "pyocd"
 
+            with cls._ring_lock:
+                cls._sample_ring.clear()
+                cls._total_samples = 0
+                cls._last_error = None
             cls._running = True
             cls._thread = threading.Thread(target=cls._sample_worker_loop, daemon=True)
             cls._thread.start()
@@ -2444,7 +2916,7 @@ class JScopeController:
     @staticmethod
     def _unpack_val(raw_bytes: bytes, size: int, vtype: str) -> Any:
         if not raw_bytes or len(raw_bytes) < size:
-            return 0
+            return None
         try:
             if vtype == "float32" and size == 4:
                 return struct.unpack("<f", raw_bytes[:4])[0]
@@ -2469,30 +2941,13 @@ class JScopeController:
             else:
                 return struct.unpack("<I", raw_bytes[:4])[0] if len(raw_bytes) >= 4 else int.from_bytes(raw_bytes, "little")
         except Exception:
-            return 0
+            return None
 
     @classmethod
     def _sample_worker_loop(cls):
         logger.info(f"JScope sampling TCP bridge listening on port {cls._tcp_port} (Period: {cls._interval_us}us)")
-        cls._server_sock.settimeout(3.0)
-
+        cls._server_sock.setblocking(False)
         client = None
-        while cls._running:
-            try:
-                client, addr = cls._server_sock.accept()
-                logger.info(f"JScope client connected from {addr}")
-                client.setblocking(False)
-                cls._client_sock = client
-                break
-            except socket.timeout:
-                continue
-            except Exception as e:
-                logger.error(f"JScope accept error: {e}")
-                break
-
-        if not client:
-            cls.stop_sampling()
-            return
 
         interval_sec = cls._interval_sec
         buffer_chunks = []
@@ -2514,11 +2969,24 @@ class JScopeController:
 
         while cls._running:
             try:
+                if client is None and cls._server_sock is not None:
+                    try:
+                        c, addr = cls._server_sock.accept()
+                        logger.info(f"JScope client connected from {addr}")
+                        c.setblocking(False)
+                        client = c
+                        cls._client_sock = client
+                    except BlockingIOError:
+                        pass
+                    except Exception:
+                        pass
+
                 line_parts = []
+                rec_vals: Dict[str, Any] = {}
 
                 # Fast read watched variables
                 for name, addr, size, vtype in processed_vars:
-                    val = 0
+                    val = None
                     try:
                         if mode == "jlink" and jlink:
                             if size == 4 and vtype in ("uint32", "int32", "float32"):
@@ -2548,47 +3016,62 @@ class JScopeController:
                         logger.debug(f"Read var {name} failed: {err}")
                         raise RuntimeError(f'Failed to sample {name}: {err}') from err
 
+                    rec_vals[name] = val
                     if isinstance(val, float):
                         line_parts.append(f"{name}:{val:.3f}")
-                    else:
+                    elif val is not None:
                         line_parts.append(f"{name}:{val}")
 
-                if line_parts:
+                if rec_vals:
+                    with cls._ring_lock:
+                        cls._sample_ring.append({"ts_ms": int(time.time() * 1000), "values": rec_vals})
+                        cls._total_samples += 1
+
+                if line_parts and client is not None:
                     buffer_chunks.append(" ".join(line_parts) + "\n")
 
-                # Batched flushing to prevent socket bottleneck at high sampling rates
+                # Batched flushing to prevent socket bottleneck at high sampling rates (keep unsent tail on EWOULDBLOCK)
                 now_perf = time.perf_counter()
-                if (now_perf - last_flush_time >= 0.005) or len(buffer_chunks) >= 50 or interval_sec >= 0.005:
+                if client is not None and ((now_perf - last_flush_time >= 0.005) or len(buffer_chunks) >= 50 or interval_sec >= 0.005):
                     if buffer_chunks:
                         out_data = "".join(buffer_chunks).encode("utf-8")
                         try:
-                            client.sendall(out_data)
+                            sent = client.send(out_data)
+                            if sent < len(out_data):
+                                buffer_chunks = [out_data[sent:].decode("utf-8", errors="ignore")]
+                            else:
+                                buffer_chunks.clear()
                         except BlockingIOError:
-                            pass
+                            if len(buffer_chunks) > 256:
+                                buffer_chunks = buffer_chunks[-64:]
                         except socket.error:
-                            break
-                        buffer_chunks.clear()
+                            try:
+                                client.close()
+                            except Exception:
+                                pass
+                            client = None
+                            cls._client_sock = None
+                            buffer_chunks.clear()
                     last_flush_time = now_perf
 
-                # Microsecond-precision pacing
+                # Responsive sleep pacing (never pin CPU at 100% busy-wait)
                 next_sample_time += interval_sec
                 current_time = time.perf_counter()
                 sleep_needed = next_sample_time - current_time
 
-                if sleep_needed > 0.002:
-                    time.sleep(sleep_needed - 0.001)
-                    while time.perf_counter() < next_sample_time:
-                        pass
-                elif sleep_needed > 0:
-                    while time.perf_counter() < next_sample_time:
-                        pass
+                if sleep_needed > 0:
+                    remaining = sleep_needed
+                    while remaining > 0 and cls._running:
+                        time.sleep(min(remaining, 0.01))
+                        remaining = next_sample_time - time.perf_counter()
                 else:
-                    # Catch-up if fallen behind
                     if -sleep_needed > 2 * interval_sec:
                         next_sample_time = current_time
 
             except Exception as e:
                 logger.error(f"JScope sampling loop error: {e}")
+                with cls._ring_lock:
+                    cls._last_error = str(e)
                 break
 
         # Flush remaining buffer before exiting
@@ -2602,15 +3085,18 @@ class JScopeController:
 
     @classmethod
     def stop_sampling(cls) -> Dict[str, Any]:
+        worker = None
+        is_self = False
         with cls._lock:
             cls._running = False
+            worker = cls._thread
+            is_self = (worker is threading.current_thread())
             if cls._client_sock:
                 try:
                     cls._client_sock.close()
                 except Exception:
                     pass
                 cls._client_sock = None
-
             if cls._server_sock:
                 try:
                     cls._server_sock.close()
@@ -2618,6 +3104,15 @@ class JScopeController:
                     pass
                 cls._server_sock = None
 
+        if worker and not is_self and worker.is_alive():
+            worker.join(timeout=2.5)
+
+        with cls._lock:
+            if cls._thread is worker and (is_self or not worker or not worker.is_alive()):
+                cls._thread = None
+            if not is_self and worker and worker.is_alive():
+                logger.warning("JScope worker still exiting; deferring probe handle close")
+                return {"status": "stopping"}
             if cls._jlink:
                 try:
                     cls._jlink.close()
@@ -2670,9 +3165,12 @@ class DesktopBridgeClient:
         # Keep a flat request for the Rust bridge.  The nested params object is
         # retained for older test bridges and third-party adapters.
         req = {"action": action, **kwargs, "params": kwargs}
+        if info.get("token"):
+            req["token"] = info["token"]
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(1.5)
+            req_timeout = float(kwargs.get("timeout", 0.5) or 0.5)
+            s.settimeout(max(3.5, req_timeout + 1.5))
             s.connect(("127.0.0.1", int(port)))
             s.sendall((json.dumps(req) + "\n").encode("utf-8"))
 
@@ -2682,12 +3180,17 @@ class DesktopBridgeClient:
                 if not chunk:
                     break
                 resp_bytes += chunk
+                if len(resp_bytes) > 4 * 1024 * 1024:
+                    raise RuntimeError("Desktop bridge response exceeds 4 MiB")
             s.close()
 
             if resp_bytes:
                 return json.loads(resp_bytes.decode("utf-8", errors="replace").strip())
+            raise RuntimeError(f"Desktop UI bridge closed connection without response for {action}")
         except Exception as e:
-            logger.debug(f"[DesktopBridgeClient] Bridge call error: {e}")
+            logger.warning(f"[DesktopBridgeClient] Bridge call error ({action}): {e}")
+            if is_process_running(int(info.get("pid", 0))):
+                raise RuntimeError(f"Desktop UI bridge is running (PID {info.get('pid')}) but {action} failed: {e}") from e
         return None
 
 
@@ -2731,7 +3234,7 @@ class SerialController:
     @classmethod
     def list_ports(cls) -> List[Dict[str, Any]]:
         """枚举系统当前所有可用串口及状态。"""
-        bridge_resp = DesktopBridgeClient.call_bridge("list_ports")
+        bridge_resp = DesktopBridgeClient.call_bridge("list_serial_ports")
         raise_bridge_error(bridge_resp, "serial:enumeration")
         if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") in ("ok", "shared_read_only", "opened_shared", "already_open")):
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
@@ -2799,7 +3302,7 @@ class SerialController:
         if access_mode not in ("observe", "control", "shared"):
             raise ValueError("access_mode must be observe, control, or shared")
         bridge_resp = DesktopBridgeClient.call_bridge(
-            "open_port",
+            "open_serial_port",
             port_name=port_name,
             baudrate=baudrate,
             data_bits=data_bits,
@@ -2809,7 +3312,7 @@ class SerialController:
         )
         raise_bridge_error(bridge_resp, f"serial:{port_name}")
         if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") in (
-            "ok", "shared_read_only", "shared_control", "opened", "opened_shared", "already_open"
+            "ok", "shared_read_only", "shared_control", "attached_observe", "opened", "opened_shared", "already_open"
         )):
             cls._last_active_port = port_name
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
@@ -2923,7 +3426,7 @@ class SerialController:
     @classmethod
     def close_port(cls, port_name: Optional[str] = None) -> Dict[str, Any]:
         """关闭串口或从桌面 UI 共享会话分离。若仅打开一个串口可不传 port_name。"""
-        bridge_resp = DesktopBridgeClient.call_bridge("close_port", port_name=port_name)
+        bridge_resp = DesktopBridgeClient.call_bridge("close_serial_port", port_name=port_name)
         raise_bridge_error(bridge_resp, f"serial:{port_name or 'active'}")
         if bridge_resp and (bridge_resp.get("success") or bridge_resp.get("status") in ("ok", "closed", "detached")):
             res = bridge_resp.get("result") if isinstance(bridge_resp.get("result"), dict) else bridge_resp
@@ -3021,6 +3524,7 @@ class SerialController:
             "read_serial_data",
             port_name=port_name,
             max_bytes=max_bytes,
+            timeout=timeout,
             format=format_type,
             clear_buffer=clear_buffer,
             include_tx=include_tx,
@@ -3040,7 +3544,7 @@ class SerialController:
                 "status": "read",
                 "port": res.get("port", res.get("port_name", port_name or "active")),
                 "format": format_type,
-                "bytes_read": res.get("bytes_count", res.get("bytes_len", len(data_val))),
+                "bytes_read": res.get("bytes_read", res.get("bytes_count", res.get("bytes_len", len(data_val)))),
                 "data": data_val,
                 "text": text_val,
                 "hex": hex_val,
@@ -3098,7 +3602,7 @@ class SerialController:
     @classmethod
     def serial_snapshot(cls, port_name: Optional[str] = None, after: int = 0, limit: int = 200) -> Dict[str, Any]:
         response = DesktopBridgeClient.call_bridge(
-            "get_serial_snapshot", port_name=port_name, after_cursor=after, max_bytes=limit
+            "get_serial_snapshot", port_name=port_name, after=after, after_cursor=after, limit=limit
         )
         if not response:
             raise RuntimeError("No desktop UI bridge is available for a shared serial snapshot")
@@ -3108,7 +3612,7 @@ class SerialController:
 
     @classmethod
     def reset_serial(cls, port_name: Optional[str], sequence: str) -> Dict[str, Any]:
-        response = DesktopBridgeClient.call_bridge("reset_serial", port_name=port_name, seq_type=sequence)
+        response = DesktopBridgeClient.call_bridge("reset_serial", port_name=port_name, sequence=sequence)
         if not response:
             raise RuntimeError("Serial reset requires the desktop UI bridge and an explicitly opened session")
         raise_bridge_error(response, f"serial:{port_name or 'active'}")
@@ -3654,7 +4158,7 @@ MCP_TOOLS = [
                 "max_bytes": {"type": "integer", "description": "最大读取字节数 (默认 4096)", "default": 4096},
                 "timeout": {"type": "number", "description": "等待数据到达超时秒数 (默认 0.5)", "default": 0.5},
                 "format": {"type": "string", "description": "数据返回格式: 'text' (UTF-8字符串) 或 'hex' (大写HEX串，默认 'text')", "default": "text"},
-                "clear_buffer": {"type": "boolean", "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 false)", "default": False},
+                "clear_buffer": {"type": "boolean", "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 true)", "default": True},
                 "include_tx": {"type": "boolean", "description": "是否在返回数据与事件列表中同时包含 TX 发送记录 (默认 false，仅读 RX)", "default": False}
             }
         }
@@ -3723,6 +4227,76 @@ MCP_TOOLS = [
             },
             "required": ["files", "output_path"]
         }
+    },
+    {
+        "name": "halt_target",
+        "description": "暂停目标 Cortex-M 内核并返回当前 PC/SP/LR",
+        "inputSchema": {"type": "object", "properties": {"probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}}
+    },
+    {
+        "name": "resume_target",
+        "description": "恢复已暂停的 Cortex-M 内核运行",
+        "inputSchema": {"type": "object", "properties": {"probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}}
+    },
+    {
+        "name": "step_target",
+        "description": "单步执行目标 Cortex-M 指令 (1..64 步) 并返回新 PC/LR/SP",
+        "inputSchema": {"type": "object", "properties": {"count": {"type": "integer", "default": 1}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}}
+    },
+    {
+        "name": "set_breakpoint",
+        "description": "在指定代码地址设置硬件断点",
+        "inputSchema": {"type": "object", "properties": {"address": {"type": "string"}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}, "required": ["address"]}
+    },
+    {
+        "name": "clear_breakpoint",
+        "description": "移除指定地址的硬件断点",
+        "inputSchema": {"type": "object", "properties": {"address": {"type": "string"}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}, "required": ["address"]}
+    },
+    {
+        "name": "backtrace",
+        "description": "抓取当前调用栈帧 (PC/LR/SP 启发式回溯) 并可选结合 ELF/AXF 解析函数名",
+        "inputSchema": {"type": "object", "properties": {"axf_path": {"type": "string"}, "max_depth": {"type": "integer", "default": 16}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}}
+    },
+    {
+        "name": "verify_flash",
+        "description": "分块回读目标 Flash 并与本地 .bin/.hex 固件逐字节及 CRC32 校验比对",
+        "inputSchema": {"type": "object", "properties": {"file_path": {"type": "string"}, "offset": {"type": "integer"}, "base_address": {"type": "integer"}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}, "required": ["file_path"]}
+    },
+    {
+        "name": "read_jscope_samples",
+        "description": "读取 JScope 后台采集环形缓冲区的最新变量采样点及 min/max/mean 统计",
+        "inputSchema": {"type": "object", "properties": {"max_samples": {"type": "integer", "default": 200}, "clear": {"type": "boolean", "default": False}}}
+    },
+    {
+        "name": "erase_flash",
+        "description": "全片擦除目标 MCU Flash (不可逆破坏性操作)",
+        "inputSchema": {"type": "object", "properties": {"probe_id": {"type": "string"}, "target_override": {"type": "string"}, "pack_path": {"type": "string"}, "frequency": {"type": "integer"}}}
+    },
+    {
+        "name": "read_rtt",
+        "description": "读取活跃 SEGGER RTT Up 通道环形缓存日志",
+        "inputSchema": {"type": "object", "properties": {"max_bytes": {"type": "integer", "default": 8192}, "clear_buffer": {"type": "boolean", "default": True}}}
+    },
+    {
+        "name": "send_rtt",
+        "description": "向活跃 SEGGER RTT Down 通道写入命令或数据",
+        "inputSchema": {"type": "object", "properties": {"data": {"type": "string"}}, "required": ["data"]}
+    },
+    {
+        "name": "parse_firmware_functions",
+        "description": "从 ELF/AXF 固件中解析所有函数符号、起始地址与代码大小",
+        "inputSchema": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}
+    },
+    {
+        "name": "capture_lcd_framebuffer",
+        "description": "通过 SWD 抓取目标 SRAM 显存帧缓冲 (RGB565/MONO/RGB888)",
+        "inputSchema": {"type": "object", "properties": {"address": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "pixel_format": {"type": "string"}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}}, "required": ["address", "width", "height"]}
+    },
+    {
+        "name": "sample_pc_trace",
+        "description": "对运行中目标 MCU 的 PC 指针进行统计采样并映射函数热点分布",
+        "inputSchema": {"type": "object", "properties": {"sample_count": {"type": "integer", "default": 200}, "duration_ms": {"type": "integer", "default": 1000}, "probe_id": {"type": "string"}, "target_override": {"type": "string"}}}
     }
 ]
 
@@ -3762,10 +4336,21 @@ DIRECT_TOOL_METHODS = [
     "dump_memory_to_file",
     "load_file_to_memory",
     "flash_firmware",
+    "erase_flash",
     "reset_target",
     "diagnose_hardfault",
     "start_rtt",
+    "read_rtt",
+    "send_rtt",
     "stop_rtt",
+    "hil_probe",
+    "hil_diagnose",
+    "hil_serial",
+    "hil_flash",
+    "hil_svd",
+    "hil_test",
+    "hil_analyze",
+    "hil_stream",
     "parse_axf_symbols",
     "start_jscope_sampling",
     "stop_jscope_sampling",
@@ -3791,6 +4376,14 @@ DIRECT_TOOL_METHODS = [
     "parse_firmware_functions",
     "detect_lcd_framebuffer_symbol",
     "sample_pc_trace",
+    "halt_target",
+    "resume_target",
+    "step_target",
+    "set_breakpoint",
+    "clear_breakpoint",
+    "backtrace",
+    "verify_flash",
+    "read_jscope_samples",
 ]
 
 
@@ -3846,7 +4439,11 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
     if name=='acknowledge_flash_recovery':
         from flash_control import acknowledge_recovery
         return acknowledge_recovery(arguments['probe_id'],arguments.get('confirmation'))
-    if name in ('write_memory','write_memory_byte','load_file_to_memory','flash_firmware','reset_target','svd_write_register','svd_write_field'):
+    if name in (
+        'write_memory', 'write_memory_byte', 'load_file_to_memory', 'flash_firmware',
+        'erase_flash', 'reset_target', 'halt_target', 'resume_target', 'step_target',
+        'set_breakpoint', 'clear_breakpoint', 'svd_write_register', 'svd_write_field'
+    ):
         from flash_control import require_recovered
         selected = arguments.get('probe_id') or _PersistentProbePool.active_probe_id()
         if not selected:
@@ -3855,6 +4452,20 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
                 selected = probes[0]['unique_id']
         if selected:
             require_recovered(selected)
+    hardware_methods = {
+        'read_core_registers', 'read_memory', 'write_memory', 'write_memory_byte',
+        'dump_memory_to_file', 'load_file_to_memory', 'flash_firmware', 'verify_flash',
+        'erase_flash', 'reset_target', 'halt_target', 'resume_target', 'step_target',
+        'set_breakpoint', 'clear_breakpoint', 'backtrace', 'diagnose_hardfault',
+        'capture_lcd_framebuffer', 'read_framebuffer_raw', 'native_svd_assert',
+        'capture_hil_evidence', 'sample_pc_trace',
+        'svd_read_register', 'svd_read_all_registers', 'svd_write_register', 'svd_write_field',
+        'start_rtt', 'start_jscope_sampling',
+    }
+    if name in hardware_methods:
+        for controller in (RTTController, JScopeController):
+            if controller._running or (controller._thread and controller._thread.is_alive()):
+                raise RuntimeError('Debug probe is occupied by RTT/JScope; stop the active stream before another SWD operation')
     if name in ('get_debug_capabilities','analyze_instrumentation','analyze_crash_bundle','analyze_power_capture','start_debug_analysis','get_debug_analysis_status','stop_debug_analysis','get_debug_analysis_result'):
         from debug_service import dispatch
         return dispatch(name,arguments)
@@ -3865,10 +4476,18 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         requested = arguments.get('probe_ids', [])
         if any(p not in available for p in requested):
             raise ValueError('Probe scope requires complete connected probe IDs')
+        inherited_os_lock = bool(arguments.get('inherited_os_lock', False))
         leases = []
         try:
             for probe in requested:
-                leases.append(ProbeLease(probe, allow_nested=True))
+                leases.append(
+                    ProbeLease(
+                        probe,
+                        allow_nested=True,
+                        cross_thread=True,
+                        inherited_os_lock=inherited_os_lock,
+                    )
+                )
         except Exception:
             for lease in leases: lease.close()
             raise
@@ -3878,9 +4497,11 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         from elftools.elf.elffile import ELFFile
         with open(arguments['axf_path'], 'rb') as source:
             table = ELFFile(source).get_section_by_name('.symtab')
-            matches = table.get_symbol_by_name(arguments['symbol']) if table else []
-            if len(matches or []) != 1: raise ValueError('Symbol must resolve uniquely')
-            return {'address': int(matches[0]['st_value'])}
+            raw_matches = table.get_symbol_by_name(arguments['symbol']) if table else []
+            matches = [m for m in (raw_matches or []) if m['st_shndx'] != 'SHN_UNDEF']
+            if len(matches) != 1:
+                raise ValueError('Symbol must resolve uniquely (excluding undefined symbols)')
+            return {'address': int(matches[0]['st_value']), 'size': int(matches[0]['st_size'])}
     if name == 'read_framebuffer_raw':
         p = arguments
         width, height = int(p['width']), int(p['height'])
@@ -3964,17 +4585,6 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         return {'valid': True, 'plan': plan}
     probe_id = arguments.get("probe_id")
     target_override = arguments.get("target_override")
-    hardware_methods = {
-        'read_core_registers', 'read_memory', 'write_memory', 'write_memory_byte',
-        'dump_memory_to_file', 'load_file_to_memory', 'flash_firmware', 'reset_target',
-        'diagnose_hardfault', 'capture_lcd_framebuffer', 'sample_pc_trace',
-        'svd_read_register', 'svd_read_all_registers', 'svd_write_register', 'svd_write_field',
-        'start_rtt', 'start_jscope_sampling',
-    }
-    if name in hardware_methods:
-        for controller in (RTTController, JScopeController):
-            if controller._running or (controller._thread and controller._thread.is_alive()):
-                raise RuntimeError('Debug probe is occupied by RTT/JScope; stop the active stream before another SWD operation')
 
     if name == 'read_memory_image':
         address = int(str(arguments['address']), 0)
@@ -3992,18 +4602,36 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         if not str(path).lower().endswith('.bin'):
             raise ValueError('Memory image must be a BIN or Intel HEX file')
         with open(path, 'rb') as image:
+            image.seek(0, os.SEEK_END)
+            file_len = image.tell()
+            if address >= file_len:
+                raise ValueError(f'BIN file offset 0x{address:X} exceeds file length {file_len}')
+            image.seek(address)
             return list(image.read(count))
     if name == "list_probes":
         return PyOCDController.list_probes()
     elif name == "read_core_registers":
-        return PyOCDController.read_core_registers(probe_id, target_override)
+        return PyOCDController.read_core_registers(
+            probe_id,
+            target_override,
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
     elif name == "read_memory":
         address = arguments["address"]
         if isinstance(address, str):
             address = int(address.strip(), 0)
         count = int(arguments.get("count", 64))
         compact = bool(arguments.get("compact", False))
-        return PyOCDController.read_memory(address, count, probe_id, target_override, frequency=arguments.get('frequency'), compact=compact)
+        return PyOCDController.read_memory(
+            address,
+            count,
+            probe_id,
+            target_override,
+            frequency=arguments.get('frequency'),
+            pack_path=arguments.get('pack_path'),
+            compact=compact,
+        )
     elif name == "write_memory":
         address = arguments["address"]
         if isinstance(address, str):
@@ -4011,44 +4639,105 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         value = arguments["value"]
         if isinstance(value, str):
             value = int(value.strip(), 0)
-        return PyOCDController.write_memory(address, value, probe_id, target_override, frequency=arguments.get('frequency'))
+        return PyOCDController.write_memory(
+            address,
+            value,
+            probe_id,
+            target_override,
+            frequency=arguments.get('frequency'),
+            pack_path=arguments.get('pack_path'),
+        )
     elif name == "write_memory_byte":
-        address = arguments["address"]
-        if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
-        value = arguments["value"]
-        if isinstance(value, str):
-            value = int(value, 16 if value.startswith("0x") else 10)
-        return PyOCDController.write_memory_byte(address, value, probe_id, target_override, frequency=arguments.get('frequency'))
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
+        value = parse_int_flexible(arguments["value"])
+        return PyOCDController.write_memory_byte(
+            address,
+            value,
+            probe_id,
+            target_override,
+            frequency=arguments.get('frequency'),
+            pack_path=arguments.get('pack_path'),
+        )
     elif name == "dump_memory_to_file":
-        address = arguments["address"]
-        if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
         count = int(arguments["count"])
         file_path = arguments["file_path"]
         freq = arguments.get("frequency")
         if isinstance(freq, str):
-            freq = int(freq, 16 if freq.startswith("0x") else 10)
-        return PyOCDController.dump_memory_to_file(address, count, file_path, probe_id, target_override, frequency=freq)
+            freq = parse_int_flexible(freq)
+        return PyOCDController.dump_memory_to_file(
+            address,
+            count,
+            file_path,
+            probe_id,
+            target_override,
+            frequency=freq,
+            pack_path=arguments.get("pack_path"),
+        )
     elif name == "load_file_to_memory":
-        address = arguments["address"]
-        if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
         file_path = arguments["file_path"]
-        return PyOCDController.load_file_to_memory(address, file_path, probe_id, target_override)
+        freq = arguments.get("frequency")
+        if isinstance(freq, str):
+            freq = parse_int_flexible(freq)
+        return PyOCDController.load_file_to_memory(
+            address,
+            file_path,
+            probe_id,
+            target_override,
+            frequency=freq,
+            pack_path=arguments.get("pack_path"),
+        )
     elif name == "flash_firmware":
-        file_path = arguments["file_path"]
+        from mcp_ai_tools import parse_int_flexible
+        file_path = arguments.get("file_path") or arguments.get("path")
+        if not file_path:
+            raise KeyError("file_path")
         pack_path = arguments.get("pack_path")
         freq = arguments.get("frequency")
         if isinstance(freq, str):
-            freq = int(freq, 16 if freq.startswith("0x") else 10)
-        return PyOCDController.flash_firmware(file_path, target_override, probe_id, pack_path=pack_path, frequency=freq, after_flash=arguments.get('after_flash', 'reset'), control=arguments.get('control'))
+            freq = parse_int_flexible(freq)
+        base_addr = arguments.get("offset")
+        if base_addr is None:
+            base_addr = arguments.get("base_address")
+        if isinstance(base_addr, str) and base_addr.strip():
+            base_addr = parse_int_flexible(base_addr)
+        elif isinstance(base_addr, int):
+            base_addr = int(base_addr)
+        else:
+            base_addr = None
+        return PyOCDController.flash_firmware(
+            file_path,
+            target_override,
+            probe_id,
+            pack_path=pack_path,
+            frequency=freq,
+            after_flash=arguments.get('after_flash', 'reset'),
+            control=arguments.get('control'),
+            base_address=base_addr,
+        )
+    elif name == "erase_flash":
+        from mcp_ai_tools import parse_int_flexible
+        pack_path = arguments.get("pack_path")
+        freq = arguments.get("frequency")
+        if isinstance(freq, str):
+            freq = parse_int_flexible(freq)
+        return PyOCDController.erase_flash(target_override, probe_id, pack_path=pack_path, frequency=freq)
     elif name == "reset_target":
         halt = bool(arguments.get("halt", False))
         return PyOCDController.reset_target(halt, probe_id, target_override, frequency=arguments.get('frequency'), pack_path=arguments.get('pack_path'))
     elif name == "diagnose_hardfault":
         axf_path = arguments.get("axf_path")
-        return PyOCDController.diagnose_hardfault(probe_id, target_override, axf_path)
+        return PyOCDController.diagnose_hardfault(
+            probe_id,
+            target_override,
+            axf_path,
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
     elif name == "detect_rtos_kernel":
         elf_path = arguments["elf_path"]
         return PyOCDController.detect_rtos_kernel(elf_path)
@@ -4072,7 +4761,7 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         file_path = arguments["file_path"]
         return AxfSymbolParser.detect_lcd_framebuffer_symbol(file_path)
     elif name == "sample_pc_trace":
-        count = int(arguments.get("count", 500))
+        count = int(arguments.get("count") or arguments.get("sample_count") or 500)
         trace_caller = bool(arguments.get("trace_caller", False))
         freq = arguments.get("frequency")
         if isinstance(freq, str):
@@ -4100,6 +4789,13 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
             raise
     elif name == "stop_rtt":
         return RTTController.stop_rtt()
+    elif name == "read_rtt":
+        return RTTController.read_rtt(
+            max_bytes=int(arguments.get("max_bytes", 4096)),
+            clear_buffer=bool(arguments.get("clear_buffer", True)),
+        )
+    elif name == "send_rtt":
+        return RTTController.send_rtt(str(arguments.get("data", "")))
     elif name == "parse_axf_symbols":
         file_path = arguments["file_path"]
         kw = arguments.get("filter_keyword")
@@ -4153,34 +4849,28 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         return SvdManager.get_registers(device_name, peripheral_name, custom_svd)
     elif name == "svd_read_register":
         from svd_manager import SvdManager
-        address = arguments["address"]
-        if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
         return SvdManager.read_register(address, probe_id, target_override)
     elif name == "svd_read_all_registers":
         from svd_manager import SvdManager
+        from mcp_ai_tools import parse_int_flexible
         addresses = arguments["addresses"]
-        int_addrs = [int(a, 16 if isinstance(a, str) and a.startswith("0x") else 10) for a in addresses]
+        int_addrs = [parse_int_flexible(a) for a in addresses]
         return SvdManager.read_all_registers(int_addrs, probe_id, target_override)
     elif name == "svd_write_register":
         from svd_manager import SvdManager
-        address = arguments["address"]
-        if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
-        value = arguments["value"]
-        if isinstance(value, str):
-            value = int(value, 16 if value.startswith("0x") else 10)
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
+        value = parse_int_flexible(arguments["value"])
         return SvdManager.write_register(address, value, probe_id, target_override)
     elif name == "svd_write_field":
         from svd_manager import SvdManager
-        address = arguments["address"]
-        if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
         bit_offset = int(arguments["bit_offset"])
         bit_width = int(arguments["bit_width"])
-        field_val = arguments["field_value"]
-        if isinstance(field_val, str):
-            field_val = int(field_val, 16 if field_val.startswith("0x") else 10)
+        field_val = parse_int_flexible(arguments["field_value"])
         return SvdManager.write_field(address, bit_offset, bit_width, field_val, probe_id, target_override)
     elif name == "svd_import_pack":
         from svd_manager import SvdManager
@@ -4255,7 +4945,7 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         max_bytes = int(arguments.get("max_bytes", 4096))
         timeout = float(arguments.get("timeout", 0.5))
         fmt = str(arguments.get("format", "text"))
-        clear_buf = bool(arguments.get("clear_buffer", False))
+        clear_buf = bool(arguments.get("clear_buffer", True))
         include_tx = bool(arguments.get("include_tx", False))
         return SerialController.read_data(
             port_name=port_name,
@@ -4282,6 +4972,75 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
             output_format=output_format,
             overlap_strategy=overlap_strategy,
             pad_byte=pad_byte
+        )
+    elif name == "halt_target":
+        return PyOCDController.halt_target(
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
+    elif name == "resume_target":
+        return PyOCDController.resume_target(
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
+    elif name == "step_target":
+        return PyOCDController.step_target(
+            count=int(arguments.get("count", 1)),
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
+    elif name == "set_breakpoint":
+        from mcp_ai_tools import parse_int_flexible
+        addr = parse_int_flexible(arguments["address"])
+        return PyOCDController.set_breakpoint(
+            address=addr,
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
+    elif name == "clear_breakpoint":
+        from mcp_ai_tools import parse_int_flexible
+        addr = parse_int_flexible(arguments["address"])
+        return PyOCDController.clear_breakpoint(
+            address=addr,
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
+    elif name == "backtrace":
+        return PyOCDController.backtrace(
+            axf_path=arguments.get("axf_path") or arguments.get("elf_path"),
+            max_depth=int(arguments.get("max_depth", 16)),
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            frequency=arguments.get("frequency"),
+            pack_path=arguments.get("pack_path"),
+        )
+    elif name == "verify_flash":
+        raw_base = arguments.get("base_address")
+        if raw_base is None:
+            raw_base = arguments.get("offset")
+        base_addr = (int(raw_base, 0) if isinstance(raw_base, str) else int(raw_base)) if raw_base is not None else None
+        return PyOCDController.verify_flash(
+            file_path=arguments["file_path"],
+            base_address=base_addr,
+            probe_id=arguments.get("probe_id"),
+            target_override=arguments.get("target_override"),
+            pack_path=arguments.get("pack_path"),
+            frequency=arguments.get("frequency"),
+        )
+    elif name == "read_jscope_samples":
+        return JScopeController.read_samples(
+            max_samples=int(arguments.get("max_samples", 200)),
+            clear=bool(arguments.get("clear", False)),
         )
     elif name == "merge_bin_files":
         files = arguments["files"]
@@ -4405,24 +5164,58 @@ def main():
             write_response({"jsonrpc": "2.0", "result": res, "id": req_id_val})
         except Exception as exc:
             logger.error(f"Error handling method '{method_val}': {exc}\n{traceback.format_exc()}")
+            err_code = -32601 if "Method not found" in str(exc) else -32603
             write_response({
                 "jsonrpc": "2.0",
                 "error": {
-                    "code": -32603,
+                    "code": err_code,
                     "message": str(exc),
                     "data": traceback.format_exc()
                 },
                 "id": req_id_val
             })
 
+    def _cleanup_all_resources():
+        try:
+            if RTTController._running:
+                RTTController.stop_rtt()
+        except Exception:
+            pass
+        try:
+            if JScopeController._running:
+                JScopeController.stop_sampling()
+        except Exception:
+            pass
+        try:
+            for p_name in list(SerialController._ports.keys()):
+                try:
+                    SerialController.close_port(p_name)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            _PersistentProbePool.release_all()
+        except Exception:
+            pass
+        try:
+            while _NATIVE_PROBE_LEASES:
+                lease = _NATIVE_PROBE_LEASES.pop()
+                try:
+                    lease.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     while True:
         try:
             line = sys.stdin.readline()
             if not line:
-                # EOF: Drain in-flight tasks, release USB probe leases cleanly before exit
-                logger.info("stdin closed (EOF), draining in-flight tasks and releasing probes.")
+                # EOF: Drain in-flight tasks, release USB probe/RTT/JScope/serial resources cleanly before exit
+                logger.info("stdin closed (EOF), draining in-flight tasks and releasing all resources.")
                 executor.shutdown(wait=True)
-                _PersistentProbePool.release_all()
+                _cleanup_all_resources()
                 os._exit(0)
 
             line = line.strip()
@@ -4450,7 +5243,7 @@ def main():
             # Lightweight protocol methods answer immediately on main thread (never blocked by slow flash/analysis)
             if method in ("shutdown", "exit"):
                 executor.shutdown(wait=True)
-                _PersistentProbePool.release_all()
+                _cleanup_all_resources()
                 write_response({"jsonrpc": "2.0", "result": "ok", "id": req_id})
                 logger.info("Explicit shutdown requested via RPC. Exiting.")
                 os._exit(0)
@@ -4460,7 +5253,11 @@ def main():
                     "jsonrpc": "2.0",
                     "result": {
                         "protocolVersion": requested or MCP_DEFAULT_PROTOCOL_VERSION,
-                        "capabilities": {"tools": {"listChanged": False}},
+                        "capabilities": {
+                            "tools": {"listChanged": False},
+                            "resources": {"subscribe": False, "listChanged": False},
+                            "prompts": {"listChanged": False},
+                        },
                         "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
                         "instructions": MCP_AI_INSTRUCTIONS,
                     },
@@ -4468,6 +5265,159 @@ def main():
                 })
             elif method == "ping":
                 write_response({"jsonrpc": "2.0", "result": {}, "id": req_id})
+            elif method == "resources/list":
+                write_response({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "resources": [
+                            {
+                                "uri": "hil://status",
+                                "name": "Live Hardware & Session Status",
+                                "description": "Active SWD probes, serial ports, RTT/JScope stream state.",
+                                "mimeType": "application/json",
+                            },
+                            {
+                                "uri": "hil://capabilities",
+                                "name": "HIL Debugger Capabilities",
+                                "description": "Supported SWD, serial, flashing, SVD, and analysis capabilities.",
+                                "mimeType": "application/json",
+                            },
+                            {
+                                "uri": "hil://ui/state",
+                                "name": "Desktop UI & Hardware Bridge State",
+                                "description": "Live Desktop UI serial sessions and MCP control_mode (shared/ui_locked).",
+                                "mimeType": "application/json",
+                            },
+                            {
+                                "uri": "hil://serial/ports",
+                                "name": "Available Serial Ports",
+                                "description": "Currently enumerated serial ports.",
+                                "mimeType": "application/json",
+                            },
+                        ]
+                    },
+                    "id": req_id,
+                })
+            elif method == "resources/read":
+                uri = str(params.get("uri") or "")
+                try:
+                    if uri == "hil://status":
+                        payload = {
+                            "server": MCP_SERVER_NAME,
+                            "version": MCP_SERVER_VERSION,
+                            "probes": PyOCDController.list_probes(),
+                            "serial_ports": SerialController.list_ports(),
+                            "rtt_running": bool(RTTController._running),
+                            "jscope_running": bool(JScopeController._running),
+                        }
+                    elif uri == "hil://capabilities":
+                        payload = dispatch_tool("get_debug_capabilities", {})
+                    elif uri == "hil://ui/state":
+                        payload = dispatch_tool("get_ui_state", {})
+                    elif uri == "hil://serial/ports":
+                        payload = {"ports": SerialController.list_ports()}
+                    else:
+                        write_response({
+                            "jsonrpc": "2.0",
+                            "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+                            "id": req_id,
+                        })
+                        continue
+                    write_response({
+                        "jsonrpc": "2.0",
+                        "result": {
+                            "contents": [{
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                            }]
+                        },
+                        "id": req_id,
+                    })
+                except Exception as exc:
+                    write_response({
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32603, "message": str(exc)},
+                        "id": req_id,
+                    })
+            elif method == "prompts/list":
+                write_response({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "prompts": [
+                            {
+                                "name": "triage_hardfault",
+                                "description": "Step-by-step Cortex-M HardFault diagnosis using hil_diagnose and ELF symbolization.",
+                                "arguments": [
+                                    {"name": "axf_path", "description": "Optional path to .axf/.elf firmware", "required": False},
+                                    {"name": "port_name", "description": "Optional serial port for recent log tail", "required": False},
+                                ],
+                            },
+                            {
+                                "name": "flash_and_verify",
+                                "description": "Inspect firmware image, flash target, verify Flash readback, and verify serial boot banner.",
+                                "arguments": [
+                                    {"name": "file_path", "description": "Path to .bin/.hex/.elf firmware", "required": True},
+                                    {"name": "port_name", "description": "Optional serial port to check boot log", "required": False},
+                                ],
+                            },
+                            {
+                                "name": "serial_command_test",
+                                "description": "Send a command over serial and assert expected response with hil_serial(action='send_and_expect').",
+                                "arguments": [
+                                    {"name": "port_name", "description": "Serial port name", "required": True},
+                                    {"name": "command", "description": "Command string to send", "required": True},
+                                    {"name": "expect", "description": "Expected response substring", "required": True},
+                                ],
+                            },
+                        ]
+                    },
+                    "id": req_id,
+                })
+            elif method == "prompts/get":
+                pname = str(params.get("name") or "")
+                pargs = params.get("arguments") or {}
+                if pname in ("triage_hardfault", "hardfault-triage"):
+                    axf = pargs.get("axf_path") or pargs.get("elf_path") or "<path/to/firmware.axf>"
+                    port = pargs.get("port_name") or "<optional COM port>"
+                    msg = (
+                        f"Diagnose the target MCU crash:\n"
+                        f"1. Call `hil_diagnose(axf_path='{axf}', port_name='{port}', allow_halt=true)`.\n"
+                        f"2. Inspect CFSR/HFSR/BFAR/MMFAR, stacked PC/LR, and symbolized frames.\n"
+                        f"3. If needed, call `hil_probe(action='backtrace', axf_path='{axf}')` or `batch_read_mem` around SP/BFAR."
+                    )
+                elif pname in ("flash_and_verify", "flash-and-verify"):
+                    fp = pargs.get("file_path") or "<firmware.bin>"
+                    port = pargs.get("port_name") or "<optional COM port>"
+                    msg = (
+                        f"Flash and verify `{fp}`:\n"
+                        f"1. Call `hil_flash(action='inspect', file_path='{fp}')`.\n"
+                        f"2. Call `hil_flash(action='flash_and_verify', file_path='{fp}', after_flash='reset')`.\n"
+                        f"3. Verify boot log on `{port}` via `hil_serial(action='send_and_expect')`."
+                    )
+                elif pname in ("serial_command_test", "uart-bringup-check"):
+                    port = pargs.get("port_name") or "COM3"
+                    cmd = pargs.get("command") or "AT+VER"
+                    exp = pargs.get("expect") or "OK"
+                    msg = (
+                        f"Run an atomic serial command check on `{port}`:\n"
+                        f"Call `hil_serial(action='send_and_expect', port_name='{port}', data='{cmd}', append_crlf=true, expect='{exp}', timeout_ms=2000)`."
+                    )
+                else:
+                    write_response({
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32602, "message": f"Unknown prompt: {pname}"},
+                        "id": req_id,
+                    })
+                    continue
+                write_response({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "description": f"Workflow prompt for {pname}",
+                        "messages": [{"role": "user", "content": {"type": "text", "text": msg}}],
+                    },
+                    "id": req_id,
+                })
             elif method == "tools/list" or method == "list_tools":
                 write_response({"jsonrpc": "2.0", "result": {"tools": active_mcp_tools}, "id": req_id})
             else:

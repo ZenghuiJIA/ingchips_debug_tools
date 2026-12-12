@@ -27,6 +27,14 @@ def get_version() -> str:
 
 
 def main():
+    if not (ROOT_DIR / "package.json").exists():
+        print(
+            "[DEPRECATED] scripts/package_linux_tarball.py is a legacy v1.3 Tauri packager.\n"
+            "In v1.4+ (Native GPUI), use:\n"
+            "  python3 scripts/package_gpui_release.py v1.4.0 --require-sidecars",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     version = get_version()
     pkg_name = f"AI-HIL-Debugger-{version}-linux-x86_64"
     stage_dir = RELEASE_DIR / pkg_name

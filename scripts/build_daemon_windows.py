@@ -29,16 +29,18 @@ NATIVE_TARGET_PATHS = [
     ROOT_DIR / "src-tauri" / "binaries" / "hil-native.exe",
 ]
 
+def _read_workspace_version() -> str:
+    cargo_toml = ROOT_DIR / "src-tauri" / "gpui-app" / "Cargo.toml"
+    for line in cargo_toml.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("version") and "=" in s:
+            return s.split("=", 1)[1].strip().strip('"').strip("'")
+    raise RuntimeError(f"Could not resolve version from {cargo_toml}")
+
+
 def kill_locking_processes():
-    """Terminate any background instances holding locks on the target binary."""
-    print("[1/5] Checking and stopping running daemon instances...")
-    if sys.platform == "win32":
-        try:
-            subprocess.run(["taskkill", "/f", "/im", OUT_EXE_NAME], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.5)
-        except Exception:
-            pass
-    print("  [OK] Process lock cleared.")
+    """No-op safety guard: never kill arbitrary unrelated processes by image name."""
+    print("[1/5] Skipping global taskkill to preserve active user debugging sessions.")
 
 def build_executable():
     """Invoke PyInstaller to build the standalone onefile executable."""
@@ -108,7 +110,14 @@ def build_executable():
         "--hidden-import", "map_analyzer",
         "--hidden-import", "svd_manager",
         "--hidden-import", "hardfault_analyzer",
+        "--hidden-import", "mcp_ai_tools",
+        "--hidden-import", "rtos_tracer",
+        "--hidden-import", "lcd_mirror",
         "--hidden-import", "hil.worker",
+        "--hidden-import", "hil.runner",
+        "--hidden-import", "hil.config",
+        "--hidden-import", "hil.report",
+        "--hidden-import", "hil.stream",
         "--hidden-import", "hil.replay",
         "--hidden-import", "hil.codec",
         "--hidden-import", "hil.plugins",
@@ -178,7 +187,7 @@ def verify_mcp_protocol(exe_path: Path):
         raise RuntimeError(err)
     responses = [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
     assert [r["id"] for r in responses] == [1, 2, 3, 4, 5], responses
-    expected_version = json.loads((ROOT_DIR / 'package.json').read_text(encoding='utf-8'))['version']
+    expected_version = _read_workspace_version()
     assert responses[0]["result"]["serverInfo"]["version"] == expected_version
     assert len(responses[1]["result"]["tools"]) >= 7
     assert responses[2]["result"]["isError"] is True
@@ -201,22 +210,51 @@ def build_native_codec():
             print(f'[IN USE] {target}; native codec available in {source}')
 
 
+def _export_mcp_catalogs():
+    sys.path.insert(0, str(SRC_ENTRY.parent))
+    import daemon_entry
+    import mcp_ai_tools
+    catalog = {'tools': daemon_entry.MCP_TOOLS}
+    compact_catalog = {'tools': mcp_ai_tools.COMPACT_MCP_TOOLS}
+    for folder in [
+        ROOT_DIR / 'build_dist',
+        SRC_ENTRY.parent,
+        ROOT_DIR / 'src-tauri/binaries',
+        ROOT_DIR / 'bin',
+        ROOT_DIR / 'src-tauri/target/release',
+        ROOT_DIR / 'src-tauri/target/debug',
+    ]:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'mcp-tools.json').write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding='utf-8')
+        (folder / 'mcp-tools-compact.json').write_text(json.dumps(compact_catalog, ensure_ascii=False, indent=2), encoding='utf-8')
+
+
+def _atomic_copy_windows(source: Path, target: Path):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_name(target.name + '.new')
+    shutil.copy2(source, staging)
+    try:
+        os.replace(staging, target)
+    except PermissionError:
+        staging.unlink(missing_ok=True)
+        print(f'[IN USE] {target}; latest binary available in {source}')
+
+
 def build_native_runtime():
+    # Regenerate JSON catalogs BEFORE compiling hil-native so include_str! embeds the latest schema.
+    _export_mcp_catalogs()
     subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'hil-runtime', '--bin', 'hil-native'], cwd=ROOT_DIR / 'src-tauri', check=True)
     source = ROOT_DIR / 'src-tauri/target/release/hil-native.exe'
     output = ROOT_DIR / 'build_dist/hil-native.exe'
-    shutil.copy2(source, output)
-    (ROOT_DIR / 'bin').mkdir(parents=True, exist_ok=True)
-    shutil.copy2(output, ROOT_DIR / 'bin' / 'hil-native.exe')
-    sys.path.insert(0, str(SRC_ENTRY.parent))
-    import daemon_entry
-    catalog = {'tools': daemon_entry.MCP_TOOLS}
-    for folder in [ROOT_DIR / 'build_dist', SRC_ENTRY.parent, ROOT_DIR / 'src-tauri/binaries', ROOT_DIR / 'src-tauri/target/release', ROOT_DIR / 'src-tauri/target/debug']:
+    _atomic_copy_windows(source, output)
+    _atomic_copy_windows(output, ROOT_DIR / 'bin' / 'hil-native.exe')
+    for folder in [SRC_ENTRY.parent, ROOT_DIR / 'src-tauri/binaries', ROOT_DIR / 'src-tauri/target/release', ROOT_DIR / 'src-tauri/target/debug']:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'mcp-tools.json').write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding='utf-8')
-        if folder != ROOT_DIR / 'build_dist':
-            shutil.copy2(ROOT_DIR / 'build_dist/hil-python-worker.exe', folder / 'hil-python-worker.exe')
-            shutil.copy2(output, folder / 'hil-native.exe')
+        worker_src = ROOT_DIR / 'build_dist/hil-python-worker.exe'
+        if worker_src.is_file():
+            _atomic_copy_windows(worker_src, folder / 'hil-python-worker.exe')
+        if folder != ROOT_DIR / 'src-tauri/target/release':
+            _atomic_copy_windows(output, folder / 'hil-native.exe')
     return output
 
 
@@ -232,8 +270,7 @@ def main():
         verify_mcp_protocol(native_runtime)
         sync_binaries(native_runtime, dist_dir, work_dir)
         if "--daemon-only" not in sys.argv:
-            from package_release import package
-            package(daemon_source=native_runtime)
+            subprocess.check_call([sys.executable, str(ROOT_DIR / "scripts" / "package_gpui_release.py"), f"v{_read_workspace_version()}"])
         print("\n" + "=" * 65)
         print(" [ALL COMPLETE] Standalone MCP Daemon compiled and verified!")
         print("=" * 65)

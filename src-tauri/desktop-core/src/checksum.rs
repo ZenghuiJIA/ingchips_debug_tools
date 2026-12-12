@@ -57,22 +57,70 @@ pub fn append_checksum(data: &mut Vec<u8>, algo: ChecksumAlgo) {
 }
 
 pub fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = input
-        .replace("0x", "")
-        .replace("0X", "")
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '-' && *c != ':')
-        .collect();
-    if cleaned.is_empty() {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 2 != 0 {
+
+    // If separated by whitespace/delimiters and using 0x prefixes (e.g. "0x1 0x0A, 0xFF"),
+    // parse token-by-token so short tokens like "0x1" don't merge across boundaries.
+    if trimmed.contains("0x") || trimmed.contains("0X") {
+        let mut out = Vec::new();
+        for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | '-' | ':' | ';'))
+        {
+            if tok.is_empty() {
+                continue;
+            }
+            let hex_part = tok
+                .strip_prefix("0x")
+                .or_else(|| tok.strip_prefix("0X"))
+                .unwrap_or(tok);
+            if hex_part.is_empty() {
+                return Err(format!("无效的十六进制令牌: {}", tok));
+            }
+            if !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("包含非十六进制字符: {}", tok));
+            }
+            if hex_part.len() <= 2 {
+                let byte = u8::from_str_radix(hex_part, 16)
+                    .map_err(|_| format!("无效的十六进制字节: {}", tok))?;
+                out.push(byte);
+            } else if hex_part.len() % 2 == 0 {
+                let bytes = hex_part.as_bytes();
+                for pair in bytes.chunks_exact(2) {
+                    let s = std::str::from_utf8(pair).map_err(|_| "无效 UTF-8 字节".to_string())?;
+                    let byte = u8::from_str_radix(s, 16)
+                        .map_err(|_| format!("无效的十六进制字节: {}", s))?;
+                    out.push(byte);
+                }
+            } else {
+                return Err(format!("HEX 令牌长度必须为偶数: {}", tok));
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut hex_chars: Vec<u8> = Vec::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() || matches!(ch, ',' | '-' | ':' | ';') {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return Err(format!("无效的十六进制字符: '{}'", ch));
+        }
+        hex_chars.push(ch as u8);
+    }
+    if hex_chars.is_empty() {
+        return Ok(Vec::new());
+    }
+    if hex_chars.len() % 2 != 0 {
         return Err("HEX 字符串长度必须为偶数".to_string());
     }
-    let mut out = Vec::with_capacity(cleaned.len() / 2);
-    for i in (0..cleaned.len()).step_by(2) {
-        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
-            .map_err(|_| format!("无效的十六进制字节: {}", &cleaned[i..i + 2]))?;
+    let mut out = Vec::with_capacity(hex_chars.len() / 2);
+    for pair in hex_chars.chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|_| "无效 HEX 字符".to_string())?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("无效的十六进制字节: {}", s))?;
         out.push(byte);
     }
     Ok(out)
@@ -98,5 +146,14 @@ mod tests {
         append_checksum(&mut frame, ChecksumAlgo::Crc16Modbus);
         assert!(validate_modbus_crc(&frame));
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn parse_hex_bytes_never_panics_on_non_ascii_and_handles_0x_tokens() {
+        // Previously "AA，，55" panicked mid-UTF-8 codepoint (aborted the app).
+        assert!(parse_hex_bytes("AA，，55").is_err());
+        assert!(parse_hex_bytes("中文HEX").is_err());
+        assert_eq!(parse_hex_bytes("0x1 0x2, 0x0A 0xFF").unwrap(), vec![0x01, 0x02, 0x0A, 0xFF]);
+        assert_eq!(parse_hex_bytes("0xAA55 0x0D0A").unwrap(), vec![0xAA, 0x55, 0x0D, 0x0A]);
     }
 }

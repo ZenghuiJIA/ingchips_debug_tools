@@ -4,7 +4,7 @@ use probe_rs::architecture::arm::{dp::DpAddress, ArmProbeInterface, FullyQualifi
 use probe_rs::probe::{list::Lister, WireProtocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ pub enum DebugBackendMode {
     /// Full PyOCD backend (upgraded with Persistent Session Pool + read_memory_block32).
     PyOcd = 0,
     /// Hybrid Compatibility Mode:
-    /// - High-speed SWD memory read / continuous streaming via native Rust `probe-rs` (ARM MEM-AP).
-    /// - Flash programming / CMSIS-Pack operations automatically fall back to PyOCD daemon.
+    /// - High-speed SWD memory read / continuous streaming / native RTT via Rust `probe-rs` (ARM MEM-AP).
+    /// - Flash programming / CMSIS-Pack operations automatically release native probe and hand off to PyOCD daemon.
     ProbeRsHybrid = 1,
 }
 
@@ -45,7 +45,7 @@ impl DebugBackendMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::PyOcd => "全功能 PyOCD 后端，已启用常驻探针 Session 池与 32-bit 块读取，兼容全部 CMSIS-Pack / Flash 烧录算法",
-            Self::ProbeRsHybrid => "原生 Rust probe-rs 直连 SWD MEM-AP 实现超低延迟连续读内存（零 Python/JSON 开销）；Flash 烧录自动回退 PyOCD",
+            Self::ProbeRsHybrid => "原生 Rust probe-rs 直连 SWD MEM-AP 实现超低延迟连续读内存与免驱动 RTT；Flash 烧录自动让渡并回退 PyOCD",
         }
     }
 }
@@ -66,37 +66,116 @@ pub struct ProbeSummary {
     pub backend: &'static str,
 }
 
+impl ProbeSummary {
+    /// Stable ID string suitable for passing as `probe_id` to both PyOCD and probe-rs.
+    pub fn probe_id(&self) -> String {
+        self.serial_number
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.identifier.clone())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SwdFlashOptions {
+    pub probe_id: Option<String>,
+    pub target_override: Option<String>,
+    pub swd_khz: Option<u32>,
+    pub pack_path: Option<String>,
+    pub after_flash: Option<String>,
+    pub base_address: Option<u32>,
+}
+
+struct ExclusiveSwdGuard<'a> {
+    mgr: &'a DebugProbeManager,
+}
+
+impl<'a> ExclusiveSwdGuard<'a> {
+    fn acquire(mgr: &'a DebugProbeManager, reason: &str) -> Self {
+        mgr.pause_live_watch(reason);
+        Self { mgr }
+    }
+}
+
+impl Drop for ExclusiveSwdGuard<'_> {
+    fn drop(&mut self) {
+        self.mgr.resume_live_watch();
+    }
+}
+
 struct PersistentArmHandle {
     iface: Box<dyn ArmProbeInterface>,
     speed_khz: u32,
+    probe_key: Option<String>,
     last_used: Instant,
 }
 
+/// Native SEGGER RTT Control Block state discovered via ARM MEM-AP.
+#[derive(Debug, Clone)]
+pub struct NativeRttBlock {
+    pub cb_address: u32,
+    pub max_up: u32,
+    pub max_down: u32,
+    pub up_buf_addr: u32,
+    pub up_buf_size: u32,
+    pub down_cb_offset: u32,
+    pub down_buf_addr: u32,
+    pub down_buf_size: u32,
+}
+
+impl NativeRttBlock {
+    /// Byte offset of `aDown[0]` inside `SEGGER_RTT_CB`:
+    /// 16B `acID` + 4B `MaxNumUpBuffers` + 4B `MaxNumDownBuffers` + `MaxNumUpBuffers * 24B`.
+    pub fn calc_down_cb_offset(max_up: u32) -> u32 {
+        24u32.saturating_add(max_up.saturating_mul(24))
+    }
+}
+
 const PROBE_RS_IDLE_TTL: Duration = Duration::from_secs(15);
+
+/// RAII guard that pauses GPUI Live Watch / polling loops while an exclusive SWD operation
+/// (flash, erase, HardFault, or external MCP call) owns the USB probe.
+pub struct SwdExclusiveGuard {
+    manager: Arc<DebugProbeManager>,
+}
+
+impl Drop for SwdExclusiveGuard {
+    fn drop(&mut self) {
+        self.manager.release_exclusive_slot();
+    }
+}
 
 pub struct DebugProbeManager {
     mode: AtomicU8,
     daemon: Arc<DaemonClient>,
     probe_rs_handle: Arc<Mutex<Option<PersistentArmHandle>>>,
+    exclusive_depth: AtomicUsize,
+    exclusive_label: Mutex<Option<String>>,
+    exclusive_since: Mutex<Option<Instant>>,
+    selected_probe_id: Mutex<Option<String>>,
+    rtt_block: Mutex<Option<NativeRttBlock>>,
+    rtt_active: AtomicBool,
 }
 
 impl DebugProbeManager {
     pub fn new(daemon: Arc<DaemonClient>) -> Self {
         let probe_rs_handle: Arc<Mutex<Option<PersistentArmHandle>>> = Arc::new(Mutex::new(None));
-        // Background idle-TTL reaper: releases USB probe handle after 15s inactivity
-        // so external MCP agents (Claude/Cursor/Antigravity) can claim the probe without contention.
-        let handle_ref = Arc::clone(&probe_rs_handle);
+        // Background idle-TTL reaper holding only a Weak reference so it exits cleanly on Drop.
+        let handle_weak = Arc::downgrade(&probe_rs_handle);
         std::thread::Builder::new()
             .name("probe-rs-idle-reaper".into())
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(3));
+                let Some(handle_ref) = handle_weak.upgrade() else {
+                    break;
+                };
                 if let Ok(mut guard) = handle_ref.lock() {
                     if let Some(h) = guard.as_ref() {
                         if h.last_used.elapsed() >= PROBE_RS_IDLE_TTL {
                             *guard = None;
                         }
                     }
-                }
+                };
             })
             .ok();
 
@@ -104,6 +183,12 @@ impl DebugProbeManager {
             mode: AtomicU8::new(DebugBackendMode::PyOcd as u8),
             daemon,
             probe_rs_handle,
+            exclusive_depth: AtomicUsize::new(0),
+            exclusive_label: Mutex::new(None),
+            exclusive_since: Mutex::new(None),
+            selected_probe_id: Mutex::new(None),
+            rtt_block: Mutex::new(None),
+            rtt_active: AtomicBool::new(false),
         }
     }
 
@@ -114,13 +199,94 @@ impl DebugProbeManager {
     pub fn set_mode(&self, mode: DebugBackendMode) {
         let prev = self.mode();
         if prev != mode {
-            // Release any held USB probe handle so the other backend can claim it cleanly.
             self.release_native_probe();
             self.mode.store(mode as u8, Ordering::Relaxed);
         }
     }
 
+    pub fn set_selected_probe_id(&self, probe_id: Option<String>) {
+        let normalized = probe_id.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        let mut guard = self.selected_probe_id.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != normalized {
+            *guard = normalized;
+            drop(guard);
+            self.release_native_probe();
+        }
+    }
+
+    pub fn selected_probe_id(&self) -> Option<String> {
+        self.selected_probe_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_live_watch_paused(&self) -> bool {
+        if self.exclusive_depth.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        // Auto-expire stale external MCP leases (>300s) so a crashed client cannot wedge Live Watch forever
+        let expired = {
+            let since = self.exclusive_since.lock().unwrap_or_else(|e| e.into_inner());
+            since.map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(false)
+        };
+        if expired {
+            self.exclusive_depth.store(0, Ordering::Release);
+            *self.exclusive_label.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.exclusive_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return false;
+        }
+        true
+    }
+
+    pub fn active_exclusive_operation(&self) -> Option<String> {
+        if !self.is_live_watch_paused() {
+            return None;
+        }
+        self.exclusive_label
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Acquire exclusive SWD ownership (pauses Live Watch loops and drops any open probe-rs handle).
+    pub fn enter_exclusive_operation(self: &Arc<Self>, label: impl Into<String>) -> SwdExclusiveGuard {
+        self.exclusive_depth.fetch_add(1, Ordering::AcqRel);
+        *self.exclusive_label.lock().unwrap_or_else(|e| e.into_inner()) = Some(label.into());
+        *self.exclusive_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.release_native_probe();
+        SwdExclusiveGuard {
+            manager: Arc::clone(self),
+        }
+    }
+
+    pub fn pause_live_watch(&self, label: impl Into<String>) {
+        self.exclusive_depth.fetch_add(1, Ordering::AcqRel);
+        *self.exclusive_label.lock().unwrap_or_else(|e| e.into_inner()) = Some(label.into());
+        *self.exclusive_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.release_native_probe();
+    }
+
+    pub fn resume_live_watch(&self) {
+        self.release_exclusive_slot();
+    }
+
+    fn release_exclusive_slot(&self) {
+        let prev = self
+            .exclusive_depth
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v.saturating_sub(1)))
+            .unwrap_or(0);
+        if prev <= 1 {
+            *self.exclusive_label.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     pub fn release_native_probe(&self) {
+        self.rtt_active.store(false, Ordering::Release);
+        *self.rtt_block.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut guard) = self.probe_rs_handle.lock() {
             *guard = None;
         }
@@ -143,14 +309,60 @@ impl DebugProbeManager {
             }
             DebugBackendMode::PyOcd => {
                 let val = self.daemon.call_tool("list_probes", json!({}))?;
-                Ok(vec![ProbeSummary {
-                    identifier: val.to_string(),
-                    serial_number: None,
-                    vid_pid: "PyOCD".into(),
-                    backend: "pyocd",
-                }])
+                Self::parse_pyocd_probe_list(&val)
             }
         }
+    }
+
+    fn parse_pyocd_probe_list(val: &Value) -> Result<Vec<ProbeSummary>, String> {
+        let arr = if let Some(a) = val.as_array() {
+            a
+        } else if let Some(a) = val.get("probes").and_then(|v| v.as_array()) {
+            a
+        } else if let Some(s) = val.as_str() {
+            if let Ok(Value::Array(parsed)) = serde_json::from_str::<Value>(s) {
+                return Self::parse_pyocd_probe_list(&Value::Array(parsed));
+            }
+            return Ok(Vec::new());
+        } else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let unique_id = item
+                .get("unique_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let desc = item
+                .get("description")
+                .or_else(|| item.get("product_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("SWD Probe")
+                .to_string();
+            let label = item
+                .get("type_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PyOCD")
+                .to_string();
+            if !unique_id.is_empty() || !desc.is_empty() {
+                out.push(ProbeSummary {
+                    identifier: desc,
+                    serial_number: if unique_id.is_empty() { None } else { Some(unique_id) },
+                    vid_pid: label,
+                    backend: "pyocd",
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn effective_probe_id(&self, explicit: Option<&str>) -> Option<String> {
+        explicit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.selected_probe_id())
     }
 
     /// High-speed SWD memory read using the configured backend.
@@ -160,13 +372,104 @@ impl DebugProbeManager {
         count: usize,
         swd_khz: u32,
     ) -> Result<MemoryReadResult, String> {
+        self.read_memory_for_probe(address, count, swd_khz, None)
+    }
+
+    pub fn read_memory_for_probe(
+        &self,
+        address: u32,
+        count: usize,
+        swd_khz: u32,
+        probe_id: Option<&str>,
+    ) -> Result<MemoryReadResult, String> {
         if count == 0 || count > 4096 {
             return Err("单次读取字节数必须在 1..=4096 之间".into());
         }
-        match self.mode() {
-            DebugBackendMode::ProbeRsHybrid => self.read_memory_probe_rs(address, count, swd_khz),
-            DebugBackendMode::PyOcd => self.read_memory_pyocd_fast(address, count, swd_khz),
+        if (address as u64).checked_add(count as u64).map_or(true, |end| end > 0x1_0000_0000) {
+            return Err(format!("内存读取区间 0x{:08X} + {} 超出 32 位地址空间", address, count));
         }
+        if self.is_live_watch_paused() {
+            return Err("SWD 探针正处于独占操作状态，暂缓内存读取".into());
+        }
+        let eff_probe = self.effective_probe_id(probe_id);
+        match self.mode() {
+            DebugBackendMode::ProbeRsHybrid => {
+                self.read_memory_probe_rs(address, count, swd_khz, eff_probe.as_deref())
+            }
+            DebugBackendMode::PyOcd => {
+                self.read_memory_pyocd_fast(address, count, swd_khz, eff_probe.as_deref())
+            }
+        }
+    }
+
+    /// Coalesced batch memory read for high-speed ELF Live Watch:
+    /// merges nearby addresses (gap <= 256 bytes, merged block <= 1024 bytes) into a single
+    /// SWD MEM-AP block read to maximize sampling rate (1 kHz+).
+    pub fn read_memory_batch(
+        &self,
+        regions: &[(u32, usize)],
+        swd_khz: u32,
+        probe_id: Option<&str>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if regions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut indexed: Vec<(usize, u32, usize)> = regions
+            .iter()
+            .enumerate()
+            .map(|(idx, &(addr, len))| (idx, addr, len))
+            .collect();
+        indexed.sort_by_key(|&(_, addr, _)| addr);
+
+        // Coalesce sorted regions into contiguous reads
+        let mut groups: Vec<(u32, usize, Vec<(usize, u32, usize)>)> = Vec::new();
+        for (idx, addr, len) in indexed {
+            if len == 0 || len > 4096 {
+                return Err(format!("非法批量读取长度 {} (0x{:08X})", len, addr));
+            }
+            let end_u64 = (addr as u64) + (len as u64);
+            if end_u64 > 0x1_0000_0000 {
+                return Err(format!("地址越界溢出: 0x{:08X} + {}", addr, len));
+            }
+            let is_ram_addr = (0x1000_0000..0x4000_0000).contains(&addr);
+            if let Some(last) = groups.last_mut() {
+                let last_is_ram = (0x1000_0000..0x4000_0000).contains(&last.0);
+                let last_end = (last.0 as u64) + (last.1 as u64);
+                let gap = (addr as u64).saturating_sub(last_end);
+                let new_end = last_end.max(end_u64);
+                let new_len = (new_end - last.0 as u64) as usize;
+                // Only coalesce across RAM gaps; never bridge MMIO/peripheral space (>= 0x4000_0000)
+                if is_ram_addr && last_is_ram && gap <= 256 && new_len <= 1024 {
+                    last.1 = new_len;
+                    last.2.push((idx, addr, len));
+                    continue;
+                }
+            }
+            groups.push((addr, len, vec![(idx, addr, len)]));
+        }
+
+        let mut results = vec![Vec::new(); regions.len()];
+        for (base, total_len, members) in groups {
+            // Align block to 4-byte boundaries ONLY when aligned length stays within 4096B cap
+            let aligned_base = base & !3;
+            let aligned_end = ((base as u64 + total_len as u64 + 3) & !3).min(0x1_0000_0000);
+            let aligned_len = (aligned_end - aligned_base as u64) as usize;
+            let (read_base, read_len) = if aligned_len <= 4096 {
+                (aligned_base, aligned_len)
+            } else {
+                (base, total_len)
+            };
+            let res = self.read_memory_for_probe(read_base, read_len, swd_khz, probe_id)?;
+            for (orig_idx, addr, len) in members {
+                let off = (addr - read_base) as usize;
+                if off + len <= res.bytes.len() {
+                    results[orig_idx] = res.bytes[off..off + len].to_vec();
+                } else {
+                    return Err(format!("批量读取长度不足: 0x{:08X}", addr));
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// High-speed SWD 32-bit word write using the configured backend.
@@ -176,36 +479,27 @@ impl DebugProbeManager {
         value: u32,
         swd_khz: u32,
     ) -> Result<&'static str, String> {
+        self.write_memory_u32_for_probe(address, value, swd_khz, None)
+    }
+
+    pub fn write_memory_u32_for_probe(
+        &self,
+        address: u32,
+        value: u32,
+        swd_khz: u32,
+        probe_id: Option<&str>,
+    ) -> Result<&'static str, String> {
         if address % 4 != 0 {
             return Err("32-bit 写入要求地址 4 字节对齐".into());
         }
+        if self.is_live_watch_paused() {
+            return Err("SWD 探针正处于独占操作状态，暂缓内存写入".into());
+        }
+        let eff_probe = self.effective_probe_id(probe_id);
         match self.mode() {
             DebugBackendMode::ProbeRsHybrid => {
-                let mut guard = self.probe_rs_handle.lock().unwrap();
-                if guard.is_none() {
-                    let lister = Lister::new();
-                    let probe_info = lister
-                        .list_all()
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "probe-rs 未检测到 SWD 调试探针".to_string())?;
-                    let mut probe = probe_info
-                        .open()
-                        .map_err(|e| format!("probe-rs 打开探针失败: {}", e))?;
-                    let _ = probe.select_protocol(WireProtocol::Swd);
-                    let _ = probe.set_speed(swd_khz);
-                    let iface = probe
-                        .try_into_arm_interface()
-                        .map_err(|(_, e)| format!("探针不支持 ARM SWD 接口: {}", e))?;
-                    let initialized = iface
-                        .initialize_unspecified(DpAddress::Default)
-                        .map_err(|(_, e)| format!("SWD 初始化失败: {}", e))?;
-                    *guard = Some(PersistentArmHandle {
-                        iface: initialized,
-                        speed_khz: swd_khz,
-                        last_used: Instant::now(),
-                    });
-                }
+                let mut guard = self.probe_rs_handle.lock().unwrap_or_else(|e| e.into_inner());
+                Self::ensure_probe_rs_handle(&mut guard, swd_khz, eff_probe.as_deref(), true)?;
                 let handle = guard.as_mut().unwrap();
                 handle.last_used = Instant::now();
                 let ap = FullyQualifiedApAddress::v1_with_default_dp(0);
@@ -226,24 +520,502 @@ impl DebugProbeManager {
                 }
             }
             DebugBackendMode::PyOcd => {
-                self.daemon.call_tool(
-                    "write_memory",
-                    json!({
-                        "address": format!("0x{:08X}", address),
-                        "value": format!("0x{:08X}", value),
-                        "frequency": (swd_khz as u64) * 1000
-                    }),
-                )?;
+                let mut args = json!({
+                    "address": format!("0x{:08X}", address),
+                    "value": format!("0x{:08X}", value),
+                    "frequency": (swd_khz as u64) * 1000
+                });
+                if let Some(pid) = eff_probe {
+                    args["probe_id"] = json!(pid);
+                }
+                self.daemon.call_tool("write_memory", args)?;
                 Ok("pyocd")
             }
         }
     }
 
-    /// Flash download always uses PyOCD (Compatibility Mode: probe-rs has no INGChips flash algo).
+    /// Write arbitrary 1/2/4-byte scalar directly to target RAM (for ELF Live Watch online write-back).
+    pub fn write_memory_bytes_for_probe(
+        &self,
+        address: u32,
+        data: &[u8],
+        swd_khz: u32,
+        probe_id: Option<&str>,
+    ) -> Result<&'static str, String> {
+        if data.is_empty() || data.len() > 256 {
+            return Err("写入字节数必须在 1..=256 之间".into());
+        }
+        if (address as u64).checked_add(data.len() as u64).map_or(true, |end| end > 0x1_0000_0000) {
+            return Err(format!("写入区间 0x{:08X} + {} 超出 32 位地址空间", address, data.len()));
+        }
+        if data.len() == 4 && address % 4 == 0 {
+            let word = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            return self.write_memory_u32_for_probe(address, word, swd_khz, probe_id);
+        }
+        if self.is_live_watch_paused() {
+            return Err("SWD 探针正处于独占操作状态，暂缓内存写入".into());
+        }
+        let eff_probe = self.effective_probe_id(probe_id);
+        match self.mode() {
+            DebugBackendMode::ProbeRsHybrid => {
+                let mut guard = self.probe_rs_handle.lock().unwrap_or_else(|e| e.into_inner());
+                Self::ensure_probe_rs_handle(&mut guard, swd_khz, eff_probe.as_deref(), true)?;
+                let handle = guard.as_mut().unwrap();
+                handle.last_used = Instant::now();
+                let ap = FullyQualifiedApAddress::v1_with_default_dp(0);
+                let res = (|| -> Result<(), String> {
+                    let mut mem = handle
+                        .iface
+                        .memory_interface(&ap)
+                        .map_err(|e| format!("获取 ARM MEM-AP 失败: {}", e))?;
+                    mem.write_8(address as u64, data)
+                        .map_err(|e| format!("probe-rs write_8 失败: {}", e))
+                })();
+                match res {
+                    Ok(()) => Ok("probe-rs-native"),
+                    Err(e) => {
+                        *guard = None;
+                        Err(e)
+                    }
+                }
+            }
+            DebugBackendMode::PyOcd => {
+                let mut offset = 0usize;
+                while offset < data.len() {
+                    let cur_addr = address
+                        .checked_add(offset as u32)
+                        .ok_or_else(|| format!("地址溢出 (已写入 {}/{} 字节)", offset, data.len()))?;
+                    if cur_addr % 4 == 0 && (data.len() - offset) >= 4 {
+                        let word = u32::from_le_bytes([
+                            data[offset],
+                            data[offset + 1],
+                            data[offset + 2],
+                            data[offset + 3],
+                        ]);
+                        let mut args = json!({
+                            "address": format!("0x{:08X}", cur_addr),
+                            "value": format!("0x{:08X}", word),
+                            "frequency": (swd_khz as u64) * 1000
+                        });
+                        if let Some(ref pid) = eff_probe {
+                            args["probe_id"] = json!(pid);
+                        }
+                        self.daemon.call_tool("write_memory", args).map_err(|e| {
+                            format!("写入失败（已写入 {}/{} 字节，地址 0x{:08X}）: {}", offset, data.len(), cur_addr, e)
+                        })?;
+                        offset += 4;
+                    } else {
+                        let mut args = json!({
+                            "address": format!("0x{:08X}", cur_addr),
+                            "value": data[offset],
+                            "frequency": (swd_khz as u64) * 1000
+                        });
+                        if let Some(ref pid) = eff_probe {
+                            args["probe_id"] = json!(pid);
+                        }
+                        self.daemon.call_tool("write_memory_byte", args).map_err(|e| {
+                            format!("写入失败（已写入 {}/{} 字节，地址 0x{:08X}）: {}", offset, data.len(), cur_addr, e)
+                        })?;
+                        offset += 1;
+                    }
+                }
+                Ok("pyocd")
+            }
+        }
+    }
+
+    /// Flash download uses PyOCD with full options (releases probe-rs & pauses Live Watch).
     pub fn flash_firmware(&self, path: &str) -> Result<Value, String> {
-        // Release any active probe-rs USB session before handing over to PyOCD
-        self.release_native_probe();
-        self.daemon.call_tool("flash_firmware", json!({ "path": path }))
+        self.flash_firmware_with_options(path, &SwdFlashOptions::default())
+    }
+
+    pub fn flash_firmware_with_options(
+        &self,
+        path: &str,
+        opts: &SwdFlashOptions,
+    ) -> Result<Value, String> {
+        let _guard = ExclusiveSwdGuard::acquire(self, "SWD 固件烧录中");
+        let mut args = json!({ "file_path": path });
+        if let Some(pid) = self.effective_probe_id(opts.probe_id.as_deref()) {
+            args["probe_id"] = json!(pid);
+        }
+        if let Some(t) = opts.target_override.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["target_override"] = json!(t);
+        }
+        if let Some(khz) = opts.swd_khz.filter(|&k| k > 0) {
+            args["frequency"] = json!((khz as u64) * 1000);
+        }
+        if let Some(pack) = opts.pack_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["pack_path"] = json!(pack);
+        }
+        if let Some(after) = opts.after_flash.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["after_flash"] = json!(after);
+        }
+        if let Some(base) = opts.base_address {
+            args["offset"] = json!(format!("0x{:08X}", base));
+        }
+        self.daemon.call_tool("flash_firmware", args)
+    }
+
+    pub fn erase_flash(&self, opts: &SwdFlashOptions) -> Result<Value, String> {
+        let _guard = ExclusiveSwdGuard::acquire(self, "SWD 全片擦除中");
+        let mut args = json!({});
+        if let Some(pid) = self.effective_probe_id(opts.probe_id.as_deref()) {
+            args["probe_id"] = json!(pid);
+        }
+        if let Some(t) = opts.target_override.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["target_override"] = json!(t);
+        }
+        if let Some(khz) = opts.swd_khz.filter(|&k| k > 0) {
+            args["frequency"] = json!((khz as u64) * 1000);
+        }
+        if let Some(pack) = opts.pack_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["pack_path"] = json!(pack);
+        }
+        self.daemon.call_tool("erase_flash", args)
+    }
+
+    pub fn reset_target(&self, halt: bool, opts: &SwdFlashOptions) -> Result<Value, String> {
+        let _guard = ExclusiveSwdGuard::acquire(self, if halt { "SWD 复位并挂起" } else { "SWD 复位" });
+        let mut args = json!({ "halt": halt });
+        if let Some(pid) = self.effective_probe_id(opts.probe_id.as_deref()) {
+            args["probe_id"] = json!(pid);
+        }
+        if let Some(t) = opts.target_override.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["target_override"] = json!(t);
+        }
+        if let Some(khz) = opts.swd_khz.filter(|&k| k > 0) {
+            args["frequency"] = json!((khz as u64) * 1000);
+        }
+        if let Some(pack) = opts.pack_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            args["pack_path"] = json!(pack);
+        }
+        self.daemon.call_tool("reset_target", args)
+    }
+
+    pub fn diagnose_hardfault(
+        &self,
+        probe_id: Option<&str>,
+        target_override: Option<&str>,
+        axf_path: Option<&str>,
+    ) -> Result<Value, String> {
+        let _guard = ExclusiveSwdGuard::acquire(self, "HardFault 现场抓取中");
+        let mut args = json!({});
+        if let Some(pid) = self.effective_probe_id(probe_id) {
+            args["probe_id"] = json!(pid);
+        }
+        if let Some(t) = target_override.filter(|s| !s.trim().is_empty()) {
+            args["target_override"] = json!(t);
+        }
+        if let Some(p) = axf_path.filter(|s| !s.trim().is_empty()) {
+            args["axf_path"] = json!(p);
+        }
+        self.daemon.call_tool("diagnose_hardfault", args)
+    }
+
+    /// Scan target SRAM over SWD MEM-AP for the `"SEGGER RTT"` control block (native, zero external server).
+    pub fn discover_native_rtt(
+        &self,
+        ram_start: u32,
+        ram_size: u32,
+        swd_khz: u32,
+        probe_id: Option<&str>,
+    ) -> Result<NativeRttBlock, String> {
+        const MAGIC16: &[u8; 16] = b"SEGGER RTT\0\0\0\0\0\0";
+        const OVERLAP: u32 = 16;
+        let eff_probe = self.effective_probe_id(probe_id);
+        let chunk_len = 4096usize;
+        let mut off = 0u32;
+        while off < ram_size {
+            let cur_addr = ram_start.saturating_add(off);
+            let cur_len = ((ram_size - off) as usize).min(chunk_len);
+            let res = self.read_memory_for_probe(cur_addr, cur_len, swd_khz, eff_probe.as_deref())?;
+            let mut search_from = 0usize;
+            while search_from + MAGIC16.len() <= res.bytes.len() {
+                let Some(rel) = res.bytes[search_from..]
+                    .windows(MAGIC16.len())
+                    .position(|w| w == MAGIC16)
+                else {
+                    break;
+                };
+                let pos = search_from + rel;
+                search_from = pos + 1;
+                let Some(cb_addr) = cur_addr.checked_add(pos as u32) else {
+                    continue;
+                };
+                if cb_addr % 4 != 0 {
+                    continue;
+                }
+                // Read header (24B) + aUp[0] (24B) = 48 bytes first
+                let Ok(hdr) = self.read_memory_for_probe(cb_addr, 48, swd_khz, eff_probe.as_deref()) else {
+                    continue;
+                };
+                if hdr.bytes.len() < 48 || &hdr.bytes[0..16] != MAGIC16 {
+                    continue;
+                }
+                let u32_hdr = |o: usize| -> u32 {
+                    u32::from_le_bytes([hdr.bytes[o], hdr.bytes[o + 1], hdr.bytes[o + 2], hdr.bytes[o + 3]])
+                };
+                let max_up = u32_hdr(16);
+                let max_down = u32_hdr(20);
+                if max_up == 0 || max_up > 16 || max_down > 16 {
+                    continue;
+                }
+                let up_buf_addr = u32_hdr(28);
+                let up_buf_size = u32_hdr(32);
+                if up_buf_addr == 0 || up_buf_size == 0 || up_buf_size > 1024 * 1024 {
+                    continue;
+                }
+                let down_cb_offset = NativeRttBlock::calc_down_cb_offset(max_up);
+                let (down_buf_addr, down_buf_size) = if max_down > 0 {
+                    match self.read_memory_for_probe(
+                        cb_addr.saturating_add(down_cb_offset),
+                        24,
+                        swd_khz,
+                        eff_probe.as_deref(),
+                    ) {
+                        Ok(down_desc) if down_desc.bytes.len() >= 12 => {
+                            let d_addr = u32::from_le_bytes([
+                                down_desc.bytes[4],
+                                down_desc.bytes[5],
+                                down_desc.bytes[6],
+                                down_desc.bytes[7],
+                            ]);
+                            let d_size = u32::from_le_bytes([
+                                down_desc.bytes[8],
+                                down_desc.bytes[9],
+                                down_desc.bytes[10],
+                                down_desc.bytes[11],
+                            ]);
+                            if d_addr != 0 && d_size >= 2 && d_size <= 1024 * 1024 {
+                                (d_addr, d_size)
+                            } else {
+                                (0, 0)
+                            }
+                        }
+                        _ => (0, 0),
+                    }
+                } else {
+                    (0, 0)
+                };
+                let block = NativeRttBlock {
+                    cb_address: cb_addr,
+                    max_up,
+                    max_down,
+                    up_buf_addr,
+                    up_buf_size,
+                    down_cb_offset,
+                    down_buf_addr,
+                    down_buf_size,
+                };
+                *self.rtt_block.lock().unwrap_or_else(|e| e.into_inner()) = Some(block.clone());
+                self.rtt_active.store(true, Ordering::Release);
+                return Ok(block);
+            }
+            if cur_len < chunk_len {
+                break;
+            }
+            off = off.saturating_add((chunk_len as u32).saturating_sub(OVERLAP));
+        }
+        Err(format!(
+            "在 SRAM 0x{:08X}..0x{:08X} 未扫描到有效的 SEGGER RTT 控制块",
+            ram_start,
+            ram_start.saturating_add(ram_size)
+        ))
+    }
+
+    /// Poll available bytes from discovered SEGGER RTT Up Channel 0.
+    pub fn poll_native_rtt(&self, swd_khz: u32, probe_id: Option<&str>) -> Result<Vec<u8>, String> {
+        if self.is_live_watch_paused() {
+            return Ok(Vec::new());
+        }
+        let block = self
+            .rtt_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "原生 RTT 尚未初始化".to_string())?;
+        let eff_probe = self.effective_probe_id(probe_id);
+        // Up[0].WrOff is at cb + 36, Up[0].RdOff is at cb + 40
+        let up_wr_addr = block.cb_address.checked_add(36).ok_or("RTT Up WrOff 地址溢出")?;
+        let up_rd_addr = block.cb_address.checked_add(40).ok_or("RTT Up RdOff 地址溢出")?;
+        let offs = self.read_memory_for_probe(up_wr_addr, 8, swd_khz, eff_probe.as_deref())?;
+        if offs.bytes.len() < 8 {
+            return Ok(Vec::new());
+        }
+        let wr_off = u32::from_le_bytes([offs.bytes[0], offs.bytes[1], offs.bytes[2], offs.bytes[3]]);
+        let rd_off = u32::from_le_bytes([offs.bytes[4], offs.bytes[5], offs.bytes[6], offs.bytes[7]]);
+        if wr_off == rd_off || wr_off >= block.up_buf_size || rd_off >= block.up_buf_size {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if wr_off > rd_off {
+            let count = ((wr_off - rd_off) as usize).min(4096);
+            let read_addr = block.up_buf_addr.checked_add(rd_off).ok_or("RTT Up 缓冲区地址溢出")?;
+            let chunk = self.read_memory_for_probe(read_addr, count, swd_khz, eff_probe.as_deref())?;
+            out.extend_from_slice(&chunk.bytes);
+            let new_rd = rd_off.checked_add(chunk.bytes.len() as u32).ok_or("RTT RdOff 溢出")?;
+            self.write_memory_u32_for_probe(up_rd_addr, new_rd, swd_khz, eff_probe.as_deref())?;
+        } else {
+            let tail = ((block.up_buf_size - rd_off) as usize).min(4096);
+            let read_addr = block.up_buf_addr.checked_add(rd_off).ok_or("RTT Up 缓冲区地址溢出")?;
+            let c1 = self.read_memory_for_probe(read_addr, tail, swd_khz, eff_probe.as_deref())?;
+            out.extend_from_slice(&c1.bytes);
+            let mut new_rd = rd_off.checked_add(c1.bytes.len() as u32).ok_or("RTT RdOff 溢出")? % block.up_buf_size;
+            if new_rd == 0 && wr_off > 0 && out.len() < 4096 {
+                let head = (wr_off as usize).min(4096 - out.len());
+                let c2 = self.read_memory_for_probe(block.up_buf_addr, head, swd_khz, eff_probe.as_deref())?;
+                out.extend_from_slice(&c2.bytes);
+                new_rd = c2.bytes.len() as u32;
+            }
+            self.write_memory_u32_for_probe(up_rd_addr, new_rd, swd_khz, eff_probe.as_deref())?;
+        }
+        Ok(out)
+    }
+
+    /// Write bytes into discovered SEGGER RTT Down Channel 0.
+    pub fn write_native_rtt(&self, data: &[u8], swd_khz: u32, probe_id: Option<&str>) -> Result<usize, String> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.is_live_watch_paused() {
+            return Err("SWD 探针正处于独占操作状态，暂停原生 RTT 写入".into());
+        }
+        let block = self
+            .rtt_block
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| "原生 RTT 尚未初始化".to_string())?;
+        if block.down_buf_addr == 0 || block.down_buf_size < 2 || block.down_buf_size > 1024 * 1024 {
+            return Err("目标固件未配置有效的 RTT Down Channel 0".into());
+        }
+        let eff_probe = self.effective_probe_id(probe_id);
+        // Down[0].WrOff = cb + down_cb_offset + 12, Down[0].RdOff = cb + down_cb_offset + 16
+        let down_wr_addr = block.cb_address.saturating_add(block.down_cb_offset).saturating_add(12);
+        let offs = self.read_memory_for_probe(down_wr_addr, 8, swd_khz, eff_probe.as_deref())?;
+        if offs.bytes.len() < 8 {
+            return Err("RTT DownBuffer 指针读取不完整".into());
+        }
+        let wr_off = u32::from_le_bytes([offs.bytes[0], offs.bytes[1], offs.bytes[2], offs.bytes[3]]);
+        let rd_off = u32::from_le_bytes([offs.bytes[4], offs.bytes[5], offs.bytes[6], offs.bytes[7]]);
+        if wr_off >= block.down_buf_size || rd_off >= block.down_buf_size {
+            return Err("RTT DownBuffer 指针异常".into());
+        }
+        let free_space = if rd_off > wr_off {
+            (rd_off - wr_off - 1) as usize
+        } else {
+            (block.down_buf_size - wr_off + rd_off - 1) as usize
+        };
+        let to_write = data.len().min(free_space).min(256);
+        if to_write == 0 {
+            return Err("目标 RTT DownBuffer 已满".into());
+        }
+        let first_len = to_write.min((block.down_buf_size - wr_off) as usize);
+        let write_addr = block.down_buf_addr.checked_add(wr_off).ok_or("RTT Down 缓冲区地址溢出")?;
+        self.write_memory_bytes_for_probe(
+            write_addr,
+            &data[..first_len],
+            swd_khz,
+            eff_probe.as_deref(),
+        )?;
+        let mut new_wr = wr_off.checked_add(first_len as u32).ok_or("RTT WrOff 溢出")? % block.down_buf_size;
+        if first_len < to_write {
+            let rem = to_write - first_len;
+            self.write_memory_bytes_for_probe(
+                block.down_buf_addr,
+                &data[first_len..to_write],
+                swd_khz,
+                eff_probe.as_deref(),
+            )?;
+            new_wr = rem as u32;
+        }
+        self.write_memory_u32_for_probe(down_wr_addr, new_wr, swd_khz, eff_probe.as_deref())?;
+        Ok(to_write)
+    }
+
+    /// Clear active native SEGGER RTT session state.
+    pub fn stop_native_rtt(&self) {
+        self.rtt_active.store(false, Ordering::Release);
+        *self.rtt_block.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn ensure_probe_rs_handle(
+        guard: &mut Option<PersistentArmHandle>,
+        swd_khz: u32,
+        probe_id: Option<&str>,
+        strict_multi_probe: bool,
+    ) -> Result<(), String> {
+        let needs_open = match guard.as_ref() {
+            None => true,
+            Some(h) => h.speed_khz != swd_khz || h.probe_key.as_deref() != probe_id,
+        };
+        if !needs_open {
+            return Ok(());
+        }
+        *guard = None;
+        let lister = Lister::new();
+        let probes = lister.list_all();
+        if probes.is_empty() {
+            return Err("probe-rs 未检测到 SWD 调试探针 (DAPLink / J-Link / ST-Link)".into());
+        }
+        let probe_info = if let Some(wanted) = probe_id {
+            if let Some(exact) = probes
+                .iter()
+                .position(|p| p.serial_number.as_deref() == Some(wanted) || p.identifier == wanted)
+            {
+                probes.into_iter().nth(exact).unwrap()
+            } else {
+                let partial: Vec<_> = probes
+                    .into_iter()
+                    .filter(|p| {
+                        p.serial_number
+                            .as_deref()
+                            .map(|s| s.contains(wanted))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if partial.len() == 1 {
+                    partial.into_iter().next().unwrap()
+                } else if partial.len() > 1 {
+                    return Err(format!("探针标识 '{}' 匹配到 {} 个设备，请指定完整序列号", wanted, partial.len()));
+                } else {
+                    return Err(format!("未找到指定 SWD 探针: {}", wanted));
+                }
+            }
+        } else if probes.len() > 1 && strict_multi_probe {
+            return Err(format!(
+                "检测到 {} 个 SWD 探针，为防止误操作，请先在界面中选择目标探针后再执行",
+                probes.len()
+            ));
+        } else if probes.len() > 1 {
+            return Err(format!(
+                "检测到 {} 个 SWD 探针，请先明确指定目标探针 (probe_id)",
+                probes.len()
+            ));
+        } else {
+            probes.into_iter().next().unwrap()
+        };
+
+        let mut probe = probe_info
+            .open()
+            .map_err(|e| format!("probe-rs 打开探针失败: {}", e))?;
+        let _ = probe.select_protocol(WireProtocol::Swd);
+        let _ = probe.set_speed(swd_khz.clamp(100, 12_000));
+        let iface = probe
+            .try_into_arm_interface()
+            .map_err(|(_, e)| format!("探针不支持 ARM SWD 接口: {}", e))?;
+        let initialized = iface
+            .initialize_unspecified(DpAddress::Default)
+            .map_err(|(_, e)| format!("SWD 初始化失败: {}", e))?;
+        let _ = initialized.current_debug_port();
+        *guard = Some(PersistentArmHandle {
+            iface: initialized,
+            speed_khz: swd_khz,
+            probe_key: probe_id.map(str::to_string),
+            last_used: Instant::now(),
+        });
+        Ok(())
     }
 
     fn read_memory_pyocd_fast(
@@ -251,17 +1023,19 @@ impl DebugProbeManager {
         address: u32,
         count: usize,
         swd_khz: u32,
+        probe_id: Option<&str>,
     ) -> Result<MemoryReadResult, String> {
         let t0 = Instant::now();
-        let resp = self.daemon.call_tool(
-            "read_memory",
-            json!({
-                "address": format!("0x{:08X}", address),
-                "count": count,
-                "frequency": (swd_khz as u64) * 1000,
-                "compact": true
-            }),
-        )?;
+        let mut args = json!({
+            "address": format!("0x{:08X}", address),
+            "count": count,
+            "frequency": (swd_khz.clamp(100, 12_000) as u64) * 1000,
+            "compact": true
+        });
+        if let Some(pid) = probe_id {
+            args["probe_id"] = json!(pid);
+        }
+        let resp = self.daemon.call_tool("read_memory", args)?;
 
         let result_obj = resp.get("result").unwrap_or(&resp);
         let bytes = if let Some(b64) = result_obj.get("bytes_b64").and_then(|v| v.as_str()) {
@@ -269,12 +1043,25 @@ impl DebugProbeManager {
                 .decode(b64)
                 .map_err(|e| format!("Base64 解码失败: {}", e))?
         } else if let Some(arr) = result_obj.get("bytes").and_then(|v| v.as_array()) {
-            arr.iter()
-                .filter_map(|v| v.as_u64().map(|n| n as u8))
-                .collect()
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let n = v
+                    .as_u64()
+                    .filter(|&x| x <= 255)
+                    .ok_or_else(|| "PyOCD 返回非法字节值".to_string())?;
+                out.push(n as u8);
+            }
+            out
         } else {
             return Err(format!("PyOCD 返回数据缺少字节载荷: {}", resp));
         };
+        if bytes.len() != count {
+            return Err(format!(
+                "PyOCD 内存返回长度不符（期望 {} B，实际 {} B）",
+                count,
+                bytes.len()
+            ));
+        }
 
         Ok(MemoryReadResult {
             address,
@@ -289,42 +1076,11 @@ impl DebugProbeManager {
         address: u32,
         count: usize,
         swd_khz: u32,
+        probe_id: Option<&str>,
     ) -> Result<MemoryReadResult, String> {
         let t0 = Instant::now();
-        let mut guard = self.probe_rs_handle.lock().unwrap();
-
-        // Lazily open & attach persistent ARM SWD interface (zero chip-specific target needed!)
-        let needs_open = match guard.as_ref() {
-            None => true,
-            Some(h) => h.speed_khz != swd_khz,
-        };
-        if needs_open {
-            *guard = None;
-            let lister = Lister::new();
-            let probes = lister.list_all();
-            let probe_info = probes
-                .into_iter()
-                .next()
-                .ok_or_else(|| "probe-rs 未检测到 SWD 调试探针 (DAPLink / J-Link / ST-Link)".to_string())?;
-            let mut probe = probe_info
-                .open()
-                .map_err(|e| format!("probe-rs 打开探针失败: {}", e))?;
-            let _ = probe.select_protocol(WireProtocol::Swd);
-            let _ = probe.set_speed(swd_khz);
-            let iface = probe
-                .try_into_arm_interface()
-                .map_err(|(_, e)| format!("探针不支持 ARM SWD 接口: {}", e))?;
-            let initialized = iface
-                .initialize_unspecified(DpAddress::Default)
-                .map_err(|(_, e)| format!("SWD 初始化失败: {}", e))?;
-            // Verify default MEM-AP (AP #0)
-            let _ = initialized.current_debug_port();
-            *guard = Some(PersistentArmHandle {
-                iface: initialized,
-                speed_khz: swd_khz,
-                last_used: Instant::now(),
-            });
-        }
+        let mut guard = self.probe_rs_handle.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_probe_rs_handle(&mut guard, swd_khz, probe_id, false)?;
 
         let handle = guard.as_mut().unwrap();
         handle.last_used = Instant::now();
@@ -335,7 +1091,6 @@ impl DebugProbeManager {
                 .memory_interface(&ap)
                 .map_err(|e| format!("获取 ARM MEM-AP 失败: {}", e))?;
 
-            // Fast 32-bit aligned block read (4x fewer SWD bus transactions)
             if address % 4 == 0 && count % 4 == 0 {
                 let mut words = vec![0u32; count / 4];
                 mem.read_32(address as u64, &mut words)
@@ -361,7 +1116,6 @@ impl DebugProbeManager {
                 backend_used: "probe-rs-native",
             }),
             Err(e) => {
-                // Drop broken probe session so next read auto-reconnects
                 *guard = None;
                 Err(e)
             }
@@ -374,7 +1128,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_mode_switches_cleanly() {
+    fn backend_mode_switches_cleanly_and_parses_pyocd_probes() {
         let daemon = Arc::new(DaemonClient::new());
         let mgr = DebugProbeManager::new(daemon);
         assert_eq!(mgr.mode(), DebugBackendMode::PyOcd);
@@ -383,5 +1137,34 @@ mod tests {
         assert_eq!(mgr.mode().short_badge(), "probe-rs Hybrid");
         mgr.set_mode(DebugBackendMode::PyOcd);
         assert_eq!(mgr.mode(), DebugBackendMode::PyOcd);
+
+        // Empty JSON array must return 0 probes (previously wrapped "[]" as 1 phantom probe)
+        assert!(DebugProbeManager::parse_pyocd_probe_list(&json!([])).unwrap().is_empty());
+        let parsed = DebugProbeManager::parse_pyocd_probe_list(&json!([
+            {"unique_id": "0d28:0204:1234", "description": "DAPLink", "type_label": "CMSIS-DAP"}
+        ]))
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].probe_id(), "0d28:0204:1234");
+    }
+
+    #[test]
+    fn exclusive_guard_pauses_and_resumes_live_watch() {
+        let mgr = Arc::new(DebugProbeManager::new(Arc::new(DaemonClient::new())));
+        assert!(!mgr.is_live_watch_paused());
+        {
+            let _g = mgr.enter_exclusive_operation("flashing");
+            assert!(mgr.is_live_watch_paused());
+            assert_eq!(mgr.active_exclusive_operation().as_deref(), Some("flashing"));
+        }
+        assert!(!mgr.is_live_watch_paused());
+        assert!(mgr.active_exclusive_operation().is_none());
+    }
+
+    #[test]
+    fn native_rtt_down_cb_offset_accounts_for_max_up_buffers() {
+        assert_eq!(NativeRttBlock::calc_down_cb_offset(1), 48);
+        assert_eq!(NativeRttBlock::calc_down_cb_offset(3), 96);
+        assert_eq!(NativeRttBlock::calc_down_cb_offset(8), 216);
     }
 }

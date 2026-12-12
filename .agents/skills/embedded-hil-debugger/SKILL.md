@@ -10,20 +10,20 @@ description: >-
 
 ## 0. AI 优先路由：8 合 1 Compact 工具集（默认启用，省 69% Token）
 
-MCP Server 默认运行在 **`compact` AI 友好模式**（仅暴露 **8 个高内聚路由工具**，带 `annotations` 只读/写标注；如需传统 54 个扁平工具列表，启动时传 `--mcp-profile=full` 或设置 `AI_HIL_MCP_PROFILE=full`，且全部 54 个旧工具名在 `tools/call` 中始终 100% 向后兼容）。
+MCP Server 默认运行在 **`compact` AI 友好模式**（仅暴露 **8 个高内聚路由工具**，带 `annotations` 只读/写标注；如需传统 68 个扁平工具列表，启动时传 `--mcp-profile=full` 或设置 `AI_HIL_MCP_PROFILE=full`，且全部 68 个旧工具名在 `tools/call` 中始终 100% 向后兼容）。
 
 **优先使用以下单轮复合工具，把多轮硬件排查压缩为 1 轮**：
 
 | Compact 工具 | 标注 | 核心 `action` 与 AI 提速用法 |
 | --- | --- | --- |
-| `hil_diagnose` | `readOnlyHint` | **一键板级体检**：1 次调用同时返回在线探针、串口列表、Cortex-M 寄存器、HardFault CFSR/HFSR/BFAR 译码与串口尾部日志 |
-| `hil_probe` | SWD 读写 | `list` / `read_mem` / **`batch_read_mem`**（1 次读多段不连续地址，默认 `format="hexdump"` 省 70% Token，也支持 `u32` / `b64` / `raw`）/ `write_mem` / `write_byte` / `core_regs` / `reset` / `dump` / `load` |
+| `hil_diagnose` | `readOnlyHint: false` | **一键板级体检**：1 次调用同时返回在线探针、串口列表、Cortex-M 寄存器、HardFault CFSR/HFSR/BFAR 译码与串口尾部日志（传 `allow_halt=false` 可避免临时暂停运行中的内核） |
+| `hil_probe` | SWD 读写与核控 | `list` / `read_mem` / **`batch_read_mem`**（1 次读多段不连续地址，默认 `format="hexdump"` 省 70% Token，也支持 `u32` / `b64` / `raw`）/ **`read_var`** / **`read_vars`**（批量符号读取）/ **`write_var`** / **`search_mem`** / `write_mem` / `write_byte` / `core_regs` / **`halt`** / **`resume`** / **`step`** / **`set_breakpoint`** / **`clear_breakpoint`** / **`backtrace`** / **`capture_lcd`** / `reset` / `dump` / `load` |
 | `hil_serial` | 串口协同 | `list` / `open` / `close` / `send` / `read` / **`send_and_expect`**（发指令并后台轮询等待正则/关键词回复，免多轮轮询）/ `snapshot` / `reset` / `lines` / `reconfigure` / `ui_state` |
-| `hil_flash` | `destructiveHint` | `flash` / `inspect` / `merge_bin` / `merge_hex` / `recover` |
+| `hil_flash` | `destructiveHint` | `flash` / **`flash_and_verify`**（一键烧录并回读校验）/ **`verify`**（分块回读 Flash 逐字节与 CRC32 校验）/ **`erase`**（SWD 全片/扇区擦除）/ **`ing_uart_flash`**（INGChips 串口 ISP 烧录）/ `inspect` / `merge_bin` / `merge_hex` / `recover` |
 | `hil_svd` | 外设寄存器 | `devices` / `peripherals` / `registers` / `read` / `read_all` / `write` / `write_field` / `import_pack` |
 | `hil_test` | HIL 编排 | `validate` / `run` / `status` / `events` / `report` / `stop` |
-| `hil_analyze` | `readOnlyHint` | `capabilities` / `resources` / `symbols` / `rtos` / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` |
-| `hil_stream` | 实时流控制 | `start_rtt` / `stop_rtt` / `start_jscope` / `stop_jscope`（SWD 操作前须先停止活跃流） |
+| `hil_analyze` | `readOnlyHint: false` | `capabilities` / `resources` / `symbols` / `functions` / `rtos` / **`pc_trace`** / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` |
+| `hil_stream` | 实时流控制 | `status` / `start_rtt` / `stop_rtt` / **`read_rtt`** / **`send_rtt`** / **`rtt_send_and_expect`** / `start_jscope` / **`read_jscope`**（读取 J-Scope 采样环形缓冲与 min/max/mean 统计）/ `stop_jscope`（SWD 操作前须先停止活跃流） |
 
 **Token 预算与自引导错误约定**：
 - 所有工具返回默认施加 `max_chars=8000` 保护；超长内容自动保留头尾关键摘要并将完整内容落盘至 `full_output_path`（可传 `max_chars` 参数按需调整）。
@@ -134,7 +134,7 @@ MCP 与原生 GPUI 桌面 UI 共享同一个 Rust `SerialManager` 与环形捕�
 * **参数**：
   - `probe_id` *(string, 可选)*：指定探针 ID；
   - `target_override` *(string, 可选)*：目标芯片型号（例如 `"stm32f103c8"`、`"stm32f407vg"`）。
-* **返回数据**：`r0` ~ `r12`, `sp`, `lr`, `pc`, `xpsr`, `msp`, `psp`, `cfsr`, `hfsr`, `dfsr`, `mmfar`, `bfar`。
+* **返回数据**：`r0` ~ `r12`, `sp`, `lr`, `pc`, `xpsr`, `msp`, `psp`, `cfsr`, `hfsr`, `mmfar`, `bfar`。
 
 ---
 
@@ -166,7 +166,7 @@ MCP 与原生 GPUI 桌面 UI 共享同一个 Rust `SerialManager` 与环形捕�
   - `file_path` *(string, 必填)*：固件文件（`.bin`, `.hex`, `.elf`）的绝对路径；
   - `target_override` *(string, 可选)*：芯片型号（如不提供则自动检测）；
   - `probe_id` *(string, 可选)*。
-* **返回数据**：烧录耗时、烧录字节大小、操作状态。
+* **返回数据**：烧录状态、目标芯片、探针 ID 与复位/挂起后状态。
 
 ---
 
@@ -208,14 +208,14 @@ MCP 与原生 GPUI 桌面 UI 共享同一个 Rust `SerialManager` 与环形捕�
 
 ## 3. 全量 MCP 工具索引 (Complete MCP Tool Catalog)
 
-以下列出 `mcp-tools.json` 暴露的全部 54 个工具，按领域归类，供 AI 在规划调用前核对准确名称：
+以下列出 `mcp-tools.json` 暴露的全部 68 个工具，按领域归类，供 AI 在规划调用前核对准确名称：
 
 | 类别 | MCP 工具名列表 |
 | --- | --- |
 | **UI 桥接与串口控制** | `get_ui_state`, `get_serial_snapshot`, `list_serial_ports`, `open_serial_port`, `close_serial_port`, `send_serial_data`, `read_serial_data`, `set_serial_lines`, `reconfigure_serial`, `reset_serial` |
-| **SWD 探针、核心与内存** | `list_probes`, `begin_probe_scope`, `read_core_registers`, `read_memory`, `write_memory`, `write_memory_byte`, `dump_memory_to_file`, `load_file_to_memory` |
-| **烧录、复位与故障恢复** | `flash_firmware`, `acknowledge_flash_recovery`, `reset_target`, `diagnose_hardfault`, `capture_hil_evidence`, `analyze_crash_bundle` |
-| **RTT / J-Scope / RTOS / 显示与固件符号** | `start_rtt`, `stop_rtt`, `start_jscope_sampling`, `stop_jscope_sampling`, `detect_rtos_kernel`, `capture_lcd_framebuffer`, `read_framebuffer_raw`, `parse_axf_symbols`, `parse_firmware_functions`, `resolve_symbol`, `analyze_firmware_resources` |
+| **SWD 探针、核心控制与内存** | `list_probes`, `begin_probe_scope`, `read_core_registers`, `halt_target`, `resume_target`, `step_target`, `set_breakpoint`, `clear_breakpoint`, `backtrace`, `read_memory`, `write_memory`, `write_memory_byte`, `dump_memory_to_file`, `load_file_to_memory` |
+| **烧录、校验、复位与故障恢复** | `flash_firmware`, `verify_flash`, `erase_flash`, `acknowledge_flash_recovery`, `reset_target`, `diagnose_hardfault`, `capture_hil_evidence`, `analyze_crash_bundle` |
+| **RTT / J-Scope / RTOS / 显示与固件符号** | `start_rtt`, `read_rtt`, `send_rtt`, `stop_rtt`, `start_jscope_sampling`, `read_jscope_samples`, `stop_jscope_sampling`, `detect_rtos_kernel`, `capture_lcd_framebuffer`, `read_framebuffer_raw`, `parse_axf_symbols`, `parse_firmware_functions`, `resolve_symbol`, `analyze_firmware_resources`, `sample_pc_trace` |
 | **SVD 与 CMSIS-Pack** | `svd_import_pack`, `svd_get_devices`, `svd_get_peripherals`, `svd_get_registers`, `svd_read_register`, `svd_read_all_registers`, `svd_write_register`, `svd_write_field`, `native_svd_assert` |
 | **固件镜像合并与解析** | `read_memory_image`, `inspect_firmware_file`, `merge_hex_files`, `merge_bin_files` |
 | **离线仪器测量与协议插件** | `get_debug_capabilities`, `analyze_power_capture`, `start_debug_analysis`, `get_debug_analysis_status`, `stop_debug_analysis`, `get_debug_analysis_result`, `analyze_instrumentation`, `protocol_plugin_analyze` |

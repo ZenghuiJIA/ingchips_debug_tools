@@ -122,7 +122,9 @@ impl Image {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let temp = path.with_extension("hil-tmp");
+        static IMAGE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = IMAGE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = path.with_extension(format!("hil-tmp.{}.{}", std::process::id(), seq));
         if kind == "bin" {
             let min = self.bytes.keys().next().copied().unwrap_or(0);
             let max = self.bytes.keys().next_back().copied().unwrap_or(0);
@@ -171,11 +173,16 @@ impl Image {
         } else {
             return Err("Output format must be bin/hex".into());
         }
-        std::fs::rename(temp, path).map_err(|e| e.to_string())
+        std::fs::rename(&temp, path).or_else(|_| {
+            let res = std::fs::copy(&temp, path).map(|_| ());
+            let _ = std::fs::remove_file(&temp);
+            res
+        }).map_err(|e| e.to_string())
     }
 }
 fn kind(path: &str) -> &str {
-    if path.to_lowercase().ends_with(".hex") {
+    let low = path.to_ascii_lowercase();
+    if low.ends_with(".hex") || low.ends_with(".ihex") {
         "hex"
     } else {
         "bin"
@@ -189,14 +196,19 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         if address + count > u32::MAX as u64 + 1 {
             return Err("Address range overflow".into());
         }
-        let image = Image::load(Path::new(path), kind(path), 0)?;
         if kind(path) == "bin" {
-            return Ok(json!(image
-                .bytes
-                .values()
-                .take(count as usize)
-                .collect::<Vec<_>>()));
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let len = file.metadata().map_err(|e| e.to_string())?.len();
+            if address >= len {
+                return Err("BIN file has no data at requested offset".into());
+            }
+            file.seek(SeekFrom::Start(address)).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(count as usize);
+            file.take(count).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            return Ok(json!(buf));
         }
+        let image = Image::load(Path::new(path), "hex", 0)?;
         if !image
             .bytes
             .range(address as u32..=(address + count - 1) as u32)
@@ -225,14 +237,15 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         let min = image.bytes.keys().next().copied().unwrap_or(offset as u32);
         let max = image.bytes.keys().next_back().copied().unwrap_or(min);
         return Ok(
-            json!({"file_path":path,"file_name":Path::new(path).file_name().unwrap().to_string_lossy(),"type":kind,"file_size":std::fs::metadata(path).map_err(|e|e.to_string())?.len(),"data_size":image.bytes.len(),"min_addr":format!("0x{min:08X}"),"max_addr":format!("0x{max:08X}"),"raw_min_addr":min,"raw_max_addr":max,"segments":image.segments()}),
+            json!({"file_path":path,"file_name":Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),"type":kind,"file_size":std::fs::metadata(path).map_err(|e|e.to_string())?.len(),"data_size":image.bytes.len(),"min_addr":format!("0x{min:08X}"),"max_addr":format!("0x{max:08X}"),"raw_min_addr":min,"raw_max_addr":max,"segments":image.segments()}),
         );
     }
     let files = args["files"]
         .as_array()
         .filter(|f| !f.is_empty() && f.len() <= 100)
         .ok_or("1..100 input files required")?;
-    let mode = args["overlap_strategy"].as_str().unwrap_or("error");
+    let raw_mode = args["overlap_strategy"].as_str().unwrap_or("error");
+    let mode = if raw_mode == "overwrite" { "replace" } else { raw_mode };
     if !["error", "ignore", "replace"].contains(&mode) {
         return Err("Invalid overlap strategy".into());
     }
@@ -258,6 +271,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
     for input in files {
         let file = input["file_path"]
             .as_str()
+            .or_else(|| input["path"].as_str())
             .ok_or("input file_path required")?;
         let offset = integer(
             input
@@ -268,19 +282,20 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             0,
             u32::MAX as u64,
         )?;
-        let image = Image::load(
-            Path::new(file),
-            if method == "merge_hex_files" {
-                "hex"
-            } else {
-                "bin"
-            },
-            offset,
-        )?;
+        // Detect per-file format so mixed .bin + .hex merges never corrupt HEX ASCII as raw BIN.
+        let file_kind = input["file_type"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kind(file));
+        let image = Image::load(Path::new(file), file_kind, offset)?;
         if merged.bytes.len() + image.bytes.len() > 64 * 1024 * 1024 {
             return Err("Merged image exceeds 64 MiB".into());
         }
-        inputs.push(json!({"file_path":file,"file_name":Path::new(file).file_name().unwrap().to_string_lossy(),"size":image.bytes.len(),"min_addr":format!("0x{:08X}",image.bytes.keys().next().copied().unwrap_or(0)),"max_addr":format!("0x{:08X}",image.bytes.keys().next_back().copied().unwrap_or(0))}));
+        let fname = Path::new(file)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        inputs.push(json!({"file_path":file,"file_name":fname,"size":image.bytes.len(),"min_addr":format!("0x{:08X}",image.bytes.keys().next().copied().unwrap_or(0)),"max_addr":format!("0x{:08X}",image.bytes.keys().next_back().copied().unwrap_or(0))}));
         for (a, b) in image.bytes {
             if merged.bytes.contains_key(&a) {
                 match mode {

@@ -60,11 +60,16 @@ pub fn call(action: &str, args: &Value) -> Result<Option<Value>, String> {
         .map_err(|e| format!("Configure desktop bridge write timeout: {e}"))?;
 
     let mut request = Map::new();
-    request.insert("action".into(), json!(action));
     if let Some(fields) = args.as_object() {
         for (key, value) in fields {
-            request.insert(key.clone(), value.clone());
+            if key != "action" && key != "token" {
+                request.insert(key.clone(), value.clone());
+            }
         }
+    }
+    request.insert("action".into(), json!(action));
+    if let Some(token) = info.get("token").and_then(|v| v.as_str()) {
+        request.insert("token".into(), json!(token));
     }
     writeln!(stream, "{}", Value::Object(request))
         .map_err(|e| format!("Write desktop bridge request: {e}"))?;
@@ -72,10 +77,16 @@ pub fn call(action: &str, args: &Value) -> Result<Option<Value>, String> {
         .flush()
         .map_err(|e| format!("Flush desktop bridge request: {e}"))?;
 
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
+    const MAX_BRIDGE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+    let mut raw = Vec::new();
+    let mut limited = std::io::Read::take(BufReader::new(stream), (MAX_BRIDGE_RESPONSE_BYTES + 1) as u64);
+    limited
+        .read_until(b'\n', &mut raw)
         .map_err(|e| format!("Read desktop bridge response: {e}"))?;
+    if raw.len() > MAX_BRIDGE_RESPONSE_BYTES {
+        return Err("Desktop bridge response exceeded 4 MiB safety limit".into());
+    }
+    let line = String::from_utf8_lossy(&raw);
     if line.trim().is_empty() {
         return Err("Desktop bridge returned an empty response".into());
     }

@@ -18,29 +18,50 @@ struct AnsiStyle {
     dim: bool,
 }
 
-fn sgr_color(code: u8, bright: bool) -> Hsla {
-    let hex = match (code, bright) {
-        (0, false) => 0x1e293b, // black
-        (1, false) => 0xef4444, // red
-        (2, false) => 0x22c55e, // green
-        (3, false) => 0xeab308, // yellow
-        (4, false) => 0x3b82f6, // blue
-        (5, false) => 0xd946ef, // magenta
-        (6, false) => 0x06b6d4, // cyan
-        (7, false) => 0xe2e8f0, // white
-        (0, true) => 0x64748b,  // bright black (gray)
-        (1, true) => 0xf87171,  // bright red
-        (2, true) => 0x4ade80,  // bright green
-        (3, true) => 0xfacc15,  // bright yellow
-        (4, true) => 0x60a5fa,  // bright blue
-        (5, true) => 0xe879f9,  // bright magenta
-        (6, true) => 0x22d3ee,  // bright cyan
-        _ => 0xffffff,          // bright white
+fn sgr_color_themed(code: u8, bright: bool, is_dark: bool) -> Hsla {
+    let hex = if is_dark {
+        match (code, bright) {
+            (0, false) => 0x1e293b, // black
+            (1, false) => 0xef4444, // red
+            (2, false) => 0x22c55e, // green
+            (3, false) => 0xeab308, // yellow
+            (4, false) => 0x3b82f6, // blue
+            (5, false) => 0xd946ef, // magenta
+            (6, false) => 0x06b6d4, // cyan
+            (7, false) => 0xe2e8f0, // white
+            (0, true) => 0x64748b,  // bright black (gray)
+            (1, true) => 0xf87171,  // bright red
+            (2, true) => 0x4ade80,  // bright green
+            (3, true) => 0xfacc15,  // bright yellow
+            (4, true) => 0x60a5fa,  // bright blue
+            (5, true) => 0xe879f9,  // bright magenta
+            (6, true) => 0x22d3ee,  // bright cyan
+            _ => 0xffffff,          // bright white
+        }
+    } else {
+        match (code, bright) {
+            (0, false) => 0x0f172a, // black
+            (1, false) => 0xb91c1c, // dark red
+            (2, false) => 0x15803d, // dark green
+            (3, false) => 0xa16207, // amber/ochre for light bg
+            (4, false) => 0x1d4ed8, // dark blue
+            (5, false) => 0xa21caf, // dark magenta
+            (6, false) => 0x0e7490, // dark cyan
+            (7, false) => 0x334155, // slate for white text on light bg
+            (0, true) => 0x475569,  // gray
+            (1, true) => 0xdc2626,  // red
+            (2, true) => 0x16a34a,  // green
+            (3, true) => 0xb45309,  // bright yellow -> readable dark amber
+            (4, true) => 0x2563eb,  // blue
+            (5, true) => 0xc026d3,  // magenta
+            (6, true) => 0x0891b2,  // cyan
+            _ => 0x1e293b,          // bright white -> readable dark slate
+        }
     };
     rgb(hex).into()
 }
 
-/// Strip all ANSI CSI escape sequences and return clean plain text for copy/export.
+/// Strip all ANSI CSI/OSC/ESC sequences and return clean plain text for copy/export.
 pub fn strip_ansi(input: &str) -> String {
     parse_ansi_spans(input)
         .into_iter()
@@ -49,9 +70,14 @@ pub fn strip_ansi(input: &str) -> String {
         .join("")
 }
 
-/// Parse a single line containing ANSI CSI escape sequences into styled spans.
-/// Non-SGR CSI sequences (e.g. `\x1b[K`, `\x1b[2J`) are cleanly stripped.
+/// Parse a single line containing ANSI CSI/OSC escape sequences into styled spans (dark palette).
+/// Non-SGR CSI, OSC, and 2-byte ESC sequences are cleanly stripped.
 pub fn parse_ansi_spans(input: &str) -> Vec<AnsiSpan> {
+    parse_ansi_spans_themed(input, true)
+}
+
+/// Theme-aware ANSI parser: adapts standard 16-color SGR palette for dark vs light backgrounds.
+pub fn parse_ansi_spans_themed(input: &str, is_dark: bool) -> Vec<AnsiSpan> {
     let bytes = input.as_bytes();
     let mut spans: Vec<AnsiSpan> = Vec::new();
     let mut style = AnsiStyle::default();
@@ -59,31 +85,59 @@ pub fn parse_ansi_spans(input: &str) -> Vec<AnsiSpan> {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            // Flush current text segment
-            if !buf.is_empty() {
-                spans.push(AnsiSpan {
-                    text: std::mem::take(&mut buf),
-                    fg: style.fg,
-                    bg: style.bg,
-                    bold: style.bold,
-                    dim: style.dim,
-                });
+        if bytes[i] == 0x1B {
+            if i + 1 >= bytes.len() {
+                break;
             }
-            i += 2;
-            let param_start = i;
-            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                let cmd = bytes[i];
-                let params_str = std::str::from_utf8(&bytes[param_start..i]).unwrap_or("");
-                i += 1;
-                if cmd == b'm' {
-                    apply_sgr_params(params_str, &mut style);
+            if bytes[i + 1] == b'[' {
+                // Flush current text segment
+                if !buf.is_empty() {
+                    spans.push(AnsiSpan {
+                        text: std::mem::take(&mut buf),
+                        fg: style.fg,
+                        bg: style.bg,
+                        bold: style.bold,
+                        dim: style.dim,
+                    });
                 }
+                i += 2;
+                let param_start = i;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    let cmd = bytes[i];
+                    let params_str = std::str::from_utf8(&bytes[param_start..i]).unwrap_or("");
+                    i += 1;
+                    if cmd == b'm' {
+                        apply_sgr_params(params_str, &mut style, is_dark);
+                    }
+                }
+                continue;
+            } else if bytes[i + 1] == b']' {
+                // Strip OSC sequence: \x1b] ... (\x07 | \x1b\\)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if matches!(bytes[i + 1], b'(' | b')' | b'*' | b'+') && i + 2 < bytes.len() {
+                // Character set designation e.g. \x1b(B
+                i += 3;
+                continue;
+            } else {
+                // 2-byte ESC sequence (e.g. \x1b7, \x1b8, \x1b=, \x1b>)
+                i += 2;
+                continue;
             }
-            continue;
         }
         // Advance one UTF-8 character safely
         if let Some(ch) = input[i..].chars().next() {
@@ -108,13 +162,39 @@ pub fn parse_ansi_spans(input: &str) -> Vec<AnsiSpan> {
     spans
 }
 
-fn apply_sgr_params(params: &str, style: &mut AnsiStyle) {
+fn xterm_256_color(idx: u8, is_dark: bool) -> Hsla {
+    match idx {
+        0..=7 => sgr_color_themed(idx, false, is_dark),
+        8..=15 => sgr_color_themed(idx - 8, true, is_dark),
+        16..=231 => {
+            let n = idx - 16;
+            let r = n / 36;
+            let g = (n % 36) / 6;
+            let b = n % 6;
+            let to_u8 = |c: u8| if c == 0 { 0u32 } else { 55 + (c as u32) * 40 };
+            let hex = (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b);
+            rgb(hex).into()
+        }
+        232..=255 => {
+            let gray = 8u32 + ((idx - 232) as u32) * 10;
+            let hex = (gray << 16) | (gray << 8) | gray;
+            rgb(hex).into()
+        }
+    }
+}
+
+fn apply_sgr_params(params: &str, style: &mut AnsiStyle, is_dark: bool) {
     if params.is_empty() {
         *style = AnsiStyle::default();
         return;
     }
-    for part in params.split(';') {
-        let code: u16 = part.trim().parse().unwrap_or(0);
+    let codes: Vec<u16> = params
+        .split(';')
+        .map(|part| part.trim().parse().unwrap_or(0))
+        .collect();
+    let mut i = 0usize;
+    while i < codes.len() {
+        let code = codes[i];
         match code {
             0 => *style = AnsiStyle::default(),
             1 => style.bold = true,
@@ -123,14 +203,39 @@ fn apply_sgr_params(params: &str, style: &mut AnsiStyle) {
                 style.bold = false;
                 style.dim = false;
             }
-            30..=37 => style.fg = Some(sgr_color((code - 30) as u8, style.bold)),
+            30..=37 => style.fg = Some(sgr_color_themed((code - 30) as u8, style.bold, is_dark)),
+            38 => {
+                if i + 2 < codes.len() && codes[i + 1] == 5 {
+                    style.fg = Some(xterm_256_color((codes[i + 2] & 0xFF) as u8, is_dark));
+                    i += 2;
+                } else if i + 4 < codes.len() && codes[i + 1] == 2 {
+                    let r = (codes[i + 2] & 0xFF) as u32;
+                    let g = (codes[i + 3] & 0xFF) as u32;
+                    let b = (codes[i + 4] & 0xFF) as u32;
+                    style.fg = Some(rgb((r << 16) | (g << 8) | b).into());
+                    i += 4;
+                }
+            }
             39 => style.fg = None,
-            40..=47 => style.bg = Some(sgr_color((code - 40) as u8, false)),
+            40..=47 => style.bg = Some(sgr_color_themed((code - 40) as u8, false, is_dark)),
+            48 => {
+                if i + 2 < codes.len() && codes[i + 1] == 5 {
+                    style.bg = Some(xterm_256_color((codes[i + 2] & 0xFF) as u8, is_dark));
+                    i += 2;
+                } else if i + 4 < codes.len() && codes[i + 1] == 2 {
+                    let r = (codes[i + 2] & 0xFF) as u32;
+                    let g = (codes[i + 3] & 0xFF) as u32;
+                    let b = (codes[i + 4] & 0xFF) as u32;
+                    style.bg = Some(rgb((r << 16) | (g << 8) | b).into());
+                    i += 4;
+                }
+            }
             49 => style.bg = None,
-            90..=97 => style.fg = Some(sgr_color((code - 90) as u8, true)),
-            100..=107 => style.bg = Some(sgr_color((code - 100) as u8, true)),
+            90..=97 => style.fg = Some(sgr_color_themed((code - 90) as u8, true, is_dark)),
+            100..=107 => style.bg = Some(sgr_color_themed((code - 100) as u8, true, is_dark)),
             _ => {}
         }
+        i += 1;
     }
 }
 
@@ -144,6 +249,8 @@ pub struct TtyScreenBuffer {
     pub lines: Vec<String>,
     max_lines: usize,
     cursor_at_line_start: bool,
+    utf8_carry: Vec<u8>,
+    esc_carry: String,
 }
 
 impl TtyScreenBuffer {
@@ -152,6 +259,8 @@ impl TtyScreenBuffer {
             lines: vec![String::new()],
             max_lines: max_lines.max(64),
             cursor_at_line_start: false,
+            utf8_carry: Vec::new(),
+            esc_carry: String::new(),
         }
     }
 
@@ -159,31 +268,162 @@ impl TtyScreenBuffer {
         self.lines.clear();
         self.lines.push(String::new());
         self.cursor_at_line_start = false;
+        self.utf8_carry.clear();
+        self.esc_carry.clear();
     }
 
     pub fn feed_bytes(&mut self, data: &[u8]) {
-        let text = String::from_utf8_lossy(data);
-        self.feed_str(&text);
+        let mut combined;
+        let bytes: &[u8] = if self.utf8_carry.is_empty() {
+            data
+        } else {
+            combined = Vec::with_capacity(self.utf8_carry.len() + data.len());
+            combined.extend_from_slice(&self.utf8_carry);
+            combined.extend_from_slice(data);
+            self.utf8_carry.clear();
+            &combined
+        };
+        let mut decoded = String::with_capacity(bytes.len());
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            match std::str::from_utf8(&bytes[idx..]) {
+                Ok(valid) => {
+                    decoded.push_str(valid);
+                    break;
+                }
+                Err(e) => {
+                    let vlen = e.valid_up_to();
+                    if vlen > 0 {
+                        if let Ok(s) = std::str::from_utf8(&bytes[idx..idx + vlen]) {
+                            decoded.push_str(s);
+                        }
+                    }
+                    idx += vlen;
+                    if let Some(elen) = e.error_len() {
+                        decoded.push('\u{FFFD}');
+                        idx += elen;
+                    } else {
+                        self.utf8_carry.extend_from_slice(&bytes[idx..]);
+                        break;
+                    }
+                }
+            }
+        }
+        self.feed_str(&decoded);
     }
 
-    pub fn feed_str(&mut self, text: &str) {
+    pub fn feed_str(&mut self, incoming: &str) {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
-        // Handle clear screen ESC[2J
-        if text.contains("\x1b[2J") || text.contains('\x0c') {
-            self.clear();
-        }
-        let mut chars = text.chars().peekable();
-        while let Some(ch) = chars.next() {
+        let owned;
+        let text: &str = if self.esc_carry.is_empty() {
+            incoming
+        } else {
+            owned = format!("{}{}", self.esc_carry, incoming);
+            self.esc_carry.clear();
+            &owned
+        };
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Handle ANSI CSI (`\x1b[...`) and OSC (`\x1b]...BEL|ST`) sequences across chunks
+            if bytes[i] == 0x1B {
+                if i + 1 >= bytes.len() {
+                    self.esc_carry.push('\x1b');
+                    break;
+                }
+                if bytes[i + 1] == b'[' {
+                    let seq_start = i;
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        // Incomplete CSI sequence split across USB chunks: carry over (capped at 64B)
+                        if bytes.len() - seq_start <= 64 {
+                            self.esc_carry.push_str(&text[seq_start..]);
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    let cmd = bytes[j];
+                    let params = std::str::from_utf8(&bytes[seq_start + 2..j]).unwrap_or("");
+                    i = j + 1;
+                    match cmd {
+                        b'J' if params == "2" || params == "3" => {
+                            self.clear();
+                        }
+                        b'K' => {
+                            if params == "2" || (params.is_empty() || params == "0") && self.cursor_at_line_start {
+                                if let Some(cur) = self.lines.last_mut() {
+                                    cur.clear();
+                                }
+                                self.cursor_at_line_start = false;
+                            }
+                        }
+                        b'H' | b'f' => {
+                            if params.is_empty() || params == "1;1" || params == "0;0" {
+                                self.cursor_at_line_start = true;
+                            }
+                        }
+                        b'm' => {
+                            if self.cursor_at_line_start {
+                                if let Some(cur) = self.lines.last_mut() {
+                                    cur.clear();
+                                }
+                                self.cursor_at_line_start = false;
+                            }
+                            if let Some(cur) = self.lines.last_mut() {
+                                cur.push_str(&text[seq_start..i]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                } else if bytes[i + 1] == b']' {
+                    // OSC sequence (e.g. window title `\x1b]0;...\x07` or `\x1b\\`): strip silently
+                    let seq_start = i;
+                    let mut j = i + 2;
+                    let mut found_end = None;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            found_end = Some(j + 1);
+                            break;
+                        }
+                        if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            found_end = Some(j + 2);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(end_idx) = found_end {
+                        i = end_idx;
+                        continue;
+                    }
+                    if bytes.len() - seq_start <= 256 {
+                        self.esc_carry.push_str(&text[seq_start..]);
+                        break;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+
+            let Some(ch) = text[i..].chars().next() else {
+                i += 1;
+                continue;
+            };
+            i += ch.len_utf8();
+
             match ch {
                 '\x0c' => {
                     self.clear();
                 }
                 '\r' => {
-                    // If followed by \n, treat \r\n as newline; otherwise overwrite current line (progress bar)
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
+                    if bytes.get(i) == Some(&b'\n') {
+                        i += 1;
                         self.push_newline();
                     } else {
                         self.cursor_at_line_start = true;
@@ -194,10 +434,24 @@ impl TtyScreenBuffer {
                 }
                 '\x08' | '\x7f' => {
                     if let Some(cur) = self.lines.last_mut() {
+                        // Pop the last visible character without corrupting trailing ANSI SGR codes
+                        let mut trailing_sgr = String::new();
+                        while cur.ends_with('m') {
+                            if let Some(esc_pos) = cur.rfind("\x1b[") {
+                                let seq = &cur[esc_pos..];
+                                if seq.bytes().skip(2).take(seq.len().saturating_sub(3)).all(|b| b.is_ascii_digit() || b == b';') {
+                                    trailing_sgr.insert_str(0, seq);
+                                    cur.truncate(esc_pos);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
                         cur.pop();
+                        cur.push_str(&trailing_sgr);
                     }
                 }
-                '\x07' => {} // Bell ignored
+                '\x07' => {}
                 other => {
                     if self.cursor_at_line_start {
                         if let Some(cur) = self.lines.last_mut() {
@@ -253,8 +507,48 @@ mod tests {
         assert_eq!(tty.lines[0], "Loading 100%");
         assert_eq!(tty.lines[1], "abd");
 
-        tty.feed_str("\x1b[2Jprompt# ");
+        tty.feed_str("old\n\x1b[2J\x1b[Hprompt# ");
         assert_eq!(tty.lines.len(), 1);
-        assert!(tty.lines[0].ends_with("prompt# "));
+        assert_eq!(tty.lines[0], "prompt# ");
+    }
+
+    #[test]
+    fn parses_256_color_and_truecolor_sgr_without_corrupting_style() {
+        let line = "\x1b[38;5;196;1mHOT\x1b[0m \x1b[38;2;0;128;255mBLUE\x1b[48;2;10;20;30mBG\x1b[0m";
+        let spans = parse_ansi_spans(line);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].text, "HOT");
+        assert!(spans[0].fg.is_some() && spans[0].bold);
+        assert_eq!(spans[1].text, " ");
+        assert!(spans[1].fg.is_none());
+        assert_eq!(spans[2].text, "BLUE");
+        assert!(spans[2].fg.is_some());
+        assert_eq!(spans[3].text, "BG");
+        assert!(spans[3].fg.is_some() && spans[3].bg.is_some());
+    }
+
+    #[test]
+    fn tty_buffer_reconstructs_split_csi_osc_and_utf8_across_chunks() {
+        let mut tty = TtyScreenBuffer::new(100);
+        // Split Chinese UTF-8 ("中文") + split CSI green SGR + OSC window title across chunks
+        let zh = "中文".as_bytes();
+        tty.feed_bytes(&zh[..2]);
+        tty.feed_bytes(&zh[2..]);
+        tty.feed_bytes(b"\x1b]0;MCU Console\x07");
+        tty.feed_bytes(b"\x1b[3");
+        tty.feed_bytes(b"2mOK\x1b[0m");
+        assert_eq!(tty.lines.len(), 1);
+        assert_eq!(strip_ansi(&tty.lines[0]), "中文OK");
+        assert!(tty.lines[0].contains("\x1b[32m"));
+    }
+
+    #[test]
+    fn parse_ansi_strips_osc_and_adapts_light_palette() {
+        let raw = "\x1b]0;WindowTitle\x07\x1b[33mWARN\x1b[0m\x1b7ok";
+        let dark = parse_ansi_spans_themed(raw, true);
+        let light = parse_ansi_spans_themed(raw, false);
+        assert_eq!(strip_ansi(raw), "WARNok");
+        assert_eq!(dark[0].text, "WARN");
+        assert_ne!(dark[0].fg, light[0].fg);
     }
 }

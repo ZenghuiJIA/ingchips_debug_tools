@@ -1,0 +1,804 @@
+{
+  "tools": [
+    {
+      "name": "hil_probe",
+      "description": "SWD probe & memory operations: list probes, read/batch-read/write/search memory, read/write typed ELF variable by name, read core registers, reset, dump/load binary. Prefer batch_read_mem with format='hexdump' or 'u32' to save tokens.",
+      "annotations": {
+        "title": "SWD Probe & Memory",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "read_mem",
+              "batch_read_mem",
+              "write_mem",
+              "write_byte",
+              "search_mem",
+              "read_var",
+              "read_vars",
+              "write_var",
+              "core_regs",
+              "halt",
+              "resume",
+              "step",
+              "set_breakpoint",
+              "clear_breakpoint",
+              "backtrace",
+              "capture_lcd",
+              "reset",
+              "dump",
+              "load"
+            ]
+          },
+          "address": {
+            "type": "string",
+            "description": "Hex/dec address e.g. 0x20000000"
+          },
+          "count": {
+            "type": "integer",
+            "description": "Bytes to read (1..4096) or step count (1..64)"
+          },
+          "value": {
+            "type": "string",
+            "description": "Value to write (u32/u8/float hex or dec)"
+          },
+          "pattern_hex": {
+            "type": "string",
+            "description": "For search_mem: hex bytes pattern e.g. 'AA 55 01'"
+          },
+          "symbol_name": {
+            "type": "string",
+            "description": "For read_var/write_var: global C symbol name in ELF/AXF"
+          },
+          "symbols": {
+            "type": "array",
+            "description": "For read_vars: list of symbol names or {symbol_name, var_type?}",
+            "items": {}
+          },
+          "elf_path": {
+            "type": "string",
+            "description": "For read_var/read_vars/write_var/backtrace: path to .elf/.axf file"
+          },
+          "axf_path": {
+            "type": "string",
+            "description": "Alias for elf_path"
+          },
+          "var_type": {
+            "type": "string",
+            "enum": [
+              "u8",
+              "i8",
+              "u16",
+              "i16",
+              "u32",
+              "i32",
+              "f32"
+            ],
+            "description": "Scalar type for read_var/write_var"
+          },
+          "max_depth": {
+            "type": "integer",
+            "description": "For backtrace: max stack frames (default 16)"
+          },
+          "width": {
+            "type": "integer",
+            "description": "For capture_lcd: LCD width in pixels"
+          },
+          "height": {
+            "type": "integer",
+            "description": "For capture_lcd: LCD height in pixels"
+          },
+          "pixel_format": {
+            "type": "string",
+            "description": "For capture_lcd: rgb565 | mono | rgb888"
+          },
+          "reads": {
+            "type": "array",
+            "description": "For batch_read_mem: list of {address, count, label?}",
+            "items": {
+              "type": "object",
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "address",
+                "count"
+              ]
+            }
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "hexdump",
+              "u32",
+              "b64",
+              "raw"
+            ],
+            "description": "Output format (default: hexdump)"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          },
+          "halt": {
+            "type": "boolean"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "hil_diagnose",
+      "description": "One-shot hardware triage: collects connected SWD probes, serial ports, optional serial log tail, and (when allow_halt=true, default) Cortex-M core registers + HardFault CFSR/HFSR/BFAR + exception stack unwind. WARNING: reading Cortex-M core registers briefly halts and resumes a running MCU.",
+      "annotations": {
+        "title": "One-Shot Board Triage",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "axf_path": {
+            "type": "string",
+            "description": "Optional ELF/AXF path for HardFault PC/LR symbol & source-line unwind"
+          },
+          "port_name": {
+            "type": "string",
+            "description": "Optional serial port to include recent log tail"
+          },
+          "include_hardfault": {
+            "type": "boolean",
+            "description": "Default true"
+          },
+          "allow_halt": {
+            "type": "boolean",
+            "description": "Default true; set false to skip SWD halt/core-register inspection on timing-critical targets"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "name": "hil_serial",
+      "description": "Serial port operations: list, open, close, send, read, send_and_expect (1-turn command + wait for substring/regex reply), snapshot, reset, lines, reconfigure, ui_state.",
+      "annotations": {
+        "title": "Serial Terminal & Expect",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "open",
+              "close",
+              "send",
+              "read",
+              "send_and_expect",
+              "snapshot",
+              "reset",
+              "lines",
+              "reconfigure",
+              "ui_state"
+            ]
+          },
+          "port_name": {
+            "type": "string"
+          },
+          "baudrate": {
+            "type": "integer"
+          },
+          "data_bits": {
+            "type": "integer"
+          },
+          "stop_bits": {
+            "type": "number"
+          },
+          "parity": {
+            "type": "string",
+            "enum": [
+              "N",
+              "E",
+              "O"
+            ]
+          },
+          "access_mode": {
+            "type": "string",
+            "enum": [
+              "observe",
+              "control",
+              "shared"
+            ]
+          },
+          "sequence": {
+            "type": "string",
+            "enum": [
+              "reset",
+              "bootloader"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "description": "Alias for access_mode (on open) or sequence (on reset)"
+          },
+          "data": {
+            "type": "string",
+            "description": "Payload to send"
+          },
+          "is_hex": {
+            "type": "boolean"
+          },
+          "append_crlf": {
+            "type": "boolean"
+          },
+          "expect": {
+            "type": "string",
+            "description": "For send_and_expect: literal substring (default) or regex (when is_regex=true)"
+          },
+          "is_regex": {
+            "type": "boolean",
+            "description": "For send_and_expect: treat expect as regex (default false = literal substring)"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "For send_and_expect: max wait ms (default 2000)"
+          },
+          "max_bytes": {
+            "type": "integer"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "text",
+              "hex"
+            ]
+          },
+          "clear_buffer": {
+            "type": "boolean"
+          },
+          "include_tx": {
+            "type": "boolean"
+          },
+          "after": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "dtr": {
+            "type": "boolean"
+          },
+          "rts": {
+            "type": "boolean"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "hil_flash",
+      "description": "Firmware flashing & binary image tools: SWD flash/erase, INGChips UART ISP flash (ing_uart_flash), inspect image, merge_bin, merge_hex, acknowledge recovery.",
+      "annotations": {
+        "title": "Firmware Flash & Merge",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "flash",
+              "verify",
+              "flash_and_verify",
+              "erase",
+              "ing_uart_flash",
+              "inspect",
+              "merge_bin",
+              "merge_hex",
+              "recover"
+            ]
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "file_type": {
+            "type": "string",
+            "enum": [
+              "bin",
+              "hex"
+            ]
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "output_format": {
+            "type": "string",
+            "enum": [
+              "bin",
+              "hex"
+            ]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "overlap_strategy": {
+            "type": "string",
+            "enum": [
+              "error",
+              "ignore",
+              "replace",
+              "overwrite"
+            ]
+          },
+          "pad_byte": {
+            "type": "integer"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          },
+          "after_flash": {
+            "type": "string",
+            "enum": [
+              "reset",
+              "halt",
+              "none"
+            ]
+          },
+          "port_name": {
+            "type": "string",
+            "description": "For ing_uart_flash: serial port e.g. COM3"
+          },
+          "baudrate": {
+            "type": "integer",
+            "description": "For ing_uart_flash: UART baudrate (default 115200)"
+          },
+          "chip_family": {
+            "type": "string",
+            "description": "For ing_uart_flash: ing918 | ing916 | ing20"
+          },
+          "bins": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "For ing_uart_flash: [{path, address}]"
+          },
+          "confirmation": {
+            "type": "string"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "hil_svd",
+      "description": "CMSIS-SVD peripheral register explorer: list devices/peripherals/registers, read single/all registers, write register/bitfield, import .pack/.svd.",
+      "annotations": {
+        "title": "SVD Register Inspector",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "devices",
+              "peripherals",
+              "registers",
+              "read",
+              "read_all",
+              "write",
+              "write_field",
+              "import_pack"
+            ]
+          },
+          "device_name": {
+            "type": "string",
+            "description": "SVD device name (alias: target_device)"
+          },
+          "target_device": {
+            "type": "string",
+            "description": "Alias for device_name"
+          },
+          "target_override": {
+            "type": "string",
+            "description": "Target MCU / SVD device key for policy lookup"
+          },
+          "peripheral_name": {
+            "type": "string",
+            "description": "Peripheral name (alias: peripheral)"
+          },
+          "peripheral": {
+            "type": "string",
+            "description": "Alias for peripheral_name"
+          },
+          "custom_svd_path": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For read_all: list of register hex/dec addresses"
+          },
+          "value": {
+            "type": "string",
+            "description": "Register value or field value (alias: field_value)"
+          },
+          "field_value": {
+            "type": "string"
+          },
+          "bit_offset": {
+            "type": "integer"
+          },
+          "bit_width": {
+            "type": "integer"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "hil_test",
+      "description": "Automated HIL test sequencer: validate YAML/JSON plan, run, get status/events/report, or stop an active run.",
+      "annotations": {
+        "title": "HIL Test Sequencer",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "validate",
+              "run",
+              "status",
+              "events",
+              "report",
+              "stop"
+            ]
+          },
+          "file": {
+            "type": "string"
+          },
+          "document": {
+            "type": "object"
+          },
+          "parameters": {
+            "type": "object"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "after": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "hil_analyze",
+      "description": "Offline firmware, symbol & trace analysis: ELF/MAP resources, AXF symbols, RTOS detection, instrumentation, crash bundle, power capture, async analysis jobs.",
+      "annotations": {
+        "title": "Firmware & Trace Analyzer",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "capabilities",
+              "resources",
+              "symbols",
+              "functions",
+              "rtos",
+              "pc_trace",
+              "instrumentation",
+              "crash",
+              "power",
+              "start_job",
+              "job_status",
+              "job_result",
+              "stop_job"
+            ]
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "elf_path": {
+            "type": "string"
+          },
+          "axf_path": {
+            "type": "string"
+          },
+          "directory": {
+            "type": "string",
+            "description": "For crash: crash bundle directory"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "budgets": {
+            "type": "object"
+          },
+          "start_ns": {
+            "type": "integer",
+            "description": "For power: window start timestamp in ns (integer or decimal string)"
+          },
+          "end_ns": {
+            "type": "integer",
+            "description": "For power: window end timestamp in ns (integer or decimal string)"
+          },
+          "max_gap_ns": {
+            "type": "integer",
+            "description": "For power: max allowed sample gap in ns (default 1000000000)"
+          },
+          "chip_flash_size": {
+            "type": "integer"
+          },
+          "chip_ram_size": {
+            "type": "integer"
+          },
+          "filter_keyword": {
+            "type": "string"
+          },
+          "max_results": {
+            "type": "integer"
+          },
+          "count": {
+            "type": "integer",
+            "description": "For pc_trace: number of PC samples (default 500)"
+          },
+          "sample_count": {
+            "type": "integer",
+            "description": "Alias for count in pc_trace"
+          },
+          "trace_caller": {
+            "type": "boolean",
+            "description": "For pc_trace: attempt LR caller sampling"
+          },
+          "frequency": {
+            "type": "integer",
+            "description": "SWD frequency in Hz"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": "object"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
+      "name": "hil_stream",
+      "description": "Manage real-time SWD streams (SEGGER RTT start/read/send/stop & JScope variable sampling). Stop active streams before running exclusive SWD operations.",
+      "annotations": {
+        "title": "RTT & JScope Stream Control",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "start_rtt",
+              "read_rtt",
+              "send_rtt",
+              "rtt_send_and_expect",
+              "stop_rtt",
+              "start_jscope",
+              "read_jscope",
+              "stop_jscope"
+            ]
+          },
+          "max_samples": {
+            "type": "integer",
+            "description": "For read_jscope: max recent samples to return (default 200)"
+          },
+          "clear": {
+            "type": "boolean",
+            "description": "For read_jscope: clear buffered samples after reading"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "probe_type": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "block_address": {
+            "type": "string"
+          },
+          "ram_start": {
+            "type": "string"
+          },
+          "ram_size": {
+            "type": "string"
+          },
+          "data": {
+            "type": "string",
+            "description": "For send_rtt / rtt_send_and_expect: payload to write to RTT Down channel 0"
+          },
+          "expect": {
+            "type": "string",
+            "description": "For rtt_send_and_expect: expected substring or regex"
+          },
+          "is_regex": {
+            "type": "boolean",
+            "description": "For rtt_send_and_expect: treat `expect` as regex"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "For rtt_send_and_expect: wait timeout in ms (100..30000)"
+          },
+          "max_bytes": {
+            "type": "integer",
+            "description": "For read_rtt: max bytes to read from RTT Up buffer"
+          },
+          "clear_buffer": {
+            "type": "boolean",
+            "description": "For read_rtt: clear buffered bytes after read (default true)"
+          },
+          "variables": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "interval_ms": {
+            "type": "integer"
+          },
+          "interval_us": {
+            "type": "integer"
+          },
+          "swd_frequency_hz": {
+            "type": "integer"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    }
+  ]
+}

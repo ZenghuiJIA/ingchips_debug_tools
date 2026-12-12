@@ -65,6 +65,9 @@ src-tauri/gen/schemas/
 # --------------------------------------------------------
 *.exe
 bin/
+# Rust source bin directories are not compiled distribution binaries.
+!src-tauri/debug-core/src/bin/
+!src-tauri/debug-core/src/bin/**
 release/
 *.zip
 *.tar.gz

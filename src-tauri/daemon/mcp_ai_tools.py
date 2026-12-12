@@ -1,7 +1,7 @@
 """AI-friendly compact MCP toolset, compound atomic actions, token-budget spilling, and actionable error hints.
 
-Reduces MCP tools/list schema overhead by ~80% (54 flat tools -> 8 high-cohesion routed tools)
-while remaining 100% backward compatible with all 54 legacy tool names.
+Reduces MCP tools/list schema overhead by ~70% (54 flat tools -> 8 high-cohesion routed tools)
+while remaining 100% backward compatible with all legacy tool names.
 """
 
 from __future__ import annotations
@@ -12,16 +12,21 @@ import os
 import re
 import struct
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 DEFAULT_MAX_CHARS = 8000
+_SPILL_LOCK = threading.Lock()
+_SPILL_SEQ = 0
+_MAX_SPILL_FILES = 60
+_MAX_SPILL_AGE_SEC = 24 * 3600
 
 MCP_AI_INSTRUCTIONS = (
     "AI-HIL Debugger Hardware MCP (compact mode): "
     "Prefer single-turn compound actions to minimize round-trips: "
-    "(1) Use `hil_diagnose` for one-shot board triage (probes + core regs + HardFault + serial tail); "
-    "(2) Use `hil_probe(action='batch_read_mem', reads=[...], format='hexdump')` to read multiple memory regions in 1 call; "
+    "(1) Use `hil_diagnose` for one-shot board triage (probes + serial ports + optional SWD core/HardFault decode; note SWD core register reads temporarily halt a running MCU unless `allow_halt=false`); "
+    "(2) Use `hil_probe(action='batch_read_mem', reads=[...], format='hexdump')` or `read_var`/`write_var`/`search_mem` to inspect memory/ELF symbols in 1 call; "
     "(3) Use `hil_serial(action='send_and_expect', data='...', expect='OK', timeout_ms=2000)` instead of send+poll loops. "
     "SWD operations are mutually exclusive with active RTT/JScope streams; stop streams via `hil_stream` before SWD reads/flashing."
 )
@@ -29,7 +34,7 @@ MCP_AI_INSTRUCTIONS = (
 COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "hil_probe",
-        "description": "SWD probe & memory operations: list probes, read/batch-read/write memory, read core registers, reset, dump/load binary. Prefer batch_read_mem with format='hexdump' or 'u32' to save tokens.",
+        "description": "SWD probe & memory operations: list probes, read/batch-read/write/search memory, read/write typed ELF variable by name, read core registers, reset, dump/load binary. Prefer batch_read_mem with format='hexdump' or 'u32' to save tokens.",
         "annotations": {
             "title": "SWD Probe & Memory",
             "readOnlyHint": False,
@@ -41,11 +46,42 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "read_mem", "batch_read_mem", "write_mem", "write_byte", "core_regs", "reset", "dump", "load"],
+                    "enum": [
+                        "list",
+                        "read_mem",
+                        "batch_read_mem",
+                        "write_mem",
+                        "write_byte",
+                        "search_mem",
+                        "read_var",
+                        "read_vars",
+                        "write_var",
+                        "core_regs",
+                        "halt",
+                        "resume",
+                        "step",
+                        "set_breakpoint",
+                        "clear_breakpoint",
+                        "backtrace",
+                        "capture_lcd",
+                        "reset",
+                        "dump",
+                        "load",
+                    ],
                 },
                 "address": {"type": "string", "description": "Hex/dec address e.g. 0x20000000"},
-                "count": {"type": "integer", "description": "Bytes to read (1..4096)"},
-                "value": {"type": "string", "description": "Value to write (u32 or u8 hex/dec)"},
+                "count": {"type": "integer", "description": "Bytes to read (1..4096) or step count (1..64)"},
+                "value": {"type": "string", "description": "Value to write (u32/u8/float hex or dec)"},
+                "pattern_hex": {"type": "string", "description": "For search_mem: hex bytes pattern e.g. 'AA 55 01'"},
+                "symbol_name": {"type": "string", "description": "For read_var/write_var: global C symbol name in ELF/AXF"},
+                "symbols": {"type": "array", "description": "For read_vars: list of symbol names or {symbol_name, var_type?}", "items": {}},
+                "elf_path": {"type": "string", "description": "For read_var/read_vars/write_var/backtrace: path to .elf/.axf file"},
+                "axf_path": {"type": "string", "description": "Alias for elf_path"},
+                "var_type": {"type": "string", "enum": ["u8", "i8", "u16", "i16", "u32", "i32", "f32"], "description": "Scalar type for read_var/write_var"},
+                "max_depth": {"type": "integer", "description": "For backtrace: max stack frames (default 16)"},
+                "width": {"type": "integer", "description": "For capture_lcd: LCD width in pixels"},
+                "height": {"type": "integer", "description": "For capture_lcd: LCD height in pixels"},
+                "pixel_format": {"type": "string", "description": "For capture_lcd: rgb565 | mono | rgb888"},
                 "reads": {
                     "type": "array",
                     "description": "For batch_read_mem: list of {address, count, label?}",
@@ -63,34 +99,39 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
                 "file_path": {"type": "string"},
                 "probe_id": {"type": "string"},
                 "target_override": {"type": "string"},
+                "pack_path": {"type": "string"},
                 "frequency": {"type": "integer"},
                 "halt": {"type": "boolean"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
     },
     {
         "name": "hil_diagnose",
-        "description": "One-shot read-only hardware triage: collects connected SWD probes, serial ports, Cortex-M core registers, HardFault CFSR/HFSR/BFAR decode, and recent serial log tail in a single call.",
+        "description": "One-shot hardware triage: collects connected SWD probes, serial ports, optional serial log tail, and (when allow_halt=true, default) Cortex-M core registers + HardFault CFSR/HFSR/BFAR + exception stack unwind. WARNING: reading Cortex-M core registers briefly halts and resumes a running MCU.",
         "annotations": {
             "title": "One-Shot Board Triage",
-            "readOnlyHint": True,
+            "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": True,
+            "idempotentHint": False,
         },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "probe_id": {"type": "string"},
                 "target_override": {"type": "string"},
+                "axf_path": {"type": "string", "description": "Optional ELF/AXF path for HardFault PC/LR symbol & source-line unwind"},
                 "port_name": {"type": "string", "description": "Optional serial port to include recent log tail"},
                 "include_hardfault": {"type": "boolean", "description": "Default true"},
+                "allow_halt": {"type": "boolean", "description": "Default true; set false to skip SWD halt/core-register inspection on timing-critical targets"},
+                "max_chars": {"type": "integer"},
             },
         },
     },
     {
         "name": "hil_serial",
-        "description": "Serial port operations: list, open, close, send, read, send_and_expect (1-turn command + wait for regex/keyword reply), snapshot, reset, lines, reconfigure.",
+        "description": "Serial port operations: list, open, close, send, read, send_and_expect (1-turn command + wait for substring/regex reply), snapshot, reset, lines, reconfigure, ui_state.",
         "annotations": {
             "title": "Serial Terminal & Expect",
             "readOnlyHint": False,
@@ -106,21 +147,34 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
                 },
                 "port_name": {"type": "string"},
                 "baudrate": {"type": "integer"},
+                "data_bits": {"type": "integer"},
+                "stop_bits": {"type": "number"},
+                "parity": {"type": "string", "enum": ["N", "E", "O"]},
+                "access_mode": {"type": "string", "enum": ["observe", "control", "shared"]},
+                "sequence": {"type": "string", "enum": ["reset", "bootloader"]},
+                "mode": {"type": "string", "description": "Alias for access_mode (on open) or sequence (on reset)"},
                 "data": {"type": "string", "description": "Payload to send"},
                 "is_hex": {"type": "boolean"},
-                "expect": {"type": "string", "description": "For send_and_expect: regex or substring to wait for"},
+                "append_crlf": {"type": "boolean"},
+                "expect": {"type": "string", "description": "For send_and_expect: literal substring (default) or regex (when is_regex=true)"},
+                "is_regex": {"type": "boolean", "description": "For send_and_expect: treat expect as regex (default false = literal substring)"},
                 "timeout_ms": {"type": "integer", "description": "For send_and_expect: max wait ms (default 2000)"},
+                "max_bytes": {"type": "integer"},
+                "format": {"type": "string", "enum": ["text", "hex"]},
                 "clear_buffer": {"type": "boolean"},
-                "mode": {"type": "string"},
+                "include_tx": {"type": "boolean"},
+                "after": {"type": "integer"},
+                "limit": {"type": "integer"},
                 "dtr": {"type": "boolean"},
                 "rts": {"type": "boolean"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
     },
     {
         "name": "hil_flash",
-        "description": "Firmware flashing & binary image tools: flash_firmware (SWD), inspect image, merge_bin, merge_hex, acknowledge_recovery.",
+        "description": "Firmware flashing & binary image tools: SWD flash/erase, INGChips UART ISP flash (ing_uart_flash), inspect image, merge_bin, merge_hex, acknowledge recovery.",
         "annotations": {
             "title": "Firmware Flash & Merge",
             "readOnlyHint": False,
@@ -130,16 +184,26 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["flash", "inspect", "merge_bin", "merge_hex", "recover"]},
+                "action": {"type": "string", "enum": ["flash", "verify", "flash_and_verify", "erase", "ing_uart_flash", "inspect", "merge_bin", "merge_hex", "recover"]},
                 "file_path": {"type": "string"},
+                "file_type": {"type": "string", "enum": ["bin", "hex"]},
+                "offset": {"type": "integer"},
                 "output_path": {"type": "string"},
+                "output_format": {"type": "string", "enum": ["bin", "hex"]},
                 "files": {"type": "array", "items": {"type": "object"}},
+                "overlap_strategy": {"type": "string", "enum": ["error", "ignore", "replace", "overwrite"]},
+                "pad_byte": {"type": "integer"},
                 "probe_id": {"type": "string"},
                 "target_override": {"type": "string"},
                 "pack_path": {"type": "string"},
                 "frequency": {"type": "integer"},
-                "base_address": {"type": "string"},
+                "after_flash": {"type": "string", "enum": ["reset", "halt", "none"]},
+                "port_name": {"type": "string", "description": "For ing_uart_flash: serial port e.g. COM3"},
+                "baudrate": {"type": "integer", "description": "For ing_uart_flash: UART baudrate (default 115200)"},
+                "chip_family": {"type": "string", "description": "For ing_uart_flash: ing918 | ing916 | ing20"},
+                "bins": {"type": "array", "items": {"type": "object"}, "description": "For ing_uart_flash: [{path, address}]"},
                 "confirmation": {"type": "string"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
@@ -157,14 +221,21 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["devices", "peripherals", "registers", "read", "read_all", "write", "write_field", "import_pack"]},
-                "target_device": {"type": "string"},
-                "peripheral": {"type": "string"},
+                "device_name": {"type": "string", "description": "SVD device name (alias: target_device)"},
+                "target_device": {"type": "string", "description": "Alias for device_name"},
+                "target_override": {"type": "string", "description": "Target MCU / SVD device key for policy lookup"},
+                "peripheral_name": {"type": "string", "description": "Peripheral name (alias: peripheral)"},
+                "peripheral": {"type": "string", "description": "Alias for peripheral_name"},
+                "custom_svd_path": {"type": "string"},
                 "address": {"type": "string"},
-                "value": {"type": "string"},
+                "addresses": {"type": "array", "items": {"type": "string"}, "description": "For read_all: list of register hex/dec addresses"},
+                "value": {"type": "string", "description": "Register value or field value (alias: field_value)"},
+                "field_value": {"type": "string"},
                 "bit_offset": {"type": "integer"},
                 "bit_width": {"type": "integer"},
                 "pack_path": {"type": "string"},
                 "probe_id": {"type": "string"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
@@ -188,40 +259,59 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
                 "run_id": {"type": "string"},
                 "after": {"type": "integer"},
                 "limit": {"type": "integer"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
     },
     {
         "name": "hil_analyze",
-        "description": "Read-only offline firmware & trace analysis: ELF/MAP resources, AXF symbols, RTOS detection, instrumentation, crash bundle, power capture, async analysis jobs.",
+        "description": "Offline firmware, symbol & trace analysis: ELF/MAP resources, AXF symbols, RTOS detection, instrumentation, crash bundle, power capture, async analysis jobs.",
         "annotations": {
             "title": "Firmware & Trace Analyzer",
-            "readOnlyHint": True,
+            "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": True,
+            "idempotentHint": False,
         },
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["capabilities", "resources", "symbols", "rtos", "instrumentation", "crash", "power", "start_job", "job_status", "job_result", "stop_job"],
+                    "enum": ["capabilities", "resources", "symbols", "functions", "rtos", "pc_trace", "instrumentation", "crash", "power", "start_job", "job_status", "job_result", "stop_job"],
                 },
                 "file_path": {"type": "string"},
+                "elf_path": {"type": "string"},
                 "axf_path": {"type": "string"},
+                "directory": {"type": "string", "description": "For crash: crash bundle directory"},
+                "mode": {"type": "string"},
+                "events": {"type": "array", "items": {"type": "object"}},
+                "budgets": {"type": "object"},
+                "start_ns": {"type": "integer", "description": "For power: window start timestamp in ns (integer or decimal string)"},
+                "end_ns": {"type": "integer", "description": "For power: window end timestamp in ns (integer or decimal string)"},
+                "max_gap_ns": {"type": "integer", "description": "For power: max allowed sample gap in ns (default 1000000000)"},
+                "chip_flash_size": {"type": "integer"},
+                "chip_ram_size": {"type": "integer"},
+                "filter_keyword": {"type": "string"},
+                "max_results": {"type": "integer"},
+                "count": {"type": "integer", "description": "For pc_trace: number of PC samples (default 500)"},
+                "sample_count": {"type": "integer", "description": "Alias for count in pc_trace"},
+                "trace_caller": {"type": "boolean", "description": "For pc_trace: attempt LR caller sampling"},
+                "frequency": {"type": "integer", "description": "SWD frequency in Hz"},
                 "operation": {"type": "string"},
                 "arguments": {"type": "object"},
                 "job_id": {"type": "string"},
+                "timeout_ms": {"type": "integer"},
                 "probe_id": {"type": "string"},
                 "target_override": {"type": "string"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
     },
     {
         "name": "hil_stream",
-        "description": "Manage real-time SWD streams (SEGGER RTT / JScope variable sampling). Stop active streams before running exclusive SWD operations.",
+        "description": "Manage real-time SWD streams (SEGGER RTT start/read/send/stop & JScope variable sampling). Stop active streams before running exclusive SWD operations.",
         "annotations": {
             "title": "RTT & JScope Stream Control",
             "readOnlyHint": False,
@@ -231,11 +321,26 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["start_rtt", "stop_rtt", "start_jscope", "stop_jscope"]},
+                "action": {"type": "string", "enum": ["status", "start_rtt", "read_rtt", "send_rtt", "rtt_send_and_expect", "stop_rtt", "start_jscope", "read_jscope", "stop_jscope"]},
+                "max_samples": {"type": "integer", "description": "For read_jscope: max recent samples to return (default 200)"},
+                "clear": {"type": "boolean", "description": "For read_jscope: clear buffered samples after reading"},
                 "probe_id": {"type": "string"},
+                "probe_type": {"type": "string"},
                 "target_override": {"type": "string"},
+                "block_address": {"type": "string"},
+                "ram_start": {"type": "string"},
+                "ram_size": {"type": "string"},
+                "data": {"type": "string", "description": "For send_rtt / rtt_send_and_expect: payload to write to RTT Down channel 0"},
+                "expect": {"type": "string", "description": "For rtt_send_and_expect: expected substring or regex"},
+                "is_regex": {"type": "boolean", "description": "For rtt_send_and_expect: treat `expect` as regex"},
+                "timeout_ms": {"type": "integer", "description": "For rtt_send_and_expect: wait timeout in ms (100..30000)"},
+                "max_bytes": {"type": "integer", "description": "For read_rtt: max bytes to read from RTT Up buffer"},
+                "clear_buffer": {"type": "boolean", "description": "For read_rtt: clear buffered bytes after read (default true)"},
                 "variables": {"type": "array", "items": {"type": "object"}},
                 "interval_ms": {"type": "integer"},
+                "interval_us": {"type": "integer"},
+                "swd_frequency_hz": {"type": "integer"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["action"],
         },
@@ -243,6 +348,17 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
 ]
 
 COMPACT_TOOL_NAMES = {t["name"] for t in COMPACT_MCP_TOOLS}
+
+
+def parse_int_flexible(val: Any) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"Expected integer, got bool: {val}")
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if not s:
+        raise ValueError("Empty integer value")
+    return int(s, 0)
 
 
 def format_compact_hexdump(address: int, raw: bytes) -> str:
@@ -258,7 +374,7 @@ def format_compact_hexdump(address: int, raw: bytes) -> str:
 
 def format_memory_payload(address: int, raw: bytes, fmt: str = "hexdump") -> Dict[str, Any]:
     fmt = (fmt or "hexdump").lower()
-    base = {"address": f"0x{address:08X}", "count": len(raw), "format": fmt}
+    base: Dict[str, Any] = {"address": f"0x{address:08X}", "count": len(raw), "format": fmt}
     if fmt == "b64":
         base["bytes_b64"] = base64.b64encode(raw).decode("ascii")
     elif fmt == "u32":
@@ -279,13 +395,19 @@ def build_actionable_error(error: Any, tool_name: str = "tool") -> Dict[str, Any
     hint: Optional[str] = None
     if "occupied by rtt/jscope" in lower:
         hint = "Call hil_stream(action='stop_rtt') or hil_stream(action='stop_jscope') first, then retry."
+    elif "occupied by another hil" in lower or "probe lease" in lower:
+        hint = "Another process/tab currently holds this SWD probe lease. Wait briefly or pause GPUI Live Watch / close competing debugger."
     elif "no debug probe connected" in lower:
         hint = "Check USB connection and call hil_probe(action='list') to verify probe visibility."
     elif "multiple probes are connected" in lower:
         hint = "Call hil_probe(action='list') and pass an explicit `probe_id` argument."
     elif "aligned address" in lower:
         hint = "32-bit SWD writes require a 4-byte aligned address (address % 4 == 0), or use action='write_byte'."
-    elif "not open" in lower or "port" in lower and "not found" in lower:
+    elif "load the svd register definitions" in lower:
+        hint = "Call hil_svd(action='registers', device_name=..., peripheral_name=...) first and pass `target_override` matching `device_name`."
+    elif "permissionerror" in lower or "拒绝访问" in msg or "access is denied" in lower:
+        hint = "Serial port is held by another app. Call hil_serial(action='ui_state') to check GPUI shared bridge or close competing serial monitors."
+    elif ("not open" in lower) or ("未打开" in msg) or ("port" in lower and "not found" in lower):
         hint = "Call hil_serial(action='list') to see available ports and open one with hil_serial(action='open')."
     elif "recovery" in lower and "flash" in lower:
         hint = "Verify board power/reset state, then call hil_flash(action='recover', probe_id=..., confirmation='board_recovery_verified')."
@@ -299,28 +421,80 @@ def build_actionable_error(error: Any, tool_name: str = "tool") -> Dict[str, Any
     }
 
 
+def _prune_spill_dir(spill_dir: str) -> None:
+    try:
+        now = time.time()
+        entries = []
+        for name in os.listdir(spill_dir):
+            full = os.path.join(spill_dir, name)
+            try:
+                st = os.stat(full)
+                if now - st.st_mtime > _MAX_SPILL_AGE_SEC:
+                    os.unlink(full)
+                else:
+                    entries.append((st.st_mtime, full))
+            except OSError:
+                pass
+        if len(entries) > _MAX_SPILL_FILES:
+            entries.sort(key=lambda item: item[0])
+            for _, old_path in entries[: len(entries) - _MAX_SPILL_FILES]:
+                try:
+                    os.unlink(old_path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def apply_token_budget(text: str, tool_name: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
-    """Prevent context-window overflow by spilling oversized outputs to a temp file."""
+    """Prevent context-window overflow by spilling oversized outputs to a private temp file
+    while keeping the returned envelope valid JSON with `full_output_path`."""
     if max_chars <= 0 or len(text) <= max_chars:
         return text
-    spill_dir = os.path.join(tempfile.gettempdir(), "ai-hil-mcp-spill")
-    os.makedirs(spill_dir, exist_ok=True)
+    global _SPILL_SEQ
+    uid_suffix = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+    spill_dir = os.path.join(tempfile.gettempdir(), f"ai-hil-mcp-spill{uid_suffix}")
+    os.makedirs(spill_dir, mode=0o700, exist_ok=True)
     safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", tool_name or "tool")
-    spill_path = os.path.join(spill_dir, f"{safe_name}_{int(time.time() * 1000)}.txt")
+    with _SPILL_LOCK:
+        _SPILL_SEQ += 1
+        seq = _SPILL_SEQ
+        _prune_spill_dir(spill_dir)
+    spill_path = os.path.join(spill_dir, f"{safe_name}_{os.getpid()}_{time.monotonic_ns()}_{seq}.txt")
     try:
         with open(spill_path, "w", encoding="utf-8") as f:
             f.write(text)
     except Exception:
         spill_path = "<failed to write spill file>"
 
-    head_len = int(max_chars * 0.7)
-    tail_len = max(200, max_chars - head_len - 240)
+    effective_budget = max(256, max_chars)
+    preview_budget = max(120, effective_budget - 260)
+    head_len = max(60, int(preview_budget * 0.7))
+    tail_len = max(40, preview_budget - head_len)
+    if head_len + tail_len >= len(text):
+        return text
     omitted = len(text) - head_len - tail_len
-    return (
-        f"{text[:head_len]}\n"
-        f"... [TRUNCATED {omitted} chars to protect AI context window; full output saved to: {spill_path}] ...\n"
-        f"{text[-tail_len:]}"
-    )
+    envelope = {
+        "truncated": True,
+        "tool": tool_name,
+        "total_chars": len(text),
+        "omitted_chars": omitted,
+        "full_output_path": spill_path,
+        "preview_head": text[:head_len],
+        "preview_tail": text[-tail_len:],
+    }
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+
+
+_SCALAR_STRUCT = {
+    "u8": ("<B", 1),
+    "i8": ("<b", 1),
+    "u16": ("<H", 2),
+    "i16": ("<h", 2),
+    "u32": ("<I", 4),
+    "i32": ("<i", 4),
+    "f32": ("<f", 4),
+}
 
 
 def dispatch_compact_tool(
@@ -339,6 +513,20 @@ def dispatch_compact_tool(
             return legacy_dispatch("list_probes", args)
         if action == "core_regs":
             return legacy_dispatch("read_core_registers", args)
+        if action == "halt":
+            return legacy_dispatch("halt_target", args)
+        if action == "resume":
+            return legacy_dispatch("resume_target", args)
+        if action == "step":
+            return legacy_dispatch("step_target", args)
+        if action == "set_breakpoint":
+            return legacy_dispatch("set_breakpoint", args)
+        if action == "clear_breakpoint":
+            return legacy_dispatch("clear_breakpoint", args)
+        if action == "backtrace":
+            return legacy_dispatch("backtrace", args)
+        if action == "capture_lcd":
+            return legacy_dispatch("capture_lcd_framebuffer", args)
         if action == "reset":
             return legacy_dispatch("reset_target", args)
         if action == "write_mem":
@@ -350,30 +538,249 @@ def dispatch_compact_tool(
         if action == "load":
             return legacy_dispatch("load_file_to_memory", args)
         if action == "read_mem":
-            addr = int(str(args["address"]).strip(), 0)
+            addr = parse_int_flexible(args["address"])
             count = int(args.get("count", 64))
             fmt = str(args.get("format", "hexdump"))
-            res = pyocd_cls.read_memory(
-                addr, count, args.get("probe_id"), args.get("target_override"),
-                frequency=args.get("frequency"), compact=True,
+            res = legacy_dispatch(
+                "read_memory",
+                {
+                    "address": addr,
+                    "count": count,
+                    "probe_id": args.get("probe_id"),
+                    "target_override": args.get("target_override"),
+                    "pack_path": args.get("pack_path"),
+                    "frequency": args.get("frequency"),
+                    "compact": True,
+                },
             )
             raw = base64.b64decode(res["bytes_b64"])
             return format_memory_payload(addr, raw, fmt)
+        if action == "search_mem":
+            addr = parse_int_flexible(args["address"])
+            count = int(args.get("count", 256))
+            pat_str = str(args.get("pattern_hex") or "").replace("0x", "").replace("0X", "")
+            hex_only = "".join(ch for ch in pat_str if not ch.isspace() and ch not in ",-:;")
+            if not hex_only or len(hex_only) % 2 != 0:
+                raise ValueError("search_mem requires even-length `pattern_hex`, e.g. 'AA 55'")
+            pattern = bytes.fromhex(hex_only)
+            res = legacy_dispatch(
+                "read_memory",
+                {
+                    "address": addr,
+                    "count": count,
+                    "probe_id": args.get("probe_id"),
+                    "target_override": args.get("target_override"),
+                    "pack_path": args.get("pack_path"),
+                    "frequency": args.get("frequency"),
+                    "compact": True,
+                },
+            )
+            raw = base64.b64decode(res["bytes_b64"])
+            matches = []
+            start = 0
+            while True:
+                idx = raw.find(pattern, start)
+                if idx == -1:
+                    break
+                matches.append({"offset": idx, "address": f"0x{addr + idx:08X}"})
+                start = idx + 1
+            return {
+                "base_address": f"0x{addr:08X}",
+                "count": len(raw),
+                "pattern_hex": pattern.hex(" ").upper(),
+                "match_count": len(matches),
+                "matches": matches[:128],
+            }
+        if action == "read_vars":
+            elf_path = args.get("elf_path") or args.get("axf_path") or args.get("file_path")
+            symbols_req = args.get("symbols") or []
+            if not elf_path or not isinstance(symbols_req, list) or not symbols_req:
+                raise ValueError("read_vars requires `elf_path` and a non-empty `symbols` list")
+            if len(symbols_req) > 32:
+                raise ValueError("read_vars supports at most 32 symbols per call")
+            # Open ELF once to resolve all requested symbols efficiently
+            from elftools.elf.elffile import ELFFile
+            sym_map: Dict[str, List[tuple]] = {}
+            with open(elf_path, "rb") as ef:
+                table = ELFFile(ef).get_section_by_name(".symtab")
+                if table:
+                    for sym in table.iter_symbols():
+                        if sym["st_shndx"] != "SHN_UNDEF" and sym.name:
+                            sym_map.setdefault(sym.name, []).append((int(sym["st_value"]), int(sym["st_size"])))
+            resolved_specs = []
+            batch_reads = []
+            for item in symbols_req:
+                if isinstance(item, str):
+                    sname, vtype_req = item.strip(), ""
+                elif isinstance(item, dict):
+                    sname = str(item.get("symbol_name") or item.get("name") or "").strip()
+                    vtype_req = str(item.get("var_type") or "").strip().lower()
+                else:
+                    raise ValueError(f"Invalid symbol entry in read_vars: {item}")
+                if not sname:
+                    raise ValueError("Empty symbol_name in read_vars")
+                matches = sym_map.get(sname) or []
+                if len(matches) == 0:
+                    raise ValueError(f"Symbol '{sname}' not found in {elf_path}")
+                if len(matches) > 1:
+                    raise ValueError(f"Symbol '{sname}' is ambiguous ({len(matches)} definitions in {elf_path})")
+                addr, sz = matches[0]
+                sz = sz if sz > 0 else 4
+                vtype = vtype_req or ("u8" if sz == 1 else ("u16" if sz == 2 else "u32"))
+                if vtype not in _SCALAR_STRUCT:
+                    raise ValueError(f"Unsupported var_type '{vtype}' for {sname}")
+                fmt_code, byte_len = _SCALAR_STRUCT[vtype]
+                resolved_specs.append((sname, addr, vtype, fmt_code, byte_len))
+                batch_reads.append({"address": f"0x{addr:08X}", "count": byte_len, "label": sname})
+            batch_res = dispatch_compact_tool(
+                "hil_probe",
+                {
+                    "action": "batch_read_mem",
+                    "reads": batch_reads,
+                    "format": "b64",
+                    "probe_id": args.get("probe_id"),
+                    "target_override": args.get("target_override"),
+                    "pack_path": args.get("pack_path"),
+                    "frequency": args.get("frequency"),
+                },
+                legacy_dispatch,
+                probe_pool_cls,
+                pyocd_cls,
+                serial_cls,
+            )
+            out_vars = []
+            for spec, mem_item in zip(resolved_specs, batch_res.get("results", [])):
+                sname, addr, vtype, fmt_code, byte_len = spec
+                raw = base64.b64decode(mem_item["bytes_b64"])
+                val = struct.unpack(fmt_code, raw[:byte_len])[0]
+                out_vars.append({
+                    "symbol": sname,
+                    "address": f"0x{addr:08X}",
+                    "var_type": vtype,
+                    "value": val,
+                    "hex": raw[:byte_len].hex(" ").upper(),
+                })
+            return {"elapsed_ms": batch_res.get("elapsed_ms"), "variables": out_vars}
+        if action in ("read_var", "write_var"):
+            elf_path = args.get("elf_path") or args.get("axf_path") or args.get("file_path")
+            symbol_name = str(args.get("symbol_name") or "").strip()
+            if not elf_path or not symbol_name:
+                raise ValueError(f"{action} requires `elf_path` and `symbol_name`")
+            addr = None
+            sym_size = None
+            try:
+                resolved = legacy_dispatch("resolve_symbol", {"axf_path": elf_path, "symbol": symbol_name})
+                if isinstance(resolved, dict) and "address" in resolved:
+                    addr = parse_int_flexible(resolved["address"])
+                    if resolved.get("size") is not None:
+                        sz = int(resolved["size"])
+                        if sz > 0:
+                            sym_size = sz
+            except Exception:
+                addr = None
+            if addr is None or (sym_size is None and not str(args.get("var_type") or "").strip()):
+                sym_res = legacy_dispatch("parse_axf_symbols", {"file_path": elf_path, "filter_keyword": symbol_name, "max_results": 500})
+                syms = sym_res.get("symbols", []) if isinstance(sym_res, dict) else []
+                exact = next((s for s in syms if s.get("name") == symbol_name), None)
+                if exact:
+                    if addr is None:
+                        addr = parse_int_flexible(exact["address"])
+                    if sym_size is None and exact.get("size"):
+                        sym_size = int(exact["size"])
+                elif addr is None:
+                    raise ValueError(f"Symbol '{symbol_name}' not found in {elf_path}")
+            vtype = str(args.get("var_type") or "").strip().lower()
+            if not vtype:
+                eff_size = sym_size if sym_size is not None else 4
+                vtype = "u8" if eff_size == 1 else ("u16" if eff_size == 2 else "u32")
+            if vtype not in _SCALAR_STRUCT:
+                raise ValueError(f"Unsupported var_type '{vtype}'; expected one of {list(_SCALAR_STRUCT)}")
+            fmt_code, byte_len = _SCALAR_STRUCT[vtype]
+            if action == "read_var":
+                mem = legacy_dispatch(
+                    "read_memory",
+                    {
+                        "address": addr,
+                        "count": byte_len,
+                        "probe_id": args.get("probe_id"),
+                        "target_override": args.get("target_override"),
+                        "pack_path": args.get("pack_path"),
+                        "frequency": args.get("frequency"),
+                        "compact": True,
+                    },
+                )
+                raw = base64.b64decode(mem["bytes_b64"])
+                val = struct.unpack(fmt_code, raw[:byte_len])[0]
+                return {
+                    "symbol": symbol_name,
+                    "address": f"0x{addr:08X}",
+                    "var_type": vtype,
+                    "value": val,
+                    "hex": raw[:byte_len].hex(" ").upper(),
+                }
+            else:
+                if "value" not in args:
+                    raise ValueError("write_var requires `value`")
+                raw_val = float(args["value"]) if vtype == "f32" else parse_int_flexible(args["value"])
+                packed = struct.pack(fmt_code, raw_val)
+                if byte_len == 4 and addr % 4 == 0:
+                    word = struct.unpack("<I", packed)[0]
+                    legacy_dispatch(
+                        "write_memory",
+                        {
+                            "address": addr,
+                            "value": word,
+                            "probe_id": args.get("probe_id"),
+                            "target_override": args.get("target_override"),
+                            "pack_path": args.get("pack_path"),
+                            "frequency": args.get("frequency"),
+                        },
+                    )
+                else:
+                    for off, b in enumerate(packed):
+                        legacy_dispatch(
+                            "write_memory_byte",
+                            {
+                                "address": addr + off,
+                                "value": b,
+                                "probe_id": args.get("probe_id"),
+                                "target_override": args.get("target_override"),
+                                "pack_path": args.get("pack_path"),
+                                "frequency": args.get("frequency"),
+                            },
+                        )
+                return {
+                    "status": "success",
+                    "symbol": symbol_name,
+                    "address": f"0x{addr:08X}",
+                    "var_type": vtype,
+                    "value": raw_val,
+                    "hex": packed.hex(" ").upper(),
+                }
         if action == "batch_read_mem":
             reads = args.get("reads") or []
             if not isinstance(reads, list) or not reads:
                 raise ValueError("batch_read_mem requires a non-empty `reads` array")
             if len(reads) > 32:
                 raise ValueError("batch_read_mem supports at most 32 regions per call")
+            # Enforce active RTT/JScope stream guard consistently with single read_memory.
+            import daemon_entry as _de
+            for controller in (_de.RTTController, _de.JScopeController):
+                if controller._running or (controller._thread and controller._thread.is_alive()):
+                    raise RuntimeError(
+                        "Debug probe is occupied by RTT/JScope; stop the active stream before another SWD operation"
+                    )
             fmt = str(args.get("format", "hexdump"))
 
             def _do_batch(target):
                 results = []
                 for item in reads:
-                    addr = int(str(item["address"]).strip(), 0)
+                    addr = parse_int_flexible(item["address"])
                     count = int(item.get("count", 16))
                     if count < 1 or count > 4096:
                         raise ValueError(f"Invalid count {count} for 0x{addr:08X}")
+                    if addr < 0 or addr + count > 0x100000000:
+                        raise ValueError(f"Range 0x{addr:08X}+{count} outside 32-bit address space")
                     if (addr % 4 == 0) and (count % 4 == 0):
                         words = target.read_memory_block32(addr, count // 4)
                         raw = struct.pack(f"<{len(words)}I", *words)
@@ -387,13 +794,17 @@ def dispatch_compact_tool(
 
             t0 = time.monotonic()
             items = probe_pool_cls.execute_with_session(
-                args.get("probe_id"), args.get("target_override"), args.get("frequency"), None, _do_batch
+                args.get("probe_id"), args.get("target_override"), args.get("frequency"), args.get("pack_path"), _do_batch
             )
             return {"elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2), "results": items}
         raise ValueError(f"Unknown hil_probe action: {action}")
 
     if name == "hil_diagnose":
-        report: Dict[str, Any] = {"timestamp": int(time.time())}
+        allow_halt = bool(args.get("allow_halt", True))
+        report: Dict[str, Any] = {
+            "timestamp": int(time.time()),
+            "allow_halt": allow_halt,
+        }
         try:
             report["probes"] = pyocd_cls.list_probes()
         except Exception as e:
@@ -403,62 +814,87 @@ def dispatch_compact_tool(
         except Exception as e:
             report["serial_error"] = str(e)
         if report.get("probes"):
-            try:
-                if args.get("include_hardfault", True):
-                    report["hardfault"] = legacy_dispatch("diagnose_hardfault", args)
-                else:
-                    report["core_registers"] = legacy_dispatch("read_core_registers", args)
-            except Exception as e:
-                report["swd_error"] = str(e)
+            if not allow_halt:
+                report["swd_status"] = "skipped_core_halt_by_caller"
+            else:
+                try:
+                    report["target_temporarily_halted"] = True
+                    if args.get("include_hardfault", True):
+                        report["hardfault"] = legacy_dispatch("diagnose_hardfault", args)
+                    else:
+                        report["core_registers"] = legacy_dispatch("read_core_registers", args)
+                except Exception as e:
+                    report["swd_error"] = str(e)
         else:
             report["swd_status"] = "no_probe_connected"
         if args.get("port_name"):
             try:
-                report["serial_tail"] = legacy_dispatch("read_serial_data", {"port_name": args["port_name"], "clear_buffer": False})
+                report["serial_tail"] = legacy_dispatch(
+                    "read_serial_data", {"port_name": args["port_name"], "clear_buffer": False, "timeout": 0.05}
+                )
             except Exception as e:
                 report["serial_tail_error"] = str(e)
         return report
 
     if name == "hil_serial":
+        norm_args = dict(args)
+        if action == "open" and "access_mode" not in norm_args and norm_args.get("mode"):
+            norm_args["access_mode"] = norm_args["mode"]
+        if action == "reset" and "sequence" not in norm_args and norm_args.get("mode"):
+            norm_args["sequence"] = norm_args["mode"]
+
         if action == "send_and_expect":
-            port_name = args.get("port_name")
-            if not port_name:
-                raise ValueError("send_and_expect requires `port_name`")
-            payload = str(args.get("data", ""))
-            expect_pat = str(args.get("expect", ""))
-            timeout_ms = max(100, min(int(args.get("timeout_ms", 2000)), 30000))
+            port_name = norm_args.get("port_name")
+            payload = str(norm_args.get("data", ""))
+            expect_pat = str(norm_args.get("expect", ""))
+            is_regex = bool(norm_args.get("is_regex", False))
+            timeout_ms = max(100, min(int(norm_args.get("timeout_ms", 2000)), 30000))
+            rx_regex = None
+            if expect_pat and is_regex:
+                try:
+                    rx_regex = re.compile(expect_pat)
+                except re.error as re_err:
+                    raise ValueError(f"Invalid regex in `expect`: {re_err}") from re_err
             # Clear stale RX buffer before sending command so we only match fresh reply
             try:
-                legacy_dispatch("read_serial_data", {"port_name": port_name, "clear_buffer": True})
+                legacy_dispatch("read_serial_data", {"port_name": port_name, "clear_buffer": True, "timeout": 0.01})
             except Exception:
                 pass
             legacy_dispatch("send_serial_data", {
                 "port_name": port_name,
                 "data": payload,
-                "is_hex": bool(args.get("is_hex", False)),
+                "is_hex": bool(norm_args.get("is_hex", False)),
+                "append_crlf": bool(norm_args.get("append_crlf", False)),
             })
             deadline = time.monotonic() + (timeout_ms / 1000.0)
             t0 = time.monotonic()
             collected = []
             matched = False
-            rx_regex = re.compile(expect_pat) if expect_pat else None
             while time.monotonic() < deadline:
-                chunk_res = legacy_dispatch("read_serial_data", {"port_name": port_name, "clear_buffer": True})
+                chunk_res = legacy_dispatch(
+                    "read_serial_data",
+                    {"port_name": port_name, "clear_buffer": True, "timeout": 0.03},
+                )
                 chunk_text = chunk_res.get("data", "") if isinstance(chunk_res, dict) else str(chunk_res or "")
                 if chunk_text:
                     collected.append(chunk_text)
                     joined = "".join(collected)
-                    if rx_regex and rx_regex.search(joined):
+                    if expect_pat:
+                        if rx_regex and rx_regex.search(joined):
+                            matched = True
+                            break
+                        if not rx_regex and expect_pat in joined:
+                            matched = True
+                            break
+                    elif len(joined) > 0:
                         matched = True
                         break
-                    if not rx_regex and len(joined) > 0:
-                        matched = True
-                        break
-                time.sleep(0.025)
+                time.sleep(0.015)
             return {
                 "port_name": port_name,
                 "matched": matched,
                 "expect": expect_pat,
+                "is_regex": is_regex,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                 "output": "".join(collected),
             }
@@ -475,22 +911,42 @@ def dispatch_compact_tool(
             "ui_state": "get_ui_state",
         }
         if action in mapping:
-            return legacy_dispatch(mapping[action], args)
+            return legacy_dispatch(mapping[action], norm_args)
         raise ValueError(f"Unknown hil_serial action: {action}")
 
     if name == "hil_flash":
         mapping = {
             "flash": "flash_firmware",
+            "verify": "verify_flash",
+            "erase": "erase_flash",
             "inspect": "inspect_firmware_file",
             "merge_bin": "merge_bin_files",
             "merge_hex": "merge_hex_files",
             "recover": "acknowledge_flash_recovery",
         }
+        if action == "flash_and_verify":
+            flash_res = legacy_dispatch("flash_firmware", args)
+            verify_res = legacy_dispatch("verify_flash", args)
+            return {"flash": flash_res, "verify": verify_res, "verified": bool(verify_res.get("verified"))}
+        if action == "ing_uart_flash":
+            raise RuntimeError(
+                "ing_uart_flash requires the native Rust runtime (`hil-native --mode stdio-mcp`), "
+                "which embeds `hil_runtime::ing::run_flash_core`."
+            )
         if action in mapping:
             return legacy_dispatch(mapping[action], args)
         raise ValueError(f"Unknown hil_flash action: {action}")
 
     if name == "hil_svd":
+        norm_args = dict(args)
+        if "device_name" not in norm_args and norm_args.get("target_device"):
+            norm_args["device_name"] = norm_args["target_device"]
+        if "peripheral_name" not in norm_args and norm_args.get("peripheral"):
+            norm_args["peripheral_name"] = norm_args["peripheral"]
+        if "field_value" not in norm_args and "value" in norm_args:
+            norm_args["field_value"] = norm_args["value"]
+        if "target_override" not in norm_args and (norm_args.get("device_name") or norm_args.get("target_device")):
+            norm_args["target_override"] = norm_args.get("device_name") or norm_args.get("target_device")
         mapping = {
             "devices": "svd_get_devices",
             "peripherals": "svd_get_peripherals",
@@ -502,7 +958,7 @@ def dispatch_compact_tool(
             "import_pack": "svd_import_pack",
         }
         if action in mapping:
-            return legacy_dispatch(mapping[action], args)
+            return legacy_dispatch(mapping[action], norm_args)
         raise ValueError(f"Unknown hil_svd action: {action}")
 
     if name == "hil_test":
@@ -519,11 +975,22 @@ def dispatch_compact_tool(
         raise ValueError(f"Unknown hil_test action: {action}")
 
     if name == "hil_analyze":
+        norm_args = dict(args)
+        if action == "rtos" and "elf_path" not in norm_args:
+            candidate = norm_args.get("file_path") or norm_args.get("axf_path")
+            if candidate:
+                norm_args["elf_path"] = candidate
+        if action in ("resources", "symbols", "functions") and "file_path" not in norm_args:
+            candidate = norm_args.get("elf_path") or norm_args.get("axf_path")
+            if candidate:
+                norm_args["file_path"] = candidate
         mapping = {
             "capabilities": "get_debug_capabilities",
             "resources": "analyze_firmware_resources",
             "symbols": "parse_axf_symbols",
+            "functions": "parse_firmware_functions",
             "rtos": "detect_rtos_kernel",
+            "pc_trace": "sample_pc_trace",
             "instrumentation": "analyze_instrumentation",
             "crash": "analyze_crash_bundle",
             "power": "analyze_power_capture",
@@ -533,14 +1000,72 @@ def dispatch_compact_tool(
             "stop_job": "stop_debug_analysis",
         }
         if action in mapping:
-            return legacy_dispatch(mapping[action], args)
+            return legacy_dispatch(mapping[action], norm_args)
         raise ValueError(f"Unknown hil_analyze action: {action}")
 
     if name == "hil_stream":
+        if action == "status":
+            import daemon_entry as _de
+            return {
+                "rtt_running": bool(_de.RTTController._running),
+                "jscope_running": bool(_de.JScopeController._running),
+                "jscope_total_samples": int(_de.JScopeController._total_samples),
+                "jscope_last_error": _de.JScopeController._last_error,
+            }
+        if action == "rtt_send_and_expect":
+            payload = str(args.get("data") or "")
+            expect_pat = str(args.get("expect") or "")
+            is_regex = bool(args.get("is_regex", False))
+            timeout_ms = max(100, min(30000, int(args.get("timeout_ms", 2000))))
+            rx_regex = None
+            if expect_pat and is_regex:
+                try:
+                    rx_regex = re.compile(expect_pat)
+                except re.error as re_err:
+                    raise ValueError(f"Invalid regex in `expect`: {re_err}") from re_err
+            try:
+                legacy_dispatch("read_rtt", {"clear_buffer": True, "max_bytes": 65536})
+            except Exception:
+                pass
+            if payload:
+                legacy_dispatch("send_rtt", {"data": payload})
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            t0 = time.monotonic()
+            collected = []
+            matched = False
+            while time.monotonic() < deadline:
+                chunk_res = legacy_dispatch("read_rtt", {"clear_buffer": True, "max_bytes": 8192})
+                chunk_text = ""
+                if isinstance(chunk_res, dict):
+                    chunk_text = str(chunk_res.get("data") or chunk_res.get("text") or "")
+                if chunk_text:
+                    collected.append(chunk_text)
+                    joined = "".join(collected)
+                    if expect_pat:
+                        if rx_regex and rx_regex.search(joined):
+                            matched = True
+                            break
+                        if not rx_regex and expect_pat in joined:
+                            matched = True
+                            break
+                    else:
+                        matched = True
+                        break
+                time.sleep(0.02)
+            return {
+                "matched": matched,
+                "expect": expect_pat,
+                "is_regex": is_regex,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "output": "".join(collected),
+            }
         mapping = {
             "start_rtt": "start_rtt",
+            "read_rtt": "read_rtt",
+            "send_rtt": "send_rtt",
             "stop_rtt": "stop_rtt",
             "start_jscope": "start_jscope_sampling",
+            "read_jscope": "read_jscope_samples",
             "stop_jscope": "stop_jscope_sampling",
         }
         if action in mapping:

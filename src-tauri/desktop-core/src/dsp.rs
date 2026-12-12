@@ -21,14 +21,16 @@ pub struct FftResult {
 }
 
 pub fn measure_waveform(samples: &[f64]) -> Option<WaveformStats> {
-    if samples.is_empty() {
-        return None;
-    }
+    let mut count = 0usize;
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     let mut sum = 0.0;
     let mut sq_sum = 0.0;
     for &v in samples {
+        if !v.is_finite() {
+            continue;
+        }
+        count += 1;
         if v < min {
             min = v;
         }
@@ -38,12 +40,21 @@ pub fn measure_waveform(samples: &[f64]) -> Option<WaveformStats> {
         sum += v;
         sq_sum += v * v;
     }
-    let n = samples.len() as f64;
+    if count == 0 {
+        return None;
+    }
+    let n = count as f64;
     let mean = sum / n;
     let rms = (sq_sum / n).sqrt();
-    let variance = samples.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
+    let variance = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| (v - mean).powi(2))
+        .sum::<f64>()
+        / n;
     Some(WaveformStats {
-        count: samples.len(),
+        count,
         min,
         max,
         mean,
@@ -54,18 +65,30 @@ pub fn measure_waveform(samples: &[f64]) -> Option<WaveformStats> {
 }
 
 pub fn compute_fft(samples: &[f64], sample_rate_hz: f64) -> Option<FftResult> {
-    if samples.len() < 4 || sample_rate_hz <= 0.0 {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return None;
     }
-    let n = samples.len().min(512).next_power_of_two();
+    // Use the most recent finite samples (up to 1024 points) so FFT reflects the latest signal.
+    let finite: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.len() < 4 {
+        return None;
+    }
+    let take_len = finite.len().min(1024);
+    let slice = &finite[finite.len() - take_len..];
+    let n = take_len.next_power_of_two();
     let mut re = vec![0.0_f64; n];
     let mut im = vec![0.0_f64; n];
-    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
-    let denom = (n as f64 - 1.0).max(1.0);
-    for (i, &s) in samples.iter().take(n).enumerate() {
-        // Hann window
+    let mean = slice.iter().sum::<f64>() / (take_len as f64);
+    // Apply Hann window strictly over `take_len` (zero-padded to `n`), avoiding edge step discontinuity.
+    let denom = (take_len as f64 - 1.0).max(1.0);
+    let mut win_sum = 0.0_f64;
+    for (i, &s) in slice.iter().enumerate() {
         let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / denom).cos());
         re[i] = (s - mean) * w;
+        win_sum += w;
+    }
+    if win_sum <= 1e-12 {
+        return None;
     }
 
     // In-place Cooley-Tukey Radix-2 FFT — O(N log N)
@@ -116,7 +139,8 @@ pub fn compute_fft(samples: &[f64], sample_rate_hz: f64) -> Option<FftResult> {
     let mut bins = Vec::with_capacity(half);
     let mut peak_freq = 0.0;
     let mut peak_mag = 0.0;
-    let scale = 2.0 / (n as f64);
+    // Coherent gain correction for one-sided Hann-windowed spectrum: 2.0 / sum(window).
+    let scale = 2.0 / win_sum;
     for k in 1..half {
         let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale;
         let freq = (k as f64) * sample_rate_hz / (n as f64);
@@ -140,7 +164,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn measures_sine_wave_and_detects_fft_peak() {
+    fn measures_sine_wave_and_detects_fft_peak_with_accurate_amplitude() {
         let sr = 128.0;
         let freq = 8.0;
         let samples: Vec<f64> = (0..128)
@@ -150,5 +174,25 @@ mod tests {
         assert!((stats.peak_to_peak - 2.0).abs() < 0.01);
         let fft = compute_fft(&samples, sr).unwrap();
         assert!((fft.peak_frequency_hz - freq).abs() < 1.5);
+        // Coherent gain corrected peak magnitude of unit-amplitude sine should be ~1.0
+        assert!((fft.peak_magnitude - 1.0).abs() < 0.12, "got {}", fft.peak_magnitude);
+    }
+
+    #[test]
+    fn filters_non_finite_samples_and_handles_non_pow2_hann_window() {
+        let sr = 300.0;
+        let freq = 25.0;
+        let mut samples: Vec<f64> = (0..300)
+            .map(|i| 2.0 * (2.0 * PI * freq * i as f64 / sr).sin())
+            .collect();
+        samples.push(f64::NAN);
+        samples.push(f64::INFINITY);
+        let stats = measure_waveform(&samples).unwrap();
+        assert_eq!(stats.count, 300);
+        assert!(stats.peak_to_peak.is_finite());
+        let fft = compute_fft(&samples, sr).unwrap();
+        assert!((fft.peak_frequency_hz - freq).abs() < 1.5);
+        assert!((fft.peak_magnitude - 2.0).abs() < 0.25, "got {}", fft.peak_magnitude);
+        assert!(compute_fft(&samples, f64::INFINITY).is_none());
     }
 }

@@ -76,28 +76,63 @@ def assemble_portable(exe_path: Path, version: str) -> tuple[Path, Path]:
         if src_dir.is_dir():
             shutil.copytree(src_dir, target_dir / folder, dirs_exist_ok=True)
 
-    # Copy optional sidecar binaries if already built
+    # Copy sidecar binaries (native runtime, protocol codec, python worker & MCP tool catalogs)
     bin_dst = target_dir / "bin"
     sidecars = (
         [
+            "hil-native.exe",
             "hil-daemon-x86_64-pc-windows-msvc.exe",
             "hil-python-worker.exe",
             "hil-protocol.exe",
             "mcp-tools.json",
+            "mcp-tools-compact.json",
         ]
         if IS_WINDOWS
         else [
+            "hil-native",
             "hil-daemon-x86_64-unknown-linux-gnu",
             "hil-python-worker",
             "hil-protocol",
             "mcp-tools.json",
+            "mcp-tools-compact.json",
         ]
     )
+    release_target_dir = SRC_TAURI / "target" / "release"
+    missing_required = []
     for name in sidecars:
-        sidecar = SRC_TAURI / "binaries" / name
-        if sidecar.is_file():
+        # Prefer freshly compiled Rust binaries in target/release before pre-staged binaries/
+        # so a release build is NEVER overwritten by a stale sidecar in src-tauri/binaries/.
+        if name.endswith(".json"):
+            candidates = [
+                SRC_TAURI / "daemon" / name,
+                SRC_TAURI / "binaries" / name,
+                release_target_dir / name,
+            ]
+        else:
+            candidates = [
+                release_target_dir / name,
+                SRC_TAURI / "binaries" / name,
+                SRC_TAURI / "daemon" / name,
+            ]
+        found = next((p for p in candidates if p.is_file()), None)
+        if found is not None:
             bin_dst.mkdir(exist_ok=True)
-            shutil.copy2(sidecar, bin_dst / sidecar.name)
+            dst_file = bin_dst / name
+            shutil.copy2(found, dst_file)
+            if not IS_WINDOWS and not name.endswith(".json"):
+                dst_file.chmod(0o755)
+            # Also stage into target/release so cargo-packager bundles them into installers
+            stage_dst = release_target_dir / name
+            if found.resolve() != stage_dst.resolve():
+                shutil.copy2(found, stage_dst)
+                if not IS_WINDOWS and not name.endswith(".json"):
+                    stage_dst.chmod(0o755)
+        elif "--require-sidecars" in sys.argv:
+            missing_required.append(name)
+    if missing_required:
+        raise FileNotFoundError(
+            f"Missing required release sidecar binaries/catalogs: {', '.join(missing_required)}"
+        )
 
     if IS_WINDOWS:
         archive_path = RELEASE_DIR / f"{pkg_name}.zip"
@@ -126,7 +161,23 @@ def main():
 
     if not skip_build or not exe_path.is_file():
         run(
-            ["cargo", "build", "--release", "-p", "ai-hil-debugger-gpui", "--bin", "ai-hil-debugger-gpui"],
+            [
+                "cargo",
+                "build",
+                "--release",
+                "-p",
+                "ai-hil-debugger-gpui",
+                "--bin",
+                "ai-hil-debugger-gpui",
+                "-p",
+                "hil-runtime",
+                "--bin",
+                "hil-native",
+                "-p",
+                "hil-debug-core",
+                "--bin",
+                "hil-protocol",
+            ],
             cwd=SRC_TAURI,
         )
 

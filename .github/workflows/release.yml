@@ -88,6 +88,19 @@ jobs:
       - name: Install cargo-packager
         run: cargo binstall -y cargo-packager
 
+      - name: Install Python daemon & PyInstaller dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-daemon.txt pyinstaller
+
+      - name: Build & Verify Windows MCP Daemon Sidecars
+        run: |
+          python scripts/verify_release_version.py "${{ needs.prepare.outputs.tag }}"
+          python scripts/build_daemon_windows.py --daemon-only
+          python scripts/test_daemon_logic.py
+          python scripts/test_mcp_integrated_capabilities.py
+          python scripts/check_skills.py
+
       - name: Run Rust & GPUI headless UI tests (release profile reuse)
         working-directory: src-tauri
         run: |
@@ -95,7 +108,8 @@ jobs:
 
       - name: Build & Package Windows Release (Portable ZIP + NSIS EXE + WiX MSI)
         run: |
-          python scripts/package_gpui_release.py "${{ needs.prepare.outputs.tag }}"
+          python scripts/package_gpui_release.py "${{ needs.prepare.outputs.tag }}" --require-sidecars
+          python scripts/verify_release.py "release/AI-HIL-Debugger-GPUI-${{ needs.prepare.outputs.tag }}-windows-x64.zip"
 
       - name: Collect Windows artifacts
         run: |
@@ -176,6 +190,19 @@ jobs:
       - name: Install cargo-packager
         run: cargo binstall -y cargo-packager
 
+      - name: Install Python daemon & PyInstaller dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip3 install -r requirements-daemon.txt pyinstaller
+
+      - name: Build & Verify Linux MCP Daemon Sidecars
+        run: |
+          python3 scripts/verify_release_version.py "${{ needs.prepare.outputs.tag }}"
+          python3 scripts/build_daemon_linux.py
+          python3 scripts/test_daemon_logic.py
+          python3 scripts/test_mcp_integrated_capabilities.py
+          python3 scripts/check_skills.py
+
       - name: Run Rust workspace unit tests (release profile reuse)
         working-directory: src-tauri
         run: |
@@ -183,14 +210,19 @@ jobs:
 
       - name: Build & Package Linux Release (Portable tar.gz + DEB + AppImage)
         run: |
-          python3 scripts/package_gpui_release.py "${{ needs.prepare.outputs.tag }}"
+          python3 scripts/package_gpui_release.py "${{ needs.prepare.outputs.tag }}" --require-sidecars
+          python3 scripts/verify_release.py "release/AI-HIL-Debugger-GPUI-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz"
 
       - name: Collect Linux artifacts
         run: |
           mkdir -p dist-linux
           cp release/AI-HIL-Debugger-GPUI-*-linux-x86_64.tar.gz* dist-linux/
           cp release/installers/*.deb dist-linux/
-          cp release/installers/*.AppImage dist-linux/ || true
+          if ls release/installers/*.AppImage >/dev/null 2>&1; then
+            cp release/installers/*.AppImage dist-linux/
+          else
+            echo "::warning::No .AppImage artifact produced by cargo-packager on this runner"
+          fi
           ls -lh dist-linux/
 
       - name: Upload Linux release artifacts
@@ -218,11 +250,16 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           ls -lh artifacts/release-windows/ artifacts/release-linux/
+          NOTES_FILE="docs/RELEASE_NOTES_${TAG}.md"
+          if [[ ! -f "$NOTES_FILE" ]]; then
+            NOTES_FILE="RELEASE_NOTES.md"
+          fi
+          echo "Using release notes: $NOTES_FILE"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file RELEASE_NOTES.md
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
             gh release upload "$TAG" artifacts/release-windows/* artifacts/release-linux/* --clobber
           else
             gh release create "$TAG" artifacts/release-windows/* artifacts/release-linux/* \
               --title "AI-HIL Debugger (GPUI Native) $TAG" \
-              --notes-file RELEASE_NOTES.md
+              --notes-file "$NOTES_FILE"
           fi

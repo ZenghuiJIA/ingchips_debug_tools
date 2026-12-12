@@ -10,20 +10,29 @@ class ProbeLease:
     _guard = threading.RLock()
     _held = {}
 
-    def __init__(self, unique_id, allow_nested=False):
+    def __init__(self, unique_id, allow_nested=False, cross_thread=False, inherited_os_lock=False):
         self.key = str(unique_id)
         self.owner = threading.get_ident()
         self.closed = False
+        self.file = None
         with self._guard:
             existing = self._held.get(self.key)
             if existing:
-                if existing['owner'] != self.owner or not existing['allow_nested']:
+                owner_ok = existing.get('cross_thread', False) or existing['owner'] == self.owner
+                if not owner_ok or not existing['allow_nested']:
                     raise RuntimeError(f'Resource {unique_id} is occupied by another HIL operation')
                 existing['count'] += 1
                 self.file = existing['file']
                 return
-            self._acquire(unique_id)
-            self._held[self.key] = {'owner': self.owner, 'count': 1, 'file': self.file, 'allow_nested': allow_nested}
+            if not inherited_os_lock:
+                self._acquire(unique_id)
+            self._held[self.key] = {
+                'owner': self.owner,
+                'count': 1,
+                'file': self.file,
+                'allow_nested': allow_nested,
+                'cross_thread': cross_thread,
+            }
 
     def _acquire(self, unique_id):
         digest = hashlib.sha256(str(unique_id).encode()).hexdigest()
@@ -56,7 +65,8 @@ class ProbeLease:
             if entry:
                 entry['count'] -= 1
                 if not entry['count']:
-                    entry['file'].close()
+                    if entry['file'] is not None:
+                        entry['file'].close()
                     del self._held[self.key]
             self.file = None
 

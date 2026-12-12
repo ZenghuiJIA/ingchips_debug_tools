@@ -484,19 +484,40 @@ impl Worker {
     fn rpc(&mut self, name: &str, args: Value, end: Instant) -> Result<Value, String> {
         self.check(end)?;
         if self.bridge.is_none() {
-            self.bridge = Some(Bridge::start()?);
+            let mut b = Bridge::start()?;
             let probes = self.plan["_resources"]["probes"].clone();
-            self.bridge.as_mut().unwrap().call(
+            if let Err(err) = b.call(
                 "begin_probe_scope",
-                json!({"probe_ids":probes}),
+                json!({"probe_ids": probes, "inherited_os_lock": true}),
                 end.saturating_duration_since(Instant::now()),
-            )?;
+            ) {
+                return Err(err);
+            }
+            self.bridge = Some(b);
         }
-        self.bridge.as_mut().unwrap().call(
+        let res = self.bridge.as_mut().unwrap().call(
             name,
             args,
             end.saturating_duration_since(Instant::now()),
-        )
+        );
+        if res.is_err() {
+            // Clear potentially terminated/desynced worker so cleanup/subsequent calls don't reuse a dead pipe
+            if let Some(ref err) = res.as_ref().err() {
+                if err.contains("timeout")
+                    || err.contains("closed")
+                    || err.contains("broken")
+                    || err.contains("terminated")
+                    || err.contains("write failed")
+                    || err.contains("ID mismatch")
+                    || err.contains("exited")
+                    || err.contains("limit exceeded")
+                    || err.contains("invalid JSON-RPC")
+                {
+                    self.bridge = None;
+                }
+            }
+        }
+        res
     }
     fn open_session(
         &self,
@@ -576,7 +597,7 @@ impl Worker {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let folder = std::env::temp_dir().join("ai-hil-native-leases");
+        let folder = std::env::temp_dir().join("ai-hil-probe-leases");
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         for probe in probes {
             let id = probe.as_str().ok_or("Invalid probe id")?;
@@ -660,8 +681,11 @@ impl Worker {
         self.status["target_state"] = json!(if stopped { "ISP_IDLE" } else { "UNKNOWN" });
         self.target_may_run = !stopped;
         self.emit("flash.state", value.clone())?;
+        let mut reopen_err: Option<String> = None;
         if state != "ERROR" {
-            self.reopen_session(&port, baud)?;
+            if let Err(e) = self.reopen_session(&port, baud) {
+                reopen_err = Some(e);
+            }
         }
         if state == "CANCELLED" {
             return Err(if self.folder.join("cancel").exists() {
@@ -671,7 +695,11 @@ impl Worker {
             }
             .into());
         }
-        result.map(|_| value)
+        let mut final_val = value;
+        if let Some(re_err) = reopen_err {
+            final_val["serial_reopen_error"] = json!(re_err);
+        }
+        result.map(|_| final_val)
     }
     fn stop_target(&mut self) -> Result<bool, String> {
         self.status["phase"] = json!("target_stop");
@@ -892,7 +920,7 @@ impl Worker {
                     serde_json::from_value(p["protocol"].clone()).map_err(|e| e.to_string())?;
                 let bytes = spec.encode(p["values"].as_object().unwrap())?;
                 let identity = format!("{port}:{}:{}", p["protocol"], p["expected"]);
-                if self.uncertain.contains(port) || !self.used.insert(identity) {
+                if self.uncertain.contains(port) || !self.used.insert(identity.clone()) {
                     return Err("Request identity already used/outcome unknown".into());
                 }
                 self.uncertain.insert(port.into());
@@ -918,6 +946,7 @@ impl Worker {
                                 })
                             {
                                 self.uncertain.remove(port);
+                                self.used.remove(&identity);
                                 return Ok(json!(frame));
                             }
                         }
@@ -1068,7 +1097,10 @@ impl Worker {
                 let matched = if let Some(re) = &regex {
                     re.find(&bytes).map(|m| (m.start(), m.end()))
                 } else {
-                    let pattern = p["pattern"].as_str().unwrap().as_bytes();
+                    let pattern = p["pattern"].as_str().unwrap_or("").as_bytes();
+                    if pattern.is_empty() {
+                        return Err("Empty serial match pattern rejected".into());
+                    }
                     bytes
                         .windows(pattern.len())
                         .position(|w| w == pattern)
@@ -1112,23 +1144,45 @@ impl Worker {
             json!(wall_time_ms() + settings["timeout_ms"].as_u64().unwrap_or(10000));
         let _ = self.publish();
         let _ = self.emit("evidence.started", json!({"reason":error}));
-        let bytes = std::fs::read(self.folder.join("serial.log")).unwrap_or_default();
-        let _ = std::fs::write(
-            self.folder.join("serial-tail.bin"),
-            &bytes[bytes.len().saturating_sub(8192)..],
-        );
+        let tail_bytes = (|| -> std::io::Result<Vec<u8>> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(self.folder.join("serial.log"))?;
+            let len = f.metadata()?.len();
+            let start = len.saturating_sub(8192);
+            f.seek(SeekFrom::Start(start))?;
+            let mut buf = Vec::with_capacity((len - start) as usize);
+            f.read_to_end(&mut buf)?;
+            Ok(buf)
+        })()
+        .unwrap_or_default();
+        let _ = std::fs::write(self.folder.join("serial-tail.bin"), &tail_bytes);
         let mut record = json!({"reason":error,"errors":[]});
         if settings["enabled"] != false && !p["probe_id"].is_null() {
             let mut args = p.clone();
             args["evidence"] = settings.clone();
-            match self.rpc(
-                "capture_hil_evidence",
-                args,
-                Instant::now()
-                    + Duration::from_millis(settings["timeout_ms"].as_u64().unwrap_or(10000)),
-            ) {
+            let ev_timeout = Duration::from_millis(settings["timeout_ms"].as_u64().unwrap_or(10000));
+            let rpc_res = (|| -> Result<Value, String> {
+                if self.bridge.is_none() {
+                    let mut b = Bridge::start()?;
+                    let probes = self.plan["_resources"]["probes"].clone();
+                    b.call(
+                        "begin_probe_scope",
+                        json!({"probe_ids": probes, "inherited_os_lock": true}),
+                        ev_timeout.min(Duration::from_secs(5)),
+                    )?;
+                    self.bridge = Some(b);
+                }
+                self.bridge
+                    .as_mut()
+                    .unwrap()
+                    .call("capture_hil_evidence", args, ev_timeout)
+            })();
+            match rpc_res {
                 Ok(value) => record["snapshot"] = value,
-                Err(error) => record["errors"] = json!([error]),
+                Err(error) => {
+                    self.bridge = None;
+                    record["errors"] = json!([error]);
+                }
             }
         }
         let _ = atomic_json(

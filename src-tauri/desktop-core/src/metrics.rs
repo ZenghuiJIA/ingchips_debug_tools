@@ -34,34 +34,51 @@ impl MetricsCollector {
 
     pub fn collect(&self, daemon_pid: Option<u32>) -> SystemMetrics {
         let current_pid = Pid::from_u32(std::process::id());
-        let mut pids = Vec::with_capacity(2);
-        pids.push(current_pid);
+        let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+        // Include child processes (e.g. PyInstaller --onefile unpacked Python worker) when daemon is running.
+        let mut related_count = 1usize;
+        let app_mem: u64;
+        let mut daemon_mem: u64 = 0;
+        let mut worker_mem: u64 = 0;
+
         if let Some(d_pid) = daemon_pid {
-            pids.push(Pid::from_u32(d_pid));
+            let d_pid_t = Pid::from_u32(d_pid);
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().with_memory(),
+            );
+            app_mem = sys.process(current_pid).map(|p| p.memory()).unwrap_or(0);
+            if let Some(dp) = sys.process(d_pid_t) {
+                daemon_mem = dp.memory();
+                related_count += 1;
+            }
+            for (pid, proc_info) in sys.processes() {
+                if *pid != d_pid_t && proc_info.parent() == Some(d_pid_t) {
+                    worker_mem = worker_mem.saturating_add(proc_info.memory());
+                    related_count += 1;
+                }
+            }
+        } else {
+            let pids = [current_pid];
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&pids),
+                true,
+                ProcessRefreshKind::nothing().with_memory(),
+            );
+            app_mem = sys.process(current_pid).map(|p| p.memory()).unwrap_or(0);
         }
-
-        let mut sys = self.sys.lock().unwrap();
-        // Targeted memory-only refresh: never scans all OS processes (saves 5-12MB RSS & 30ms stalls)
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&pids),
-            true,
-            ProcessRefreshKind::nothing().with_memory(),
-        );
-
-        let app_mem = sys.process(current_pid).map(|p| p.memory()).unwrap_or(0);
-        let daemon_mem = daemon_pid
-            .and_then(|p| sys.process(Pid::from_u32(p)).map(|proc| proc.memory()))
-            .unwrap_or(0);
 
         let app_rss_mb = (app_mem as f64) / (1024.0 * 1024.0);
         let daemon_rss_mb = (daemon_mem as f64) / (1024.0 * 1024.0);
-        let total_rss_mb = app_rss_mb + daemon_rss_mb;
+        let worker_rss_mb = (worker_mem as f64) / (1024.0 * 1024.0);
+        let total_rss_mb = app_rss_mb + daemon_rss_mb + worker_rss_mb;
 
         SystemMetrics {
             app_rss_mb: (app_rss_mb * 10.0).round() / 10.0,
             daemon_rss_mb: (daemon_rss_mb * 10.0).round() / 10.0,
-            worker_rss_mb: 0.0,
-            related_process_count: pids.len(),
+            worker_rss_mb: (worker_rss_mb * 10.0).round() / 10.0,
+            related_process_count: related_count,
             total_rss_mb: (total_rss_mb * 10.0).round() / 10.0,
             memory_budget_mb: 100.0,
             is_under_budget: total_rss_mb < 100.0,

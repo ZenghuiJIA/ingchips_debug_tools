@@ -46,7 +46,10 @@ impl Bridge {
         };
         let worker_candidates = [
             here.join(worker_name),
+            here.join("bin").join(worker_name),
             here.join("binaries").join(worker_name),
+            here.join("../lib/ai-hil-debugger-gpui").join(worker_name),
+            here.join("../share/ai-hil-debugger-gpui").join(worker_name),
             here.join("../lib/ai-hil-debugger").join(worker_name),
             here.join("../share/ai-hil-debugger").join(worker_name),
         ];
@@ -77,18 +80,25 @@ impl Bridge {
         let output = child.stdout.take().unwrap();
         let (tx, rx) = sync_channel(4);
         std::thread::spawn(move || {
+            const MAX_WORKER_LINE: usize = 32 * 1024 * 1024;
             let mut reader = BufReader::new(output);
             loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
+                let mut raw = Vec::new();
+                match std::io::Read::take(&mut reader, (MAX_WORKER_LINE + 1) as u64)
+                    .read_until(b'\n', &mut raw)
+                {
                     Ok(0) => {
                         let _ = tx.send(Err("Python worker exited".into()));
                         break;
                     }
                     Ok(_) => {
-                        if line.len() > 32 * 1024 * 1024 {
+                        if raw.len() > MAX_WORKER_LINE {
                             let _ = tx.send(Err("Worker response limit exceeded".into()));
                             break;
+                        }
+                        let line = String::from_utf8_lossy(&raw);
+                        if line.trim().is_empty() {
+                            continue;
                         }
                         if tx
                             .send(serde_json::from_str(&line).map_err(|e| e.to_string()))
@@ -136,19 +146,33 @@ impl Bridge {
             terminate(&mut self.child);
             return Err(format!("Python worker write failed: {error}"));
         }
-        let response = self
-            .output
-            .recv_timeout(timeout.saturating_sub(start.elapsed()));
-        let response = match response {
-            Ok(Ok(value)) => value,
-            other => {
-                terminate(&mut self.child);
-                return Err(format!(
-                    "Python worker timeout/disconnect; hardware outcome unknown: {other:?}"
-                ));
+        let response = loop {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match self.output.recv_timeout(remaining) {
+                Ok(Ok(value)) => {
+                    // Skip unsolicited JSON-RPC notifications (no id / null id)
+                    if value.get("id").map(|v| v.is_null()).unwrap_or(true)
+                        && value.get("method").is_some()
+                    {
+                        continue;
+                    }
+                    break value;
+                }
+                other => {
+                    terminate(&mut self.child);
+                    return Err(format!(
+                        "Python worker timeout/disconnect; hardware outcome unknown: {other:?}"
+                    ));
+                }
             }
         };
-        validate_response(&response, self.seq)
+        let validated = validate_response(&response, self.seq);
+        if let Err(ref e) = validated {
+            if e.contains("ID mismatch") || e.contains("invalid JSON-RPC") || e.contains("malformed") {
+                terminate(&mut self.child);
+            }
+        }
+        validated
     }
 }
 fn validate_response(response: &Value, expected_id: u64) -> Result<Value, String> {

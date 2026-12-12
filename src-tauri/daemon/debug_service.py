@@ -31,7 +31,20 @@ def perform(operation,args):
         return analyze_bundle(args['directory'],args.get('elf_path'),args.get('build_id'))
     if operation=='analyze_power_capture':
         from instruments.power import analyze_power_capture
-        return analyze_power_capture(args['file_path'],args['start_ns'],args['end_ns'],args.get('max_gap_ns','1000000000'))
+        def _to_u64_str(v):
+            if isinstance(v, bool):
+                raise ValueError('timestamp must be an unsigned integer or decimal string')
+            if isinstance(v, int):
+                if v < 0:
+                    raise ValueError('timestamp must be non-negative')
+                return str(v)
+            return str(v)
+        return analyze_power_capture(
+            args['file_path'],
+            _to_u64_str(args['start_ns']),
+            _to_u64_str(args['end_ns']),
+            _to_u64_str(args.get('max_gap_ns', '1000000000')),
+        )
     raise ValueError('Unsupported offline debug operation')
 
 class DebugJobs:

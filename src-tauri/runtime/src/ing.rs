@@ -105,10 +105,44 @@ pub static FLASH_PORT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 pub static FLASH_JOB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub struct FlashPermit;
+impl FlashPermit {
+    pub fn try_acquire(port_name: &str, job_id: &str) -> Result<Self, String> {
+        if FLASH_BUSY
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let active_port = FLASH_PORT
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "unknown".into());
+            let active_job = FLASH_JOB
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "unknown".into());
+            return Err(format!(
+                "ING UART 烧录通道正忙（当前任务 {} 占用端口 {}），请等待完成或取消后重试。",
+                active_job, active_port
+            ));
+        }
+        if let Ok(mut g) = FLASH_PORT.lock() {
+            *g = Some(port_name.to_string());
+        }
+        if let Ok(mut g) = FLASH_JOB.lock() {
+            *g = Some(job_id.to_string());
+        }
+        Ok(Self)
+    }
+}
 impl Drop for FlashPermit {
     fn drop(&mut self) {
-        *FLASH_PORT.lock().unwrap() = None;
-        *FLASH_JOB.lock().unwrap() = None;
+        if let Ok(mut g) = FLASH_PORT.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = FLASH_JOB.lock() {
+            *g = None;
+        }
         FLASH_BUSY.store(false, Ordering::SeqCst);
     }
 }
@@ -286,21 +320,36 @@ pub fn prepare(req: &IngFlashRequest) -> Result<PreparedFlash, String> {
     if plan.set_entry && plan.entry.is_none() {
         return Err("INI set-entry requires a valid entry address".into());
     }
-    let mut spans = vec![];
-    for (_, address, bytes) in &plan.files {
+    validate_plan_alignment_and_overlap(&plan.files, &plan.family)?;
+    Ok(plan)
+}
+
+fn validate_plan_alignment_and_overlap(
+    files: &[(String, u32, Vec<u8>)],
+    family: &str,
+) -> Result<(), String> {
+    let sector_align: u64 = if family.eq_ignore_ascii_case("ing918") {
+        PAGE_SIZE_918 as u64
+    } else {
+        4096
+    };
+    let mut spans: Vec<(u64, u64)> = vec![];
+    for (_, address, bytes) in files {
         let start = *address as u64;
         let end = start + bytes.len() as u64;
         if end > u32::MAX as u64 + 1 {
             return Err("Firmware address overflow".into());
         }
-        if *address < RAM_BASE_ADDR && start % 4096 != 0 {
-            return Err(
-                "Flash image base must be 4 KiB sector aligned to avoid erasing unrelated data"
-                    .into(),
-            );
+        if *address < RAM_BASE_ADDR && start % sector_align != 0 {
+            return Err(format!(
+                "Flash image base 0x{:08X} must be {} KiB sector aligned for {} to avoid erasing unrelated data",
+                address,
+                sector_align / 1024,
+                family
+            ));
         }
         let erased_end = if *address < RAM_BASE_ADDR {
-            (end + 4095) & !4095
+            (end + sector_align - 1) & !(sector_align - 1)
         } else {
             end
         };
@@ -309,7 +358,7 @@ pub fn prepare(req: &IngFlashRequest) -> Result<PreparedFlash, String> {
         }
         spans.push((start, erased_end));
     }
-    Ok(plan)
+    Ok(())
 }
 fn read_firmware(path: &Path) -> Result<Vec<u8>, String> {
     let size = path.metadata().map_err(|e| e.to_string())?.len();
@@ -424,7 +473,7 @@ pub fn parse_ini_file(ini_path_str: &str) -> Result<IngIniConfig, String> {
         .and_then(|s| parse_hex_or_dec(s).ok());
 
     let mut items = Vec::new();
-    for i in 0..10 {
+    for i in 0..32 {
         let sec_key = format!("bin-{}", i);
         if let Some(sec) = sections.get(&sec_key) {
             let name = sec.get("name").cloned().unwrap_or_default();
@@ -515,29 +564,39 @@ pub fn parse_intel_hex(file_path: &Path) -> Result<Vec<HexSegment>, String> {
     let mut segments: Vec<HexSegment> = Vec::new();
     let mut upper_address: u32 = 0;
 
-    for line in text.lines() {
+    for (line_no, line) in text.lines().enumerate() {
         let trimmed = line.trim();
-        if !trimmed.starts_with(':') || trimmed.len() < 11 {
+        if trimmed.is_empty() {
             continue;
+        }
+        if !trimmed.starts_with(':') || trimmed.len() < 11 || !trimmed.is_ascii() || (trimmed.len() - 1) % 2 != 0 {
+            return Err(format!("HEX 第 {} 行格式非法", line_no + 1));
         }
 
         let bytes_res: Result<Vec<u8>, _> = (1..trimmed.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&trimmed[i..i + 2], 16))
             .collect();
-        let bytes = bytes_res.map_err(|e| format!("解析 HEX 记录字节失败: {}", e))?;
+        let bytes = bytes_res.map_err(|e| format!("解析 HEX 第 {} 行字节失败: {}", line_no + 1, e))?;
         if bytes.len() < 5 {
-            continue;
+            return Err(format!("HEX 第 {} 行长度不足", line_no + 1));
+        }
+        let sum: u8 = bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        if sum != 0 {
+            return Err(format!("HEX 第 {} 行校验和错误", line_no + 1));
         }
 
         let byte_count = bytes[0] as usize;
+        if bytes.len() != 5 + byte_count {
+            return Err(format!("HEX 第 {} 行字节数与声明不符", line_no + 1));
+        }
         let offset = ((bytes[1] as u32) << 8) | (bytes[2] as u32);
         let record_type = bytes[3];
         let data = &bytes[4..4 + byte_count];
 
         match record_type {
             0x00 => {
-                let full_addr = upper_address | offset;
+                let full_addr = upper_address.wrapping_add(offset);
                 if let Some(last_seg) = segments.last_mut() {
                     let next_expected = last_seg.address + last_seg.data.len() as u32;
                     if next_expected == full_addr {
@@ -577,13 +636,15 @@ pub fn parse_intel_hex(file_path: &Path) -> Result<Vec<HexSegment>, String> {
 // ----------------------------------------------------------------------------
 pub struct FlasherSerial {
     port: Box<dyn serialport::SerialPort>,
+    timeout: Duration,
     cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl FlasherSerial {
     pub fn new(port_name: &str, baud: u32) -> Result<Self, String> {
+        let timeout = Duration::from_millis(1500);
         let port = serialport::new(port_name, baud)
-            .timeout(Duration::from_millis(1500))
+            .timeout(timeout)
             .data_bits(serialport::DataBits::Eight)
             .stop_bits(serialport::StopBits::One)
             .parity(serialport::Parity::None)
@@ -592,11 +653,13 @@ impl FlasherSerial {
 
         Ok(Self {
             port,
+            timeout,
             cancelled: Arc::new(|| FLASH_CANCEL.load(Ordering::SeqCst)),
         })
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        self.timeout = timeout;
         self.port.set_timeout(timeout).map_err(|e| e.to_string())
     }
 
@@ -622,20 +685,64 @@ impl FlasherSerial {
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        self.port
-            .write_all(data)
-            .map_err(|e| format!("串口写入失败: {}", e))?;
-        self.port
-            .flush()
-            .map_err(|e| format!("串口刷新失败: {}", e))
+        let saved_timeout = self.timeout;
+        let write_deadline = Instant::now() + saved_timeout.max(Duration::from_secs(5));
+        let _ = self.port.set_timeout(Duration::from_millis(200));
+        let res = (|| {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                if (self.cancelled)() {
+                    return Err("用户已取消烧录".into());
+                }
+                if Instant::now() >= write_deadline {
+                    return Err(format!("串口写入超时（已写入 {}/{} 字节）", offset, data.len()));
+                }
+                let chunk_end = (offset + 512).min(data.len());
+                match self.port.write(&data[offset..chunk_end]) {
+                    Ok(0) => std::thread::sleep(Duration::from_millis(2)),
+                    Ok(n) => offset += n,
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted
+                            || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("串口写入失败: {}", e)),
+                }
+            }
+            self.port
+                .flush()
+                .map_err(|e| format!("串口刷新失败: {}", e))
+        })();
+        let _ = self.port.set_timeout(saved_timeout);
+        res
     }
 
     pub fn read_exact(&mut self, len: usize) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; len];
-        self.port
-            .read_exact(&mut buf)
-            .map_err(|e| format!("串口读取响应超时或失败: {}", e))?;
-        Ok(buf)
+        let mut got = 0usize;
+        let saved_timeout = self.timeout;
+        let deadline = Instant::now() + saved_timeout.max(Duration::from_secs(5));
+        let _ = self.port.set_timeout(Duration::from_millis(50));
+        let res = (|| {
+            while got < len {
+                if (self.cancelled)() {
+                    return Err("用户已取消烧录".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("串口读取响应超时（已收到 {}/{} 字节）", got, len));
+                }
+                match self.port.read(&mut buf[got..]) {
+                    Ok(0) => {}
+                    Ok(n) => got += n,
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(format!("串口读取响应失败: {}", e)),
+                }
+            }
+            Ok(buf)
+        })();
+        let _ = self.port.set_timeout(saved_timeout);
+        res
     }
 
     pub fn exec_cmd(&mut self, cmd: &[u8]) -> Result<Vec<u8>, String> {
@@ -710,6 +817,7 @@ pub fn run_flash_core<F>(req: &IngFlashRequest, emit_progress: &F) -> Result<(),
 where
     F: Fn(&str, &str, usize, usize, f32, f32, &str),
 {
+    FLASH_CANCEL.store(false, Ordering::SeqCst);
     run_with_options(req, &FlashOptions::default(), emit_progress)
 }
 
@@ -729,6 +837,7 @@ where
     F: Fn(&str, &str, usize, usize, f32, f32, &str),
 {
     validate_boot_policy(req, options)?;
+    let _permit = FlashPermit::try_acquire(&req.port_name, &req.job_id)?;
     let prepared = prepare(req)?;
     if (options.cancelled)() {
         return Err("CANCELLED: before ISP connection".into());
@@ -854,7 +963,7 @@ where
     let detected_family = match flasher.hello(&candidates, Duration::from_secs(wait_timeout_sec)) {
         Ok(f) => f,
         Err(e) => {
-            if !is_manual && options.pin_reset.is_none() {
+            if !(options.cancelled)() && !is_manual && options.pin_reset.is_none() {
                 // Secondary pulse retry (800ms) for slow power stabilization
                 let _ = flasher.reset_boot();
                 flasher.hello(&candidates, Duration::from_millis(800)).map_err(|_| e)?
@@ -866,6 +975,8 @@ where
 
     if detected_family == "ing918" {
         is_918 = true;
+        // Re-validate 8 KiB sector alignment & erase-span overlap now that `auto` resolved to ING918.
+        validate_plan_alignment_and_overlap(&files_to_flash, "ing918")?;
     } else {
         is_918 = false;
     }
@@ -928,6 +1039,7 @@ where
         check()?;
         expect_ack(flasher, &baud_cmd)?;
         flasher.set_baud_rate(target_baud)?;
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     // Reset reserved flash if requested (ING916)
@@ -1030,7 +1142,7 @@ where
                     speed_kbps,
                     &format!(
                         "正在传输: 0x{:08X} ({}/{} 字节)",
-                        current_addr + seg_len as u32,
+                        (current_addr as u64).saturating_add(seg_len as u64),
                         total_burned_bytes,
                         grand_total_bytes
                     ),
@@ -1123,7 +1235,7 @@ where
                         speed_kbps,
                         &format!(
                             "已烧录: 0x{:08X} ({}/{} 字节)",
-                            page_addr + page_len as u32,
+                            (page_addr as u64).saturating_add(page_len as u64),
                             total_burned_bytes,
                             grand_total_bytes
                         ),
@@ -1139,20 +1251,30 @@ where
     // Set Entry point if needed
     if should_set_entry {
         if let Some(entry) = entry_address {
-            emit_progress(
-                "launch",
-                "",
-                grand_total_bytes,
-                grand_total_bytes,
-                100.0,
-                0.0,
-                &format!("设置入口执行地址: 0x{:08X}...", entry),
-            );
             if is_918 {
+                emit_progress(
+                    "launch",
+                    "",
+                    grand_total_bytes,
+                    grand_total_bytes,
+                    100.0,
+                    0.0,
+                    &format!("设置入口执行地址: 0x{:08X}...", entry),
+                );
                 let mut entry_cmd = Vec::new();
                 entry_cmd.extend_from_slice(SET_ENTRY_918);
                 entry_cmd.extend_from_slice(&entry.to_le_bytes());
                 expect_ack(flasher, &entry_cmd)?;
+            } else {
+                emit_progress(
+                    "launch",
+                    "",
+                    grand_total_bytes,
+                    grand_total_bytes,
+                    100.0,
+                    0.0,
+                    &format!("跳过入口地址设置（ING916 ISP 协议不支持独立 SET_ENTRY 0x{:08X}）", entry),
+                );
             }
         }
     }

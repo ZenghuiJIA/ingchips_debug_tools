@@ -9,7 +9,10 @@ binaries-dir = "../target/release"
 formats = ["default"]
 
 binaries = [
-  { path = "ai-hil-debugger-gpui", main = true }
+  { path = "ai-hil-debugger-gpui", main = true },
+  { path = "hil-native" },
+  { path = "hil-protocol" },
+  { path = "hil-python-worker" }
 ]
 
 icons = [
@@ -20,6 +23,10 @@ icons = [
 
 resources = [
   { src = "../../packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack", target = "packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack" },
+  { src = "../daemon/mcp-tools.json", target = "bin/mcp-tools.json" },
+  { src = "../daemon/mcp-tools-compact.json", target = "bin/mcp-tools-compact.json" },
+  { src = "../../mcp", target = "mcp" },
+  { src = "../../skills", target = "skills" },
   { src = "../../LICENSE", target = "LICENSE" }
 ]
 

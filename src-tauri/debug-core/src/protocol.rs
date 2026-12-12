@@ -122,7 +122,7 @@ impl Protocol {
         let mut frame = Frame { offset, data: hex(bytes), valid: false, fields: Map::new(), labels: Map::new(), error: None };
         let result = (|| -> Result<(),String> {
             if self.fixed_length.map_or(false,|size|size!=bytes.len()) || bytes.len()>self.max_frame {return Err("Frame length mismatch".into());}
-            if !bytes.starts_with(&self.header) || !bytes.ends_with(&self.tail) { return Err("Header/tail mismatch".into()); }
+            if bytes.len() < self.header.len() + self.tail.len() || !bytes.starts_with(&self.header) || !bytes.ends_with(&self.tail) { return Err("Header/tail mismatch".into()); }
             if let Some((at,size,want)) = self.checksum(bytes)? {
                 let got = unsigned(&bytes[at..at+size],self.checksum.as_ref().unwrap().endian == "little");
                 if got != want { return Err(format!("Checksum mismatch: expected {want:#x}, got {got:#x}")); }
@@ -159,7 +159,20 @@ impl Protocol {
         let minimum = self.fields.iter().map(|f|f.offset+width(f).unwrap_or(0)).max().unwrap_or(self.header.len());
         let minimum=minimum.max(self.length_field.as_ref().map_or(0,|l|l.offset+l.size));
         let mut size = self.fixed_length.unwrap_or(minimum + self.tail.len());
-        if self.fixed_length.is_none() { if let Some(c) = &self.checksum { size = if c.offset >= 0 { size.max(c.offset as usize+check_width(&c.algorithm)?+self.tail.len()) } else { size + check_width(&c.algorithm)? }; } }
+        if self.fixed_length.is_none() {
+            if let Some(c) = &self.checksum {
+                let cw = check_width(&c.algorithm)?;
+                size = if c.offset >= 0 {
+                    let end = (c.offset as usize)
+                        .checked_add(cw)
+                        .and_then(|v| v.checked_add(self.tail.len()))
+                        .ok_or("Checksum offset overflow")?;
+                    size.max(end)
+                } else {
+                    size.checked_add(cw).ok_or("Frame size overflow")?
+                };
+            }
+        }
         if size > self.max_frame || size < self.header.len()+self.tail.len() { return Err("Encoded frame exceeds bounds".into()); }
         let mut bytes = vec![0;size]; bytes[..self.header.len()].copy_from_slice(&self.header);
         bytes[size-self.tail.len()..].copy_from_slice(&self.tail);
@@ -181,8 +194,9 @@ impl Protocol {
                     let signed = f.kind.starts_with("int");
                     let low = if signed { -(2f64.powi(bit_count as i32-1)) } else { 0. };
                     let high = if f.kind=="bool" {1.} else {2f64.powi(bit_count as i32-if signed {1}else{0})-1.};
-                    if n.fract()!=0. || n < low || n > high { return Err(format!("Field {} out of range",f.name)); }
-                    if signed { n as i64 as u64 } else { n as u64 }
+                    let rounded = n.round();
+                    if (n - rounded).abs() > 1e-9 || rounded < low || rounded > high { return Err(format!("Field {} out of range",f.name)); }
+                    if signed { rounded as i64 as u64 } else { rounded as u64 }
                 };
             if let Some(b) = &f.bits {
                 let mask = ((1u64<<b.width)-1)<<b.offset;
@@ -224,9 +238,9 @@ impl Decoder {
             let size=if let Some(size)=self.protocol.fixed_length {size}
                 else if let Some(l)=&self.protocol.length_field {
                     if self.buffer.len()<l.offset+l.size{break;}
-                    let total=unsigned(&self.buffer[l.offset..l.offset+l.size],self.protocol.endian=="little") as i64+l.adjustment;
+                    let total = (unsigned(&self.buffer[l.offset..l.offset+l.size],self.protocol.endian=="little") as i64).checked_add(l.adjustment).unwrap_or(-1);
                     if total<=0 || total as usize>self.protocol.max_frame || (total as usize)<l.offset+l.size {result.push(self.invalid(1,"Invalid length field"));self.consume(1);continue;} total as usize
-                } else {match self.buffer.windows(self.protocol.tail.len()).position(|w|w==self.protocol.tail.as_slice()) {Some(pos)=>pos+self.protocol.tail.len(),None=>{if self.buffer.len()>self.protocol.max_frame{result.push(self.invalid(self.protocol.max_frame,"Frame exceeds maximum"));self.consume(self.protocol.max_frame);continue;}break;}}};
+                } else {let search_start=self.protocol.header.len().min(self.buffer.len()); match self.buffer[search_start..].windows(self.protocol.tail.len()).position(|w|w==self.protocol.tail.as_slice()) {Some(pos)=>search_start+pos+self.protocol.tail.len(),None=>{if self.buffer.len()>self.protocol.max_frame{result.push(self.invalid(self.protocol.max_frame,"Frame exceeds maximum"));self.consume(self.protocol.max_frame);continue;}break;}}};
             if self.buffer.len()<size{break;}
             let frame=self.protocol.decode(&self.buffer[..size],self.offset);
             let consumed=if !frame.valid && !self.protocol.header.is_empty(){1}else{size};

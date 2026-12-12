@@ -110,8 +110,9 @@ mod tests {
                 assert_eq!(term.tab_count(), 1);
                 let before = term.log_count();
                 term.inject_demo_rx(cx);
+                // Sending while disconnected must NOT fabricate a fake [TX] log entry!
                 term.send_payload("AT+VER", cx);
-                assert!(term.log_count() >= before + 2);
+                assert_eq!(term.log_count(), before + 1);
 
                 // 1-click Horizontal split auto-creates 2nd tab
                 term.set_split_mode(SplitMode::Horizontal, window, cx);
@@ -140,6 +141,7 @@ mod tests {
             app.backend.serial.open("VCOM1", 115200, false).unwrap();
             app.backend.serial.send("VCOM0", b"PWM=750\r\n").unwrap();
             app.backend.serial.send("VCOM1", b"vbat:3.32, temp:27.5\r\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
             app.backend.serial.close_all();
 
             // Open VOFA+ ControlPad & Custom Protocol tabs to verify rendering
@@ -151,11 +153,11 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // Waveform plotter: verify virtual serial telemetry channels arrived + step 50Hz simulation
+        // Waveform plotter: verify real VCOM telemetry channels replaced startup [SIM] demo channels
         app_entity.update(cx, |app, cx| {
             app.select_tab(AppTab::Plotter, cx);
             app.plotter.update(cx, |plot, cx| {
-                assert!(plot.channel_count() >= 6); // 3 default + PWM/vbat/temp from VCOM loopback!
+                assert!(plot.channel_count() >= 3); // PWM/vbat/temp from VCOM loopback replaced [SIM] defaults
                 plot.step_simulation();
                 cx.notify();
             });
@@ -187,7 +189,7 @@ mod tests {
             });
             app.select_tab(AppTab::Plotter, cx);
             app.plotter.update(cx, |plot, _cx| {
-                assert!(plot.channel_count() >= 8); // includes SWD:g_motor_rpm & SWD:g_vbat_mv!
+                assert!(plot.channel_count() >= 5); // 3 [SIM] + 2 [SIM] SWD demo watch channels
             });
         });
         cx.run_until_parked();

@@ -27,9 +27,12 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         if found.len() != 1 { return Err("Symbol must resolve uniquely to a defined address".into()); }
         let address = found[0].address();
         if address > u32::MAX as u64 { return Err("Symbol address exceeds 32 bits".into()); }
-        return Ok(json!({"address": address}));
+        return Ok(json!({"address": address, "size": found[0].size()}));
     }
     let filter = args["filter_keyword"].as_str().unwrap_or("").to_lowercase();
+    let include_all = args["include_all_sections"].as_bool().unwrap_or(false)
+        || method == "parse_all_elf_symbols";
+    let sort_by_size = args["sort_by"].as_str() == Some("size") || include_all;
     let maximum = args["max_results"]
         .as_u64()
         .unwrap_or(if method == "parse_firmware_functions" {
@@ -40,22 +43,50 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         .min(10000) as usize;
     let mut symbols = vec![];
     for symbol in elf.symbols() {
+        if symbol.is_undefined() {
+            continue;
+        }
         let name = symbol.name().unwrap_or("");
-        if name.is_empty()
-            || name.starts_with('$')
-            || name.starts_with('.')
-            || !name.to_lowercase().contains(&filter)
-        {
+        if name.is_empty() || name.starts_with('$') || name.starts_with('.') {
             continue;
         }
         let address = symbol.address();
         let size = symbol.size();
+        let sec_obj = symbol
+            .section_index()
+            .and_then(|idx| elf.section_by_index(idx).ok());
+        let sec_name = sec_obj
+            .as_ref()
+            .and_then(|s| s.name().ok())
+            .unwrap_or("")
+            .to_string();
+        let sec_writable = sec_obj
+            .as_ref()
+            .map(|sec| {
+                let sname = sec.name().unwrap_or("").to_ascii_lowercase();
+                if let object::SectionFlags::Elf { sh_flags } = sec.flags() {
+                    if (sh_flags & (object::elf::SHF_WRITE as u64)) == 0 {
+                        return false;
+                    }
+                }
+                !sname.contains("rodata")
+                    && !sname.contains("text")
+                    && !sname.starts_with(".debug")
+                    && (matches!(sec.kind(), object::SectionKind::Data | object::SectionKind::UninitializedData)
+                        || sname.contains("bss")
+                        || sname.contains("ram")
+                        || sname.contains("data")
+                        || sname.starts_with("rw_"))
+            })
+            .unwrap_or(false);
         symbols.push((
             name.to_string(),
             address,
             size,
             symbol.kind(),
             symbol.is_global(),
+            sec_writable,
+            sec_name,
         ));
     }
     if method == "detect_rtos_kernel" {
@@ -133,22 +164,29 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
     }
     let functions = method == "parse_firmware_functions";
     let mut result = vec![];
-    for (name, address, size, kind, global) in symbols {
+    for (name, address, size, kind, global, sec_writable, sec_name) in symbols {
+        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+            continue;
+        }
         if functions {
             if kind != SymbolKind::Text || size == 0 {
                 continue;
             }
+        } else if include_all {
+            if size == 0 || matches!(kind, SymbolKind::File | SymbolKind::Section) {
+                continue;
+            }
         } else {
+            let in_std_ram = (0x20000000..0x40000000).contains(&address)
+                || (0x10000000..0x10200000).contains(&address);
             if size == 0
                 || !matches!(kind, SymbolKind::Data | SymbolKind::Unknown)
-                || !((0x20000000..0x20100000).contains(&address)
-                    || (0x10000000..0x10100000).contains(&address)
-                    || (0x30000000..0x30100000).contains(&address))
+                || (!sec_writable && !in_std_ram)
             {
                 continue;
             }
         }
-        let address = if functions { address & !1 } else { address };
+        let address = if functions || kind == SymbolKind::Text { address & !1 } else { address };
         let low = name.to_lowercase();
         let suggested = match size {
             1 => "uint8",
@@ -166,7 +204,7 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             8 => "float64",
             _ => "uint32",
         };
-        let mut row = json!({"name":name,"address":format!("0x{address:08X}"),"raw_address":address,"size":size,"type":suggested,"bind":if global{"STB_GLOBAL"}else{"STB_LOCAL"}});
+        let mut row = json!({"name":name,"address":format!("0x{address:08X}"),"raw_address":address,"size":size,"section":sec_name,"type":suggested,"bind":if global{"STB_GLOBAL"}else{"STB_LOCAL"}});
         if functions {
             row["category"] = json!(
                 if ["isr", "handler", "irq"].iter().any(|w| low.contains(w)) {
@@ -195,18 +233,38 @@ pub fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                     "App Code"
                 }
             );
-            row["end_address"] = json!(address + size);
-            row["raw_end"] = json!(address + size);
+            let end_addr = address.saturating_add(size);
+            row["end_address"] = json!(end_addr);
+            row["raw_end"] = json!(end_addr);
         }
         result.push(row);
-        if result.len() >= maximum {
-            break;
-        }
     }
-    result.sort_by_key(|v| v["raw_address"].as_u64().unwrap());
+    if sort_by_size {
+        result.sort_by(|a, b| {
+            b["size"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["size"].as_u64().unwrap_or(0))
+                .then_with(|| {
+                    a["raw_address"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&b["raw_address"].as_u64().unwrap_or(0))
+                })
+        });
+    } else {
+        result.sort_by_key(|v| v["raw_address"].as_u64().unwrap_or(0));
+    }
+    if result.len() > maximum {
+        result.truncate(maximum);
+    }
     if functions {
+        let fname = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(
-            json!({"file_path":path,"file_name":Path::new(path).file_name().unwrap().to_string_lossy(),"count":result.len(),"functions":result}),
+            json!({"file_path":path,"file_name":fname,"count":result.len(),"functions":result}),
         )
     } else {
         Ok(json!({"file_path":path,"count":result.len(),"symbols":result}))

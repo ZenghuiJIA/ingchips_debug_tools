@@ -36,11 +36,26 @@ jobs:
             Write-Host "Using fast linker: lld-link"
           }
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyserial pyyaml pyelftools intelhex psutil
+
       - name: Rust check & tests (GPUI + Core + Runtime)
         working-directory: src-tauri
         run: |
           cargo check -p ai-hil-debugger-gpui --bin ai-hil-debugger-gpui
           cargo test -p hil-debug-core -p hil-runtime -p hil-desktop-core -p ai-hil-debugger-gpui --lib
+
+      - name: Python daemon, MCP & Skill checks
+        run: |
+          python scripts/test_daemon_logic.py
+          python scripts/test_mcp_integrated_capabilities.py
+          python scripts/check_skills.py
 
   check-linux:
     runs-on: ubuntu-24.04
@@ -86,4 +101,12 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           cargo check -p ai-hil-debugger-gpui --bin ai-hil-debugger-gpui
-          cargo test -p hil-debug-core -p hil-runtime -p hil-desktop-core --lib
+          cargo test -p hil-debug-core -p hil-runtime -p hil-desktop-core -p ai-hil-debugger-gpui --lib
+
+      - name: Python daemon, MCP & Skill checks (Linux)
+        run: |
+          python3 -m pip install --upgrade pip
+          pip3 install pyserial pyyaml pyelftools intelhex psutil
+          python3 scripts/test_daemon_logic.py
+          python3 scripts/test_mcp_integrated_capabilities.py
+          python3 scripts/check_skills.py

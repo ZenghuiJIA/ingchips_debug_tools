@@ -120,6 +120,8 @@ impl SerialSession {
         let (data_bits_num, bits) = parse_data_bits(options["data_bits"].as_u64().unwrap_or(8))?;
         let (parity_str, parity) = parse_parity(options["parity"].as_str().unwrap_or("N"))?;
         let (stop_bits_num, stop) = parse_stop_bits(options["stop_bits"].as_f64().unwrap_or(1.))?;
+        let dtr_explicit = options.get("initial_dtr").and_then(|v| v.as_bool()).is_some();
+        let rts_explicit = options.get("initial_rts").and_then(|v| v.as_bool()).is_some();
         let initial_dtr = options["initial_dtr"].as_bool().unwrap_or(false);
         let initial_rts = options["initial_rts"].as_bool().unwrap_or(false);
         let mut writer = serialport::new(port, baud)
@@ -129,12 +131,16 @@ impl SerialSession {
             .timeout(Duration::from_millis(20))
             .open()
             .map_err(|e| e.to_string())?;
-        writer
-            .write_data_terminal_ready(initial_dtr)
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_request_to_send(initial_rts)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = writer.write_data_terminal_ready(initial_dtr) {
+            if dtr_explicit {
+                return Err(e.to_string());
+            }
+        }
+        if let Err(e) = writer.write_request_to_send(initial_rts) {
+            if rts_explicit {
+                return Err(e.to_string());
+            }
+        }
         let mut reader = writer.try_clone().map_err(|e| e.to_string())?;
         let capture = Arc::new(Mutex::new(Capture::new(port)));
         let journal = Arc::new(Mutex::new(Journal::default()));

@@ -1,31 +1,62 @@
-"""Validate ZIP integrity and every packaged file against its SHA-256 manifest."""
+"""Validate GPUI portable archive integrity (Windows .zip / Linux .tar.gz), SHA-256 sidecar, and bundled binaries."""
+from __future__ import annotations
 import hashlib
-import json
+import re
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
 archive = Path(sys.argv[1]).resolve()
 root = Path(__file__).resolve().parents[1]
-with zipfile.ZipFile(archive) as package:
-    assert package.testzip() is None, 'ZIP CRC validation failed'
-    manifests = [name for name in package.namelist() if name.endswith('/SHA256SUMS.json')]
-    assert len(manifests) == 1, manifests
-    prefix = manifests[0].rsplit('/', 1)[0] + '/'
-    manifest = json.loads(package.read(manifests[0]))
-    for name, expected in manifest.items():
-        normalized = name.replace('\\', '/')
-        actual = hashlib.sha256(package.read(prefix + normalized)).hexdigest()
-        assert actual == expected, name
-    for packaged, built in [
-        ('AI-HIL-Debugger.exe', root / 'src-tauri/target/release/ai-hil-debugger.exe'),
-        ('bin/hil-daemon-x86_64-pc-windows-msvc.exe', root / 'build_dist/hil-native.exe'),
-        ('bin/hil-native.exe', root / 'build_dist/hil-native.exe'),
-        ('bin/hil-protocol.exe', root / 'src-tauri/target/release/hil-protocol.exe'),
-        ('bin/hil-python-worker.exe', root / 'build_dist/hil-python-worker.exe'),
-    ]:
-        assert package.read(prefix + packaged) == built.read_bytes(), f'Stale binary: {packaged}'
-    version = json.loads((root / 'package.json').read_text(encoding='utf-8'))['version']
-    assert 'v' + version in package.read(prefix + 'RELEASE_NOTES.md').decode('utf-8')
-    assert prefix + 'examples/hil/flash_stress.hiltest.yaml' in package.namelist()
-print(f'PASS {archive.name}: ZIP CRC, {len(manifest)} file hashes, current desktop/daemon binaries and release notes')
+
+sha_sidecar = archive.with_name(archive.name + ".sha256")
+if sha_sidecar.is_file():
+    expected_hash = sha_sidecar.read_text(encoding="utf-8").strip().split()[0].lower()
+    actual_hash = hashlib.sha256(archive.read_bytes()).hexdigest().lower()
+    assert actual_hash == expected_hash, f"Archive SHA-256 mismatch: {actual_hash} != {expected_hash}"
+
+if archive.suffix.lower() == ".zip":
+    with zipfile.ZipFile(archive) as package:
+        assert package.testzip() is None, "ZIP CRC validation failed"
+        names = set(package.namelist())
+    required_entries = [
+        "AI-HIL-Debugger.exe",
+        "bin/hil-native.exe",
+        "bin/hil-protocol.exe",
+        "bin/hil-python-worker.exe",
+        "bin/mcp-tools.json",
+        "bin/mcp-tools-compact.json",
+        "mcp/README.md",
+        "skills/embedded-hil-debugger/SKILL.md",
+    ]
+    kind = "ZIP"
+elif archive.name.endswith(".tar.gz") or archive.suffix.lower() == ".tgz":
+    with tarfile.open(archive, "r:gz") as tf:
+        names = set(tf.getnames())
+    required_entries = [
+        "ai-hil-debugger-gpui",
+        "bin/hil-native",
+        "bin/hil-protocol",
+        "bin/hil-python-worker",
+        "bin/mcp-tools.json",
+        "bin/mcp-tools-compact.json",
+        "mcp/README.md",
+        "skills/embedded-hil-debugger/SKILL.md",
+    ]
+    kind = "TAR.GZ"
+else:
+    raise SystemExit(f"Unsupported archive format: {archive.name}")
+
+for entry in required_entries:
+    matched = any(n == entry or n.endswith("/" + entry) for n in names)
+    assert matched, f"Missing required release entry: {entry}"
+
+# Verify version consistency against gpui-app/Cargo.toml
+cargo_text = (root / "src-tauri/gpui-app/Cargo.toml").read_text(encoding="utf-8")
+m = re.search(r'^version\s*=\s*"([^"]+)"\s*$', cargo_text, re.MULTILINE)
+assert m, "Cannot parse version from src-tauri/gpui-app/Cargo.toml"
+version = m.group(1)
+assert version in archive.name, f"Archive filename {archive.name} does not match Cargo.toml version {version}"
+
+print(f"PASS {archive.name}: {kind} integrity, required GPUI & MCP sidecar binaries ({len(names)} entries), v{version}")

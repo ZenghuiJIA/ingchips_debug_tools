@@ -17,4 +17,9 @@ rfd = "0.17.2"
 base64 = "0.22"
 regex = "1"
 object = { version = "0.36", features = ["read"] }
+gimli = "0.31"
+addr2line = "0.24"
 probe-rs = { version = "0.27", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

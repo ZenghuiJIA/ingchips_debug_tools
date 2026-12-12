@@ -53,26 +53,15 @@ else:
 USER_HOME = Path.home()
 
 def is_same_daemon(cmd_str: str) -> bool:
-    """Check if an existing command points to either supported runtime."""
+    """Check if an existing command points to the exact target daemon executable."""
     if not cmd_str:
         return False
     if cmd_str == DAEMON_EXE:
         return True
     try:
-        p1 = Path(cmd_str).resolve()
-        p2 = Path(DAEMON_EXE).resolve()
-        if p1 == p2:
-            return True
-        if p1.exists() and p1.name.lower() in {
-            "hil-native.exe",
-            "hil-native",
-            "hil-daemon-x86_64-pc-windows-msvc.exe",
-            "hil-daemon-x86_64-unknown-linux-gnu",
-        }:
-            return True
+        return Path(cmd_str).resolve() == Path(DAEMON_EXE).resolve()
     except Exception:
-        pass
-    return False
+        return False
 
 def backup_file(path: Path):
     if path.exists():
@@ -183,9 +172,10 @@ def deploy_to_codex():
             content = f.read()
 
         section_header = "[mcp_servers.embedded_hil_debugger]"
+        section_pattern = re.compile(r"\[mcp_servers\.embedded_hil_debugger\].*?(?=\n\[|\Z)", re.DOTALL)
         if section_header in content:
-            # Check if command is already configured and valid
-            match = re.search(r"command\s*=\s*['\"]([^'\"]+)['\"]", content)
+            sec_match = section_pattern.search(content)
+            match = re.search(r"command\s*=\s*['\"]([^'\"]+)['\"]", sec_match.group(0)) if sec_match else None
             if match and is_same_daemon(match.group(1)):
                 print(f"  [EXISTS] MCP server 'embedded_hil_debugger' already configured in Codex (Skipping)")
                 return
@@ -389,9 +379,11 @@ def deploy_to_deepseek_harness():
             except Exception:
                 existing_content = ""
 
-        # Check if already installed with valid daemon executable
+        # Check if already installed with valid daemon executable inside the mcp-embedded-hil block
+        block_pattern = re.compile(r"-\s*id:\s*mcp-embedded-hil.*?(?=\n-|\Z)", re.DOTALL)
         if "mcp-embedded-hil" in existing_content:
-            match = re.search(r"command\s*:\s*['\"]([^'\"]+)['\"]", existing_content)
+            blk = block_pattern.search(existing_content)
+            match = re.search(r"command\s*:\s*['\"]([^'\"]+)['\"]", blk.group(0)) if blk else None
             if match and is_same_daemon(match.group(1)):
                 print(f"  [EXISTS] MCP server already registered in DeepSeek Harness ({profile}) (Skipping)")
                 continue

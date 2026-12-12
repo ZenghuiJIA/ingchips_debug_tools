@@ -1127,8 +1127,8 @@
           },
           "clear_buffer": {
             "type": "boolean",
-            "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 false)",
-            "default": false
+            "description": "是否推进 MCP 自己的游标；不会清空 UI 原始环形日志 (默认 true)",
+            "default": true
           },
           "include_tx": {
             "type": "boolean",
@@ -1263,6 +1263,328 @@
           "files",
           "output_path"
         ]
+      }
+    },
+    {
+      "name": "halt_target",
+      "description": "暂停目标 Cortex-M 内核并返回当前 PC/SP/LR",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "name": "resume_target",
+      "description": "恢复已暂停的 Cortex-M 内核运行",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "name": "step_target",
+      "description": "单步执行目标 Cortex-M 指令 (1..64 步) 并返回新 PC/LR/SP",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "default": 1
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "name": "set_breakpoint",
+      "description": "在指定代码地址设置硬件断点",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address"
+        ]
+      }
+    },
+    {
+      "name": "clear_breakpoint",
+      "description": "移除指定地址的硬件断点",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address"
+        ]
+      }
+    },
+    {
+      "name": "backtrace",
+      "description": "抓取当前调用栈帧 (PC/LR/SP 启发式回溯) 并可选结合 ELF/AXF 解析函数名",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "axf_path": {
+            "type": "string"
+          },
+          "max_depth": {
+            "type": "integer",
+            "default": 16
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "name": "verify_flash",
+      "description": "分块回读目标 Flash 并与本地 .bin/.hex 固件逐字节及 CRC32 校验比对",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "base_address": {
+            "type": "integer"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "file_path"
+        ]
+      }
+    },
+    {
+      "name": "read_jscope_samples",
+      "description": "读取 JScope 后台采集环形缓冲区的最新变量采样点及 min/max/mean 统计",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "max_samples": {
+            "type": "integer",
+            "default": 200
+          },
+          "clear": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      }
+    },
+    {
+      "name": "erase_flash",
+      "description": "全片擦除目标 MCU Flash (不可逆破坏性操作)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          },
+          "pack_path": {
+            "type": "string"
+          },
+          "frequency": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    {
+      "name": "read_rtt",
+      "description": "读取活跃 SEGGER RTT Up 通道环形缓存日志",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "max_bytes": {
+            "type": "integer",
+            "default": 8192
+          },
+          "clear_buffer": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      }
+    },
+    {
+      "name": "send_rtt",
+      "description": "向活跃 SEGGER RTT Down 通道写入命令或数据",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ]
+      }
+    },
+    {
+      "name": "parse_firmware_functions",
+      "description": "从 ELF/AXF 固件中解析所有函数符号、起始地址与代码大小",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_path"
+        ]
+      }
+    },
+    {
+      "name": "capture_lcd_framebuffer",
+      "description": "通过 SWD 抓取目标 SRAM 显存帧缓冲 (RGB565/MONO/RGB888)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "pixel_format": {
+            "type": "string"
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address",
+          "width",
+          "height"
+        ]
+      }
+    },
+    {
+      "name": "sample_pc_trace",
+      "description": "对运行中目标 MCU 的 PC 指针进行统计采样并映射函数热点分布",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sample_count": {
+            "type": "integer",
+            "default": 200
+          },
+          "duration_ms": {
+            "type": "integer",
+            "default": 1000
+          },
+          "probe_id": {
+            "type": "string"
+          },
+          "target_override": {
+            "type": "string"
+          }
+        }
       }
     }
   ]

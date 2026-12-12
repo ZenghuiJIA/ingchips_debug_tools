@@ -1,58 +1,35 @@
-# AI-HIL 嵌入式硬件在环(HIL)测试与调试终端
+# AI-HIL 嵌入式硬件在环 (HIL) 测试与调试终端
 
-本项目是一款基于 **Tauri v2 (Rust)** 与 **Vue 3 + Vite + TailwindCSS** 构建的现代化、极速、低内存消耗的 AI 驱动嵌入式调试工具。
+本项目是一款基于 **Rust 原生 GPUI (GPU 加速桌面界面)**、`hil-desktop-core`、`hil-runtime` 与 **8 合 1 Compact MCP** 构建的极速、低内存消耗的 AI 驱动嵌入式调试上位机工具。
 
-当前版本 **v1.3.10** 优化了高吞吐串口流与大数据发送的防卡顿能力，并全面升级串口日志交互（无星号纯文本复制、右键/VT100 复制修复、关闭重开串口保留历史及可选项、日志流 ANSI 颜色渲染、Shell/保留双发送模式）。使用方法见 [串口专项审查](docs/SERIAL_ASSISTANT_AUDIT_2026-11.md)、[嵌入式调试状态](docs/EMBEDDED_DEBUG_STATUS.md)、[Rust 迁移说明](docs/RUST_MIGRATION.md) 和 [ABC 调试说明](docs/ABC_DEBUGGING.md)，交付范围见 [发布说明](docs/RELEASE_NOTES_v1.3.10.md)。[HIL runner](docs/HIL_RUNNER.md) 保留 UI、CLI、MCP 共用执行器。真实 MCU、FreeRTOS 端口、功耗仪和电源驱动仍需目标选型与上板验证。
+当前版本 **v1.4.0** 已全面迁移至原生 GPUI 架构，提供 15 个专业嵌入式调试工作区、跨进程串口/SWD 协同桥接（Desktop Bridge）与无外部依赖的原生 SEGGER RTT / INGChips UART ISP / DWARF Live Watch / HardFault 源码行溯源能力。使用方法见 [嵌入式调试状态](docs/EMBEDDED_DEBUG_STATUS.md)、[Rust 迁移说明](docs/RUST_MIGRATION.md) 与 [HIL runner](docs/HIL_RUNNER.md)。真实 MCU、外设烧录、热插拔与射频测试仍需结合具体目标板上板验证。
 
 ---
 
 ## 🎯 核心特性清单
 
-1. **硬件串口支持与智能分类安全控制**：
-   - 支持全类型串口设备：自动识别 **DAPLink** (`⚡ [DAPLink]`)、**J-Link CDC 虚拟串口** (`🔗 [J-Link CDC]`) 以及 **通用串口设备** (`🔌 [通用串口]`, 包括 CH340, CP210x, FTDI, PL2303, USB CDC 等)。
-   - 基于 Rust `serialport` crate 实现底层操作系统直连，支持 9600 至 **921600 高波特率**无损通信。
-   - **硬件时序安全隔离（仅 DAPLink 支持硬件复位）**：
-     - **普通复位 (Normal Reset)**：RTS=0 $\to$ 延迟 50ms $\to$ DTR 脉冲 100ms (复位低电平有效) $\to$ 释放 DTR。
-     - **引导模式 (ISP Bootloader Reset)**：RTS=1 (拉高进入Boot) $\to$ 稳定等待 **500ms** $\to$ DTR 脉冲 100ms (拉低复位) $\to$ 释放 DTR。
-     - **安全限制**：现有入口仅适配已知的专用接线，DAPLink 名称本身不能证明板级 RTS/DTR 接线，**J-Link CDC 及其他通用串口设备不支持一键进入 BOOT 和硬件复位功能**。前端界面将自动禁用复位按键并给予提示，Rust 后端同样实施严格的硬件校验与状态拦截。
+1. **多标签分屏终端（串口 / TCP / UDP / 原生 SWD RTT）**：
+   - 支持 **DAPLink**、**J-Link CDC**、通用串口及内置 `VCOM0/VCOM1` 虚拟回环；支持自定义波特率、XMODEM-CRC / YMODEM-1K / RAW 限速发文件、Shift+Click 多行连选复制、`+Δt ms` 行间时间差、ANSI 256/TrueColor 色彩与 VT100 交互终端。
+   - 内置 **原生 SWD SEGGER RTT**（直接通过 MEM-AP 扫描控制块，无需外部 J-Link RTT Server）、**INGChips UART ISP 烧录器**（`hil-runtime::ing` 原生实现）、**VOFA+ 控件面板**与**自定义二进制协议双向收发**（支持 RX 实时解包入波形）。
+   - **MCP 共享桥接 / 独占锁定**：顶栏一键切换 `MCP 共享` / `独占锁定`，真实同步至本地鉴权 Desktop Bridge (`ai-hil-serial-bridge.json`)。
 
-2. **串口命令组与多格式编码**：
-   - 支持为每条命令配置独立的换行符与格式：`+CRLF (\r\n)`、`+LF (\n)`、`+CR (\r)`、`RAW (无换行)`、`HEX (十六进制字节流)`。
-   - 支持组内**单条命令一键单独发送**，以及底部常驻快捷指令胶囊栏一键单发。
-   - 支持批量顺序流水线执行（支持指令间隔延时配置与循环执行）。
+2. **📈 高帧率虚拟示波器（时域 / Radix-2 FFT / XY Lissajous 相位图）**：
+   - 自动解析 CSV、键值对、JSON、FireWater、JustFloat 跨包二进制流与自定义二进制协议帧。
+   - 基于真实采样时间戳自动测算采样率 `Fs`，支持索引对齐 Min-Max 抽稀、边沿/单次触发、双游标 `Δt / Hz / ΔY` 测量、**XY Lissajous 相位图**与 CSV/JSON/FFT 导出；仿真数据强制标注 `[SIM]` 且自动与真实硬件采样隔离。
 
-3. **📈 串口实时波形与虚拟示波器 (Serial Telemetry)**：
-   - 自动识别多种串口流协议：**CSV 格式**（`12.3, 45.6, -7.8`）、**键值对**（`roll:12.3, pitch:45.6`）、**JSON 对象**，自动过滤非数据纯文本日志。
-   - 60 FPS 硬件加速 Canvas 2D 渲染引擎，支持自适应 Y 轴缩放与固定量程模式。
-   - 通道状态指示栏：显示各通道极值 `[Min ~ Max]`、实时数值、显隐切换；支持十字线光标 HUD 悬浮测量与 CSV 一键导出。
-   - **🎲 内置 50Hz 虚拟仿真信号发生器**：一键注入多通道正弦/余弦/三角波，无需物理板卡即可完整回归验证。
+3. **SWD 固件烧录、DWARF Live Watch 与 HardFault 源码溯源**：
+   - 支持 PyOCD 与原生 `probe-rs` 混合高速模式，多探针显式选择防误刷，内置 **Watch & Auto-Flash** 文件改动自动烧录。
+   - **内存透视 & DWARF Live Watch**：基于 `gimli` 自动展开 ELF/AXF 结构体与数组成员，支持合并块读、在线改写变量值与 ELF 改动自动热重载；烧录/诊断时自动暂停 Live Watch 并在顶栏显示 `SWD 独占` 徽章。
+   - **HardFault 诊断**：真实读取 SCB (`CFSR`/`HFSR`/`BFAR`/`MMFAR`)，自动解码 Cortex-M 异常堆栈帧并通过 `addr2line` 解析崩溃 `PC`/`LR` 对应的 `file:line`。
+   - **SVD 外设寄存器检查器**（严格遵守 `WO`/`readAction` 语义）、**固件资源分析**、**RTOS 检测**、**LCD 帧缓冲镜面**与 **BLE RF HCI / 2-Wire DTM 闭环测试**。
 
-4. **⚡ 串口智能触发器与自动应答机 (Smart RX Triggers)**：
-   - 监听串口数据流，支持 `包含匹配 (Contains)` 与 `正则表达式 (Regex)`。
-   - 命中后自动在指定延时后回传设定命令（支持配置换行格式）。
-   - 支持 `持续触发` 与 `仅单次触发`（防死循环），界面实时统计命中次数并记录触发时间。
+4. **原生 8 合 1 Compact MCP 协议与全 Agent 支持**：
+   - 默认通过 `hil-native --mode stdio-mcp` 暴露 **8 个高内聚 AI 路由工具**（`hil_diagnose`、`hil_probe`、`hil_serial`、`hil_flash`、`hil_svd`、`hil_test`、`hil_analyze`、`hil_stream`），兼容 `--mcp-profile=full` 及全部 50+ 旧工具名。
+   - 支持按符号名读写变量 (`read_var`/`write_var`)、内存搜索 (`search_mem`)、RTT 读写 (`read_rtt`/`send_rtt`)、SWD 擦除 (`erase`)、ING UART 烧录 (`ing_uart_flash`)、JSON 预算截断与可操作错误 `hint`。
+   - 详情参见：[`mcp/README.md`](./mcp/README.md) 与 [`skills/embedded-hil-debugger/SKILL.md`](./skills/embedded-hil-debugger/SKILL.md)。
 
-5. **SWD 固件烧录与硬件在环调试 (PyOCD 驱动 DAPLink & J-Link)**：
-   - 探针驱动全面基于 **PyOCD**（集成 CMSIS-DAP 与 J-Link `pylink` 原生驱动链路）。
-   - 自动扫描总线上连接的 **DAPLink / CMSIS-DAP / J-Link** 硬件探针，并在烧录器与 HardFault 智能诊断器中提供自由切换选择。
-   - 支持通过 CMSIS-Pack 对 STM32、RP2040、NRF52、通用 Cortex-M 进行一键烧录（`.bin` / `.hex` / `.elf`）。
-   - 提供 SWD 硬件复位与复位并挂起 (Reset & Halt)。
-
-6. **HardFault 寄存器与现场智能诊断**：
-   - 一键抓取 ARM Cortex-M 核心寄存器（`R0-R12`, `SP`, `LR`, `PC`, `xPSR`, `MSP`, `PSP`）。
-   - 自动解析系统控制块 (SCB) 故障寄存器：
-     - **CFSR**: 自动拆解并高亮 `PRECISERR`, `IMPRECISERR`, `BFARVALID`, `INVSTATE`, `DIVBYZERO`, `UNALIGNED`, `NOCP` 等。
-     - **HFSR**: 诊断 `FORCED` 强制硬故障及 `DEBUGEVT`。
-     - **BFAR** / **MMFAR**: 捕获触发崩溃的物理内存地址。
-
-7. **原生 MCP (Model Context Protocol) 协议与全 Agent 支持**：
-   - 独立的 Python 守护进程充当 **MCP Server**，基于 `stdio JSON-RPC 2.0`。
-   - 提供 7 大核心硬件 MCP Tools：`list_probes`, `read_core_registers`, `read_memory`, `write_memory`, `flash_firmware`, `reset_target`, `diagnose_hardfault`。
-   - 详情参见：[`mcp/README.md`](./mcp/README.md)。
-
-8. **极致性能与内存控制**：
-   - **空载常驻物理内存 (RSS)**：实测仅 **~25.8 MB**（严格远低于 100MB 目标）！
-   - Windows 平台使用 **Win32 Job Object**，主程序退出时内核自动级联销毁底层子进程，杜绝端口占用。
+5. **极致性能与进程生命周期保护**：
+   - Windows 使用 **Win32 Job Object** (`KILL_ON_JOB_CLOSE`) 级联回收后台 Python Worker，杜绝僵尸进程与探针占用；`AutoLogger` 支持 50 MiB×5 自动轮转。
 
 ---
 
@@ -65,9 +42,9 @@
 - *(注：原 `start.bat` 依然保留作为可选诊断启动器)*
 
 ### 2. 一键安装 MCP 服务到系统所有 AI Agent
-双击运行根目录下的：
+双击运行脚本：
 ```cmd
-install_mcp.bat
+scripts\install_mcp.bat
 ```
 或执行：
 ```cmd
@@ -84,9 +61,9 @@ python scripts/deploy_mcp_to_agents.py
 - **Gemini / Antigravity CLI** (`~/.gemini/config/mcp_config.json`)
 
 ### 3. 一键安装 AI Agent 技能 (Skill)
-双击运行根目录下的：
+双击运行脚本：
 ```cmd
-install_skill.bat
+scripts\install_skill.bat
 ```
 或执行：
 ```cmd
@@ -114,17 +91,25 @@ python scripts/install_skill.py
 
 ---
 
-## 📦 开发者编译与打包
+## 📦 开发者编译与测试
 
 ```powershell
-# 1. 重新编译独立 MCP 守护进程与自测流水线 (当修改了 daemon_entry.py 时)
-.\build_daemon.bat
+# 1. Rust 全工作区单元测试（hil-debug-core / hil-runtime / hil-desktop-core / ai-hil-debugger-gpui）
+cargo test --manifest-path src-tauri/Cargo.toml --workspace --lib
 
-# 2. 前端与桌面端完整构建
-.\build.bat
+# 2. 编译 GPUI 桌面端与原生 MCP sidecar（hil-native / hil-protocol）
+cargo build --manifest-path src-tauri/Cargo.toml --release -p ai-hil-debugger-gpui --bin ai-hil-debugger-gpui -p hil-runtime --bin hil-native -p hil-debug-core --bin hil-protocol
 
-# 3. 自动化协议与功能回归测试
-node scripts/verify_features_regression.js
+# 3. 编译冻结 Python Worker（修改 src-tauri/daemon/ 后执行）
+python scripts/build_daemon_windows.py --daemon-only
+
+# 4. Python Daemon / Compact MCP / Skill 一致性回归测试
+python scripts/test_daemon_logic.py
+python scripts/test_mcp_integrated_capabilities.py
+python scripts/check_skills.py
+
+# 5. 打包完整便携版 Release（含全部 sidecar、MCP 配置与技能目录）
+python scripts/package_gpui_release.py --require-sidecars
 ```
 
 ---

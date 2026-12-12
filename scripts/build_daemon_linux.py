@@ -33,6 +33,15 @@ NATIVE_TARGET_PATHS = [
 ]
 
 
+def _read_workspace_version() -> str:
+    cargo_toml = ROOT_DIR / "src-tauri" / "gpui-app" / "Cargo.toml"
+    for line in cargo_toml.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("version") and "=" in s:
+            return s.split("=", 1)[1].strip().strip('"').strip("'")
+    raise RuntimeError(f"Could not resolve version from {cargo_toml}")
+
+
 def build_executable():
     """Invoke PyInstaller to build the standalone onefile hil-python-worker."""
     print("\n[2/5] Compiling standalone Linux worker via PyInstaller...")
@@ -80,7 +89,14 @@ def build_executable():
         "--hidden-import", "map_analyzer",
         "--hidden-import", "svd_manager",
         "--hidden-import", "hardfault_analyzer",
+        "--hidden-import", "mcp_ai_tools",
+        "--hidden-import", "rtos_tracer",
+        "--hidden-import", "lcd_mirror",
         "--hidden-import", "hil.worker",
+        "--hidden-import", "hil.runner",
+        "--hidden-import", "hil.config",
+        "--hidden-import", "hil.report",
+        "--hidden-import", "hil.stream",
         "--hidden-import", "hil.replay",
         "--hidden-import", "hil.codec",
         "--hidden-import", "hil.plugins",
@@ -153,7 +169,7 @@ def verify_mcp_protocol(exe_path: Path):
         raise RuntimeError(err)
     responses = [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
     assert [r["id"] for r in responses] == [1, 2, 3, 4, 5], responses
-    expected_version = json.loads((ROOT_DIR / "package.json").read_text(encoding="utf-8"))["version"]
+    expected_version = _read_workspace_version()
     assert responses[0]["result"]["serverInfo"]["version"] == expected_version
     assert len(responses[1]["result"]["tools"]) >= 7
     assert responses[2]["result"]["isError"] is True
@@ -178,8 +194,28 @@ def build_native_codec():
         os.replace(staging, target)
 
 
+def _export_mcp_catalogs():
+    sys.path.insert(0, str(SRC_ENTRY.parent))
+    import daemon_entry
+    import mcp_ai_tools
+    catalog = {"tools": daemon_entry.MCP_TOOLS}
+    compact_catalog = {"tools": mcp_ai_tools.COMPACT_MCP_TOOLS}
+    for folder in [
+        ROOT_DIR / "build_dist",
+        SRC_ENTRY.parent,
+        ROOT_DIR / "src-tauri/binaries",
+        ROOT_DIR / "bin",
+        ROOT_DIR / "src-tauri/target/release",
+        ROOT_DIR / "src-tauri/target/debug",
+    ]:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "mcp-tools.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+        (folder / "mcp-tools-compact.json").write_text(json.dumps(compact_catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def build_native_runtime():
-    print("\n[3/5] Building native hil-native runtime...")
+    print("\n[3/5] Exporting MCP catalogs & building native hil-native runtime...")
+    _export_mcp_catalogs()
     subprocess.run(
         ["cargo", "build", "--locked", "--release", "-p", "hil-runtime", "--bin", "hil-native"],
         cwd=ROOT_DIR / "src-tauri",
@@ -193,20 +229,17 @@ def build_native_runtime():
     (ROOT_DIR / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(output, ROOT_DIR / "bin" / "hil-native")
 
-    sys.path.insert(0, str(SRC_ENTRY.parent))
-    import daemon_entry
-    catalog = {"tools": daemon_entry.MCP_TOOLS}
     for folder in [
-        ROOT_DIR / "build_dist",
         SRC_ENTRY.parent,
         ROOT_DIR / "src-tauri/binaries",
         ROOT_DIR / "src-tauri/target/release",
         ROOT_DIR / "src-tauri/target/debug",
     ]:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "mcp-tools.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
-        if folder != ROOT_DIR / "build_dist":
-            shutil.copy2(ROOT_DIR / "build_dist/hil-python-worker", folder / "hil-python-worker")
+        worker_src = ROOT_DIR / "build_dist/hil-python-worker"
+        if worker_src.is_file():
+            shutil.copy2(worker_src, folder / "hil-python-worker")
+        if folder != ROOT_DIR / "src-tauri/target/release":
             shutil.copy2(output, folder / "hil-native")
     return output
 

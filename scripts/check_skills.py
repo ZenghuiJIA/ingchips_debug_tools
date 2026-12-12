@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DAEMON_PY = ROOT / "src-tauri" / "daemon"
 DAEMON_TOOLS = DAEMON_PY / "mcp-tools.json"
 BINARIES_TOOLS = ROOT / "src-tauri" / "binaries" / "mcp-tools.json"
+DAEMON_COMPACT = DAEMON_PY / "mcp-tools-compact.json"
+BINARIES_COMPACT = ROOT / "src-tauri" / "binaries" / "mcp-tools-compact.json"
 SKILL_CANONICAL = ROOT / "skills" / "embedded-hil-debugger" / "SKILL.md"
 SKILL_MIRROR = ROOT / ".agents" / "skills" / "embedded-hil-debugger" / "SKILL.md"
 
@@ -16,6 +18,7 @@ SKILL_MIRROR = ROOT / ".agents" / "skills" / "embedded-hil-debugger" / "SKILL.md
 def main() -> int:
     sys.path.insert(0, str(DAEMON_PY))
     import daemon_entry
+    import mcp_ai_tools
 
     daemon_catalog = json.loads(DAEMON_TOOLS.read_text(encoding="utf-8"))
     binaries_catalog = json.loads(BINARIES_TOOLS.read_text(encoding="utf-8"))
@@ -27,6 +30,16 @@ def main() -> int:
     if binaries_catalog.get("tools") != code_tools:
         print("[check_skills] ERROR: src-tauri/binaries/mcp-tools.json differs from daemon_entry.MCP_TOOLS")
         return 1
+
+    compact_code = mcp_ai_tools.COMPACT_MCP_TOOLS
+    for compact_path in (DAEMON_COMPACT, BINARIES_COMPACT):
+        if not compact_path.is_file():
+            print(f"[check_skills] ERROR: Missing {compact_path}")
+            return 1
+        compact_cat = json.loads(compact_path.read_text(encoding="utf-8"))
+        if compact_cat.get("tools") != compact_code:
+            print(f"[check_skills] ERROR: {compact_path} differs from mcp_ai_tools.COMPACT_MCP_TOOLS")
+            return 1
 
     canonical_text = SKILL_CANONICAL.read_text(encoding="utf-8")
     mirror_text = SKILL_MIRROR.read_text(encoding="utf-8")

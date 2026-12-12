@@ -4,9 +4,523 @@ use hil_runtime::{
     runner::{remove_active_marker, report_root, Jobs, Worker},
 };
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+const EMBEDDED_COMPACT_TOOLS_JSON: &str = include_str!("../../daemon/mcp-tools-compact.json");
+const EMBEDDED_FULL_TOOLS_JSON: &str = include_str!("../../daemon/mcp-tools.json");
+const MCP_AI_INSTRUCTIONS: &str = "AI-HIL Debugger Hardware MCP (compact mode): Prefer single-turn compound actions: (1) `hil_diagnose` for one-shot board triage (note SWD core reads briefly halt a running MCU unless `allow_halt=false`); (2) `hil_probe(action='batch_read_mem'|'read_var'|'write_var'|'search_mem')`; (3) `hil_serial(action='send_and_expect')` instead of send+poll loops. Stop RTT/JScope via `hil_stream` before exclusive SWD operations.";
+
+fn dispatch_compact_serial(args: &Value) -> Result<Value, String> {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let mut norm = args.as_object().cloned().unwrap_or_default();
+    norm.remove("action");
+    if action == "open" && !norm.contains_key("access_mode") {
+        if let Some(m) = norm.get("mode").cloned() {
+            norm.insert("access_mode".into(), m);
+        }
+    }
+    if action == "reset" && !norm.contains_key("sequence") {
+        if let Some(m) = norm.get("mode").cloned() {
+            norm.insert("sequence".into(), m);
+        }
+    }
+    let norm_val = Value::Object(norm);
+
+    if action == "send_and_expect" {
+        let port_name = norm_val["port_name"].as_str().map(str::to_string);
+        let payload = norm_val["data"].as_str().unwrap_or("").to_string();
+        let expect_pat = norm_val["expect"].as_str().unwrap_or("").to_string();
+        let is_regex = norm_val["is_regex"].as_bool().unwrap_or(false);
+        let timeout_ms = norm_val["timeout_ms"].as_u64().unwrap_or(2000).clamp(100, 30_000);
+        let rx_regex = if !expect_pat.is_empty() && is_regex {
+            Some(regex::Regex::new(&expect_pat).map_err(|e| format!("Invalid regex in `expect`: {e}"))?)
+        } else {
+            None
+        };
+        // Clear stale RX buffer first
+        let clear_args = json!({"port_name": port_name, "clear_buffer": true, "timeout": 0.01});
+        let _ = match hil_runtime::ui_bridge::call("read_serial_data", &clear_args) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => hil_runtime::serial_api::dispatch("read_serial_data", &clear_args),
+            Err(e) => Err(e),
+        };
+        let send_args = json!({
+            "port_name": port_name,
+            "data": payload,
+            "is_hex": norm_val["is_hex"].as_bool().unwrap_or(false),
+            "append_crlf": norm_val["append_crlf"].as_bool().unwrap_or(false),
+        });
+        match hil_runtime::ui_bridge::call("send_serial_data", &send_args)? {
+            Some(resp) => {
+                let st = resp["status"].as_str().unwrap_or("");
+                if st == "resource_busy" {
+                    return Ok(resp);
+                }
+                if st == "error" {
+                    return Err(resp["message"]
+                        .as_str()
+                        .unwrap_or("Desktop bridge send_serial_data failed")
+                        .to_string());
+                }
+            }
+            None => {
+                hil_runtime::serial_api::dispatch("send_serial_data", &send_args)?;
+            }
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let mut collected = String::new();
+        let mut matched = false;
+        while Instant::now() < deadline {
+            let poll_args = json!({"port_name": port_name, "clear_buffer": true, "timeout": 0.03});
+            let chunk = match hil_runtime::ui_bridge::call("read_serial_data", &poll_args)? {
+                Some(v) => {
+                    let st = v["status"].as_str().unwrap_or("");
+                    if st == "resource_busy" {
+                        return Ok(v);
+                    }
+                    if st == "error" {
+                        return Err(v["message"]
+                            .as_str()
+                            .unwrap_or("Desktop bridge read_serial_data failed")
+                            .to_string());
+                    }
+                    v
+                }
+                None => hil_runtime::serial_api::dispatch("read_serial_data", &poll_args)?,
+            };
+            let text = chunk["data"].as_str().unwrap_or("");
+            if !text.is_empty() {
+                collected.push_str(text);
+                // Keep a bounded 256 KiB sliding tail so long noisy sessions cannot OOM or O(N^2) stall.
+                const MAX_COLLECTED_BYTES: usize = 256 * 1024;
+                if collected.len() > MAX_COLLECTED_BYTES {
+                    let mut cut = collected.len() - MAX_COLLECTED_BYTES;
+                    while cut < collected.len() && !collected.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    collected.drain(..cut);
+                }
+                if !expect_pat.is_empty() {
+                    if let Some(re) = &rx_regex {
+                        if re.is_match(&collected) {
+                            matched = true;
+                            break;
+                        }
+                    } else if collected.contains(&expect_pat) {
+                        matched = true;
+                        break;
+                    }
+                } else {
+                    matched = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        return Ok(json!({
+            "port_name": port_name,
+            "matched": matched,
+            "expect": expect_pat,
+            "is_regex": is_regex,
+            "elapsed_ms": (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+            "output": collected,
+        }));
+    }
+
+    let mapped = match action.as_str() {
+        "list" => "list_serial_ports",
+        "open" => "open_serial_port",
+        "close" => "close_serial_port",
+        "send" => "send_serial_data",
+        "read" => "read_serial_data",
+        "snapshot" => "get_serial_snapshot",
+        "reset" => "reset_serial",
+        "lines" => "set_serial_lines",
+        "reconfigure" => "reconfigure_serial",
+        "ui_state" => "get_ui_state",
+        _ => return Err(format!("Unknown hil_serial action: {action}")),
+    };
+    if mapped == "get_ui_state" {
+        return match hil_runtime::ui_bridge::call("get_ui_state", &norm_val)? {
+            Some(v) => Ok(v),
+            None => Ok(json!({
+                "status": "standalone",
+                "owner": "mcp-native",
+                "control_mode": "shared",
+                "serial_sessions": [],
+                "capabilities": {
+                    "serial_read": true, "serial_read_tx": true, "serial_open": true,
+                    "serial_write": true, "serial_close": true, "serial_reset": true,
+                    "serial_lines": true, "serial_reconfigure": true
+                }
+            })),
+        };
+    }
+    if mapped == "get_serial_snapshot" {
+        return hil_runtime::ui_bridge::call("get_serial_snapshot", &norm_val)?
+            .ok_or_else(|| "Desktop UI bridge is not available; no shared serial snapshot exists".into());
+    }
+    match hil_runtime::ui_bridge::call(mapped, &norm_val)? {
+        Some(v) => Ok(v),
+        None => hil_runtime::serial_api::dispatch(mapped, &norm_val),
+    }
+}
+
+fn call_worker_bridge(
+    bridge: &mut Option<Bridge>,
+    method: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if bridge.is_none() {
+        *bridge = Some(Bridge::start()?);
+    }
+    let res = bridge.as_mut().unwrap().call(method, args, timeout);
+    if let Err(ref err) = res {
+        if err.contains("timeout/disconnect")
+            || err.contains("write failed")
+            || err.contains("exited")
+            || err.contains("ID mismatch")
+            || err.contains("limit exceeded")
+        {
+            *bridge = None;
+        }
+    }
+    res
+}
+
+fn prune_spill_dir(spill_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(spill_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(24 * 3600) {
+            let _ = std::fs::remove_file(&p);
+        } else {
+            files.push((mtime, p));
+        }
+    }
+    if files.len() > 60 {
+        files.sort_by_key(|(t, _)| *t);
+        for (_, old) in files.iter().take(files.len() - 60) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+fn apply_native_token_budget(value: Value, max_chars: Option<usize>) -> String {
+    let budget = max_chars.unwrap_or(8_000).clamp(500, 100_000);
+    let raw = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
+    let total_chars = raw.chars().count();
+    if total_chars <= budget {
+        return raw;
+    }
+    let half = budget.saturating_sub(420).max(200) / 2;
+    let preview_head: String = raw.chars().take(half).collect();
+    let preview_tail: String = raw
+        .chars()
+        .skip(total_chars.saturating_sub(half))
+        .collect();
+    let user_scope = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".into())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect::<String>();
+    let spill_dir = std::env::temp_dir().join(format!("ai-hil-mcp-spill-{}", user_scope));
+    let _ = std::fs::create_dir_all(&spill_dir);
+    prune_spill_dir(&spill_dir);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let spill_path = spill_dir.join(format!("mcp-native-{}-{}.json", std::process::id(), ts));
+    let saved = std::fs::write(&spill_path, &raw)
+        .ok()
+        .map(|_| spill_path.display().to_string());
+    serde_json::to_string(&json!({
+        "truncated": true,
+        "original_chars": total_chars,
+        "budget_chars": budget,
+        "full_output_path": saved,
+        "spill_file": saved,
+        "preview_head": preview_head,
+        "preview_tail": preview_tail,
+        "preview": preview_head,
+        "hint": "Output exceeded max_chars budget; inspect full_output_path or narrow filter/max_results."
+    }))
+    .unwrap_or(raw)
+}
+
+struct SwdBridgeLeaseGuard {
+    paused: bool,
+}
+
+impl Drop for SwdBridgeLeaseGuard {
+    fn drop(&mut self) {
+        if self.paused {
+            let _ = hil_runtime::ui_bridge::call("swd_resume_live_watch", &json!({}));
+        }
+    }
+}
+
+fn needs_swd_exclusive_arbitration(method: &str, args: &Value) -> bool {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    match method {
+        "hil_flash" => matches!(action.as_str(), "flash" | "flash_and_verify" | "erase" | "verify"),
+        "hil_probe" => matches!(
+            action.as_str(),
+            "write_mem"
+                | "write_byte"
+                | "write_var"
+                | "reset"
+                | "load"
+                | "halt"
+                | "resume"
+                | "step"
+                | "set_breakpoint"
+                | "clear_breakpoint"
+                | "backtrace"
+                | "capture_lcd"
+        ),
+        "hil_stream" => matches!(action.as_str(), "start_rtt" | "start_jscope"),
+        "hil_diagnose" => args["allow_halt"].as_bool().unwrap_or(true),
+        "hil_svd" => matches!(action.as_str(), "write" | "write_field"),
+        "flash_firmware"
+        | "verify_flash"
+        | "erase_flash"
+        | "write_memory"
+        | "write_memory_byte"
+        | "load_file_to_memory"
+        | "reset_target"
+        | "halt_target"
+        | "resume_target"
+        | "step_target"
+        | "set_breakpoint"
+        | "clear_breakpoint"
+        | "backtrace"
+        | "capture_lcd_framebuffer"
+        | "start_rtt"
+        | "start_jscope_sampling"
+        | "diagnose_hardfault"
+        | "svd_write_register"
+        | "svd_write_field" => true,
+        _ => false,
+    }
+}
+
+enum SwdBridgeArb {
+    NotPaused,
+    Paused,
+    Busy(Value),
+}
+
+fn acquire_swd_bridge_arbitration(method: &str, args: &Value) -> Result<SwdBridgeArb, String> {
+    if !needs_swd_exclusive_arbitration(method, args) {
+        return Ok(SwdBridgeArb::NotPaused);
+    }
+    match hil_runtime::ui_bridge::call("swd_pause_live_watch", &json!({"method": method, "label": format!("MCP: {method}")})) {
+        Ok(Some(resp)) => {
+            if resp["status"].as_str() == Some("resource_busy") {
+                return Ok(SwdBridgeArb::Busy(resp));
+            }
+            Ok(SwdBridgeArb::Paused)
+        }
+        Ok(None) | Err(_) => Ok(SwdBridgeArb::NotPaused),
+    }
+}
+
+fn worker_timeout_for(method: &str, args: &Value) -> Duration {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    if method.contains("flash")
+        || method.contains("dump")
+        || method.contains("load_file")
+        || method == "hil_flash"
+        || (method == "hil_probe" && matches!(action.as_str(), "dump" | "load" | "flash" | "erase"))
+    {
+        return Duration::from_secs(300);
+    }
+    if method == "hil_stream" && action == "rtt_send_and_expect" {
+        let user_ms = args["timeout_ms"].as_u64().unwrap_or(2000).clamp(100, 60_000);
+        return Duration::from_millis(user_ms + 15_000);
+    }
+    if method == "hil_diagnose"
+        || method == "svd_read_all_registers"
+        || method == "backtrace"
+        || method == "sample_pc_trace"
+        || (method == "hil_svd" && action == "read_all")
+        || (method == "hil_analyze" && action == "pc_trace")
+        || (method == "hil_probe"
+            && matches!(action.as_str(), "search_mem" | "read_vars" | "backtrace" | "capture_lcd"))
+    {
+        return Duration::from_secs(60);
+    }
+    Duration::from_secs(30)
+}
+
+fn dispatch_ing_uart_flash(args: &Value) -> Result<Value, String> {
+    let port_name = args["port_name"]
+        .as_str()
+        .ok_or("ing_uart_flash requires `port_name`")?
+        .to_string();
+    let mut temp_ini_path: Option<PathBuf> = None;
+    let (file_path, bin_addr_override) = if let Some(fp) = args["file_path"].as_str() {
+        (fp.to_string(), None)
+    } else if let Some(bins) = args["bins"].as_array().filter(|a| !a.is_empty()) {
+        if bins.len() == 1 {
+            let b0 = &bins[0];
+            let fp = b0["path"]
+                .as_str()
+                .or_else(|| b0["file_path"].as_str())
+                .ok_or("ing_uart_flash bins[0] requires `path`")?
+                .to_string();
+            let addr = b0["address"]
+                .as_u64()
+                .map(|v| format!("0x{v:X}"))
+                .or_else(|| b0["address"].as_str().map(str::to_string));
+            (fp, addr)
+        } else {
+            // Synthesize a temporary INI manifest for multi-bin ING UART flashing
+            // Matches `parse_ini_file`: [main] family, [uart] baud, [options] launch
+            let mut ini = String::from("[main]\n");
+            if let Some(fam) = args["chip_family"].as_str().or_else(|| args["target_override"].as_str()) {
+                ini.push_str(&format!("family={fam}\n"));
+            }
+            ini.push_str("[uart]\n");
+            ini.push_str(&format!("baud={}\n", args["baudrate"].as_u64().unwrap_or(115200)));
+            ini.push_str("[options]\nlaunch=1\n");
+            for (idx, item) in bins.iter().enumerate() {
+                let fp = item["path"]
+                    .as_str()
+                    .or_else(|| item["file_path"].as_str())
+                    .ok_or_else(|| format!("ing_uart_flash bins[{idx}] requires `path`"))?;
+                let addr = item["address"]
+                    .as_u64()
+                    .map(|v| format!("0x{v:X}"))
+                    .or_else(|| item["address"].as_str().map(str::to_string))
+                    .ok_or_else(|| format!("ing_uart_flash bins[{idx}] requires `address`"))?;
+                ini.push_str(&format!(
+                    "[bin-{idx}]\nChecked=1\nName=bin_{idx}\nFileName={fp}\nAddress={addr}\n"
+                ));
+            }
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = std::env::temp_dir().join(format!("ing-multi-{}-{ts}.ini", std::process::id()));
+            std::fs::write(&tmp, ini).map_err(|e| format!("Failed to write temp ING INI: {e}"))?;
+            let tmp_str = tmp.display().to_string();
+            temp_ini_path = Some(tmp);
+            (tmp_str, None)
+        }
+    } else {
+        return Err("ing_uart_flash requires `file_path` (.ini or .bin) or `bins`".into());
+    };
+    let is_ini = file_path.to_ascii_lowercase().ends_with(".ini");
+    let family = args["chip_family"]
+        .as_str()
+        .or_else(|| args["target_override"].as_str())
+        .map(str::to_string);
+    let target_baud = args["baudrate"].as_u64().map(|v| v as u32);
+    let single_address = bin_addr_override
+        .or_else(|| args["offset"].as_u64().map(|v| format!("0x{v:X}")))
+        .or_else(|| args["address"].as_u64().map(|v| format!("0x{v:X}")))
+        .or_else(|| args["address"].as_str().map(str::to_string));
+    let manual_boot = args["manual_boot"].as_bool().unwrap_or(true);
+    let timeout_sec = args["timeout_sec"].as_u64().unwrap_or(20).clamp(5, 120);
+    let mut ui_reopen_baud: Option<u32> = None;
+    if let Ok(Some(ui)) = hil_runtime::ui_bridge::call("get_ui_state", &json!({})) {
+        let mode = ui["control_mode"].as_str().unwrap_or("shared");
+        let ui_session = ui["serial_sessions"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|s| {
+                    s["port"]
+                        .as_str()
+                        .map(|p| p.eq_ignore_ascii_case(&port_name))
+                        .unwrap_or(false)
+                })
+            });
+        if let Some(sess) = ui_session {
+            if mode == "ui_locked" {
+                if let Some(tmp) = temp_ini_path {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Ok(json!({
+                    "status": "resource_busy",
+                    "resource": port_name,
+                    "owner": "desktop-ui",
+                    "retryable": false,
+                    "message": format!("桌面端已独占锁定串口 {}，无法执行 ING UART 烧录；请先关闭串口或切换至 MCP 共享模式。", port_name)
+                }));
+            }
+            // Shared mode: temporarily close UI's COM handle so ING ISP can open it exclusively, then restore.
+            ui_reopen_baud = Some(sess["baudrate"].as_u64().unwrap_or(115200) as u32);
+            let _ = hil_runtime::ui_bridge::call("close_serial_port", &json!({"port_name": port_name}));
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+    let req = hil_runtime::ing::IngFlashRequest {
+        job_id: format!("mcp-ing-{}", std::process::id()),
+        port_name: port_name.clone(),
+        mode: if is_ini { "ini".into() } else { "single".into() },
+        ini_path: if is_ini { Some(file_path.clone()) } else { None },
+        single_file_path: if is_ini { None } else { Some(file_path.clone()) },
+        single_address,
+        family,
+        target_baud,
+        manual_boot: Some(manual_boot),
+        timeout_sec: Some(timeout_sec),
+    };
+    let mut last_stage = String::from("init");
+    let mut last_pct: f32 = 0.0;
+    let progress = std::sync::Mutex::new((String::new(), 0.0f32));
+    let flash_res = hil_runtime::ing::run_flash_core(&req, &|_job, stage, _cur, _tot, pct, _kbps, msg| {
+        if let Ok(mut g) = progress.lock() {
+            g.0 = format!("{stage}: {msg}");
+            g.1 = pct;
+        }
+    });
+    if let Some(tmp) = temp_ini_path {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let mut ui_reopen_error: Option<String> = None;
+    if let Some(baud) = ui_reopen_baud {
+        if let Err(e) = hil_runtime::ui_bridge::call(
+            "open_serial_port",
+            &json!({"port_name": port_name, "baudrate": baud}),
+        ) {
+            ui_reopen_error = Some(e);
+        }
+    }
+    flash_res?;
+    if let Ok(g) = progress.lock() {
+        last_stage = g.0.clone();
+        last_pct = g.1;
+    }
+    Ok(json!({
+        "status": "success",
+        "port_name": port_name,
+        "file_path": file_path,
+        "final_stage": last_stage,
+        "progress_pct": last_pct,
+        "ui_reopen_error": ui_reopen_error
+    }))
+}
+
 fn dispatch(
     jobs: &Jobs,
     bridge: &mut Option<Bridge>,
@@ -14,6 +528,65 @@ fn dispatch(
     args: &Value,
 ) -> Result<Value, String> {
     match method {
+        "hil_serial" => dispatch_compact_serial(args),
+        "hil_test" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            match action.as_str() {
+                "validate" => Ok(json!({"valid": true, "plan": config::load_plan(args)?})),
+                "run" => jobs.start(args),
+                "status" => jobs.status(args["run_id"].as_str().ok_or("run_id required")?),
+                "events" => jobs.events(
+                    args["run_id"].as_str().ok_or("run_id required")?,
+                    args["after"].as_u64().unwrap_or(0),
+                    args["limit"].as_u64().unwrap_or(200) as usize,
+                ),
+                "report" => jobs.report(args["run_id"].as_str().ok_or("run_id required")?),
+                "stop" => jobs.stop(args["run_id"].as_str().ok_or("run_id required")?),
+                _ => Err(format!("Unknown hil_test action: {action}")),
+            }
+        }
+        "hil_flash" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            match action.as_str() {
+                "ing_uart_flash" => dispatch_ing_uart_flash(args),
+                "inspect" => hil_runtime::image::dispatch("inspect_firmware_file", args),
+                "merge_bin" => hil_runtime::image::dispatch("merge_bin_files", args),
+                "merge_hex" => hil_runtime::image::dispatch("merge_hex_files", args),
+                _ => {
+                    let arb = acquire_swd_bridge_arbitration("hil_flash", args)?;
+                    if let SwdBridgeArb::Busy(busy) = arb {
+                        return Ok(busy);
+                    }
+                    let _guard = SwdBridgeLeaseGuard {
+                        paused: matches!(arb, SwdBridgeArb::Paused),
+                    };
+                    call_worker_bridge(bridge, "hil_flash", args.clone(), Duration::from_secs(300))
+                }
+            }
+        }
+        "hil_analyze" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let mut norm = args.as_object().cloned().unwrap_or_default();
+            if action == "rtos" && !norm.contains_key("elf_path") {
+                if let Some(p) = norm.get("file_path").or_else(|| norm.get("axf_path")).cloned() {
+                    norm.insert("elf_path".into(), p);
+                }
+            }
+            if matches!(action.as_str(), "symbols" | "functions") && !norm.contains_key("file_path") {
+                if let Some(p) = norm.get("elf_path").or_else(|| norm.get("axf_path")).cloned() {
+                    norm.insert("file_path".into(), p);
+                }
+            }
+            let norm_val = Value::Object(norm);
+            match action.as_str() {
+                "capabilities" => dispatch(jobs, bridge, "get_debug_capabilities", &norm_val),
+                "symbols" => hil_runtime::symbols::dispatch("parse_axf_symbols", &norm_val),
+                "functions" => hil_runtime::symbols::dispatch("parse_firmware_functions", &norm_val),
+                "rtos" => hil_runtime::symbols::dispatch("detect_rtos_kernel", &norm_val),
+                _ => call_worker_bridge(bridge, "hil_analyze", norm_val, Duration::from_secs(60)),
+            }
+        }
+        "ing_uart_flash" => dispatch_ing_uart_flash(args),
         "get_ui_state" => match hil_runtime::ui_bridge::call("get_ui_state", args)? {
             Some(value) => Ok(value),
             None => Ok(json!({
@@ -67,10 +640,8 @@ fn dispatch(
             json!({"schema_version":1,"hili":{"major":1,"max_payload":1024,"dictionary":1,"modes":["binary","text"]},"offline_analysis":["analyze_instrumentation","analyze_crash_bundle","analyze_power_capture"],"production_instruments":{"power_supply":[],"power_measurement":[]},"instrumentation_control":false,"uart_passive_observation":true,"hardware_verified":false,"limitations":["No power drivers installed","Target ports require board validation"]}),
         ),
         "capture_lcd_framebuffer" => {
-            if bridge.is_none() {
-                *bridge = Some(Bridge::start()?);
-            }
-            let raw = bridge.as_mut().unwrap().call(
+            let raw = call_worker_bridge(
+                bridge,
                 "read_framebuffer_raw",
                 args.clone(),
                 Duration::from_secs(30),
@@ -87,19 +658,48 @@ fn dispatch(
         ),
         "get_hiltest_report" => jobs.report(args["run_id"].as_str().ok_or("run_id required")?),
         "stop_hiltest" => jobs.stop(args["run_id"].as_str().ok_or("run_id required")?),
-        _ => {
-            if bridge.is_none() {
-                *bridge = Some(Bridge::start()?);
+        "hil_diagnose" => {
+            let arb = acquire_swd_bridge_arbitration("hil_diagnose", args)?;
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
             }
-            bridge.as_mut().unwrap().call(
-                method,
-                args.clone(),
-                Duration::from_secs(if method.contains("flash") || method.contains("dump") {
-                    300
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            // In standalone mode, inject native Rust serial tail so Python worker doesn't miss ports opened in serial_api::PORTS.
+            let mut forward = args.clone();
+            let native_serial_tail = if let Some(port) = args["port_name"].as_str() {
+                if matches!(hil_runtime::ui_bridge::call("get_ui_state", &json!({})), Ok(None)) {
+                    hil_runtime::serial_api::dispatch(
+                        "read_serial_data",
+                        &json!({"port_name": port, "clear_buffer": false, "timeout": 0.05}),
+                    )
+                    .ok()
                 } else {
-                    30
-                }),
-            )
+                    None
+                }
+            } else {
+                None
+            };
+            if native_serial_tail.is_some() {
+                if let Some(obj) = forward.as_object_mut() {
+                    obj.remove("port_name");
+                }
+            }
+            let mut res = call_worker_bridge(bridge, "hil_diagnose", forward, worker_timeout_for("hil_diagnose", args))?;
+            if let (Some(tail), Some(obj)) = (native_serial_tail, res.as_object_mut()) {
+                obj.insert("serial_tail".into(), tail);
+            }
+            Ok(res)
+        }
+        _ => {
+            let paused = match acquire_swd_bridge_arbitration(method, args)? {
+                SwdBridgeArb::Busy(busy) => return Ok(busy),
+                SwdBridgeArb::Paused => true,
+                SwdBridgeArb::NotPaused => false,
+            };
+            let _guard = SwdBridgeLeaseGuard { paused };
+            call_worker_bridge(bridge, method, args.clone(), worker_timeout_for(method, args))
         }
     }
 }
@@ -115,10 +715,18 @@ fn terminate_owned_process(pid: u32, start: u64) {
     #[cfg(windows)] {
         let mut command = std::process::Command::new("taskkill");
         command.args(["/F", "/T", "/PID", &pid.to_string()]);
+        hil_runtime::bridge::hide(&mut command);
         let _ = command.status();
     }
     #[cfg(not(windows))] {
         let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+        let wait_until = Instant::now() + Duration::from_millis(800);
+        while process_identity_alive(pid, start) && Instant::now() < wait_until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if process_identity_alive(pid, start) {
+            let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
     }
 }
 fn main() {
@@ -274,14 +882,53 @@ fn run() -> Result<(), String> {
             _ => 2,
         });
     }
+    let mut mcp_profile = std::env::var("AI_HIL_MCP_PROFILE")
+        .unwrap_or_else(|_| "compact".into())
+        .trim()
+        .to_ascii_lowercase();
+    for (idx, arg) in arguments.iter().enumerate() {
+        if let Some(val) = arg.strip_prefix("--mcp-profile=") {
+            mcp_profile = val.trim().to_ascii_lowercase();
+        } else if arg == "--mcp-profile" {
+            if let Some(val) = arguments.get(idx + 1) {
+                mcp_profile = val.trim().to_ascii_lowercase();
+            }
+        }
+    }
     let jobs = Jobs::new(report_root());
     let mut bridge = None;
     let stdin = std::io::stdin();
+    let mut stdin_lock = stdin.lock();
     let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.len() > 4 * 1024 * 1024 {
-            return Err("RPC request limit".into());
+    const MAX_RPC_LINE: usize = 4 * 1024 * 1024;
+    loop {
+        let mut raw_line = Vec::new();
+        let n = stdin_lock
+            .by_ref()
+            .take((MAX_RPC_LINE + 1) as u64)
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if raw_line.len() > MAX_RPC_LINE {
+            // Drain rest of oversized line so framing doesn't desync, then return JSON-RPC error instead of exiting.
+            if !raw_line.ends_with(b"\n") {
+                let mut sink = Vec::new();
+                let _ = stdin_lock.read_until(b'\n', &mut sink);
+            }
+            writeln!(
+                stdout,
+                "{}",
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"RPC request exceeds 4 MiB limit"}})
+            )
+            .map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw_line);
+        if line.trim().is_empty() {
+            continue;
         }
         let request: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
@@ -297,51 +944,226 @@ fn run() -> Result<(), String> {
         let id = request["id"].clone();
         let method = request["method"].as_str().unwrap_or("");
         let params = request.get("params").cloned().unwrap_or(json!({}));
-        let result = match method {
+        let result: Result<Value, String> = (|| match method {
             "initialize" => Ok(
-                json!({"protocolVersion":params["protocolVersion"].as_str().unwrap_or("2024-11-05"),"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"embedded-hil-debugger","version":env!("CARGO_PKG_VERSION")}}),
+                json!({
+                    "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2024-11-05"),
+                    "capabilities": {
+                        "tools": {"listChanged": false},
+                        "resources": {"subscribe": false, "listChanged": false},
+                        "prompts": {"listChanged": false}
+                    },
+                    "serverInfo": {"name": "embedded-hil-debugger", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": if mcp_profile == "full" {
+                        "AI-HIL Debugger Hardware MCP (full legacy profile): Use `get_ui_state` before serial operations and stop RTT/JScope before exclusive SWD operations."
+                    } else {
+                        MCP_AI_INSTRUCTIONS
+                    }
+                }),
             ),
             "ping" => Ok(json!({})),
+            "resources/list" => Ok(json!({
+                "resources": [
+                    {
+                        "uri": "hil://status",
+                        "name": "Live Hardware & Session Status",
+                        "description": "Live Desktop UI bridge state, control_mode (shared/ui_locked), and enumerated serial ports.",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "hil://capabilities",
+                        "name": "HIL Debugger Capabilities",
+                        "description": "Supported SWD, serial, flashing, SVD, and analysis capabilities.",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "hil://ui/state",
+                        "name": "Desktop UI & Hardware Bridge State",
+                        "description": "Live Desktop UI serial sessions, MCP control_mode (shared/ui_locked), and SWD backend state.",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "hil://serial/ports",
+                        "name": "Enumerated Serial Ports",
+                        "description": "Current serial ports with VID/PID/serial number and open state.",
+                        "mimeType": "application/json"
+                    }
+                ]
+            })),
+            "resources/read" => {
+                let uri = params["uri"].as_str().unwrap_or("");
+                match uri {
+                    "hil://status" => {
+                        let ui = dispatch(&jobs, &mut bridge, "get_ui_state", &json!({})).unwrap_or_else(|_| json!({}));
+                        let ports = dispatch(&jobs, &mut bridge, "list_serial_ports", &json!({})).unwrap_or_else(|_| json!([]));
+                        let payload = json!({
+                            "server": "embedded-hil-debugger",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "runtime": "hil-native",
+                            "ui_state": ui,
+                            "serial_ports": ports
+                        });
+                        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": payload.to_string()}]}))
+                    }
+                    "hil://capabilities" => {
+                        let val = dispatch(&jobs, &mut bridge, "get_debug_capabilities", &json!({}))?;
+                        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": val.to_string()}]}))
+                    }
+                    "hil://ui/state" => {
+                        let val = dispatch(&jobs, &mut bridge, "get_ui_state", &json!({}))?;
+                        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": val.to_string()}]}))
+                    }
+                    "hil://serial/ports" => {
+                        let val = dispatch(&jobs, &mut bridge, "list_serial_ports", &json!({}))?;
+                        let payload = if val.get("ports").map(|p| p.is_array()).unwrap_or(false) {
+                            val
+                        } else {
+                            json!({"ports": val})
+                        };
+                        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": payload.to_string()}]}))
+                    }
+                    _ => Err(format!("INVALID_PARAMS: Unknown MCP resource URI: {uri}")),
+                }
+            }
+            "prompts/list" => Ok(json!({
+                "prompts": [
+                    {
+                        "name": "triage_hardfault",
+                        "description": "Step-by-step Cortex-M HardFault diagnosis using hil_diagnose and ELF symbolization.",
+                        "arguments": [
+                            {"name": "axf_path", "description": "Optional path to .axf/.elf firmware", "required": false},
+                            {"name": "port_name", "description": "Optional serial port for recent log tail", "required": false}
+                        ]
+                    },
+                    {
+                        "name": "flash_and_verify",
+                        "description": "Inspect firmware image, flash target, verify Flash readback, and verify serial boot banner.",
+                        "arguments": [
+                            {"name": "file_path", "description": "Path to .bin/.hex/.elf firmware", "required": true},
+                            {"name": "port_name", "description": "Optional serial port to check boot log", "required": false}
+                        ]
+                    },
+                    {
+                        "name": "serial_command_test",
+                        "description": "Send a command over serial and assert expected response with hil_serial(action='send_and_expect').",
+                        "arguments": [
+                            {"name": "port_name", "description": "Serial port name", "required": true},
+                            {"name": "command", "description": "Command string to send", "required": true},
+                            {"name": "expect", "description": "Expected response substring", "required": true}
+                        ]
+                    }
+                ]
+            })),
+            "prompts/get" => {
+                let pname = params["name"].as_str().unwrap_or("");
+                let pargs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let prompt_text = match pname {
+                    "triage_hardfault" | "hardfault-triage" => {
+                        let axf = pargs["axf_path"]
+                            .as_str()
+                            .or_else(|| pargs["elf_path"].as_str())
+                            .unwrap_or("<path/to/firmware.axf>");
+                        let port = pargs["port_name"].as_str().unwrap_or("<optional COM port>");
+                        format!(
+                            "Diagnose the target MCU crash:\n\
+                             1. Call `hil_diagnose(axf_path='{axf}', port_name='{port}', allow_halt=true)`.\n\
+                             2. Inspect CFSR/HFSR/BFAR/MMFAR, stacked PC/LR, and symbolized frames.\n\
+                             3. If needed, call `hil_probe(action='backtrace', axf_path='{axf}')` or `batch_read_mem` around SP/BFAR."
+                        )
+                    }
+                    "flash_and_verify" | "flash-and-verify" => {
+                        let fp = pargs["file_path"].as_str().unwrap_or("<firmware.bin>");
+                        let port = pargs["port_name"].as_str().unwrap_or("<optional COM port>");
+                        format!(
+                            "Flash and verify `{fp}`:\n\
+                             1. Call `hil_flash(action='inspect', file_path='{fp}')`.\n\
+                             2. Call `hil_flash(action='flash_and_verify', file_path='{fp}', after_flash='reset')`.\n\
+                             3. Verify boot log on `{port}` via `hil_serial(action='send_and_expect')`."
+                        )
+                    }
+                    "serial_command_test" | "uart-bringup-check" => {
+                        let port = pargs["port_name"].as_str().unwrap_or("COM3");
+                        let cmd = pargs["command"].as_str().unwrap_or("AT+VER");
+                        let exp = pargs["expect"].as_str().unwrap_or("OK");
+                        format!(
+                            "Run an atomic serial command check on `{port}`:\n\
+                             Call `hil_serial(action='send_and_expect', port_name='{port}', data='{cmd}', append_crlf=true, expect='{exp}', timeout_ms=2000)`."
+                        )
+                    }
+                    _ => return Err(format!("INVALID_PARAMS: Unknown MCP prompt: {pname}")),
+                };
+                Ok(json!({
+                    "description": format!("Workflow prompt for {pname}"),
+                    "messages": [{"role": "user", "content": {"type": "text", "text": prompt_text}}]
+                }))
+            }
             "shutdown" | "exit" => Ok(json!("ok")),
             "tools/list" | "list_tools" => {
-                let here = std::env::current_exe().map_err(|e| e.to_string())?;
-                let here_dir = here.parent().unwrap();
-                let candidates = [
-                    here_dir.join("mcp-tools.json"),
-                    here_dir.join("../lib/ai-hil-debugger/mcp-tools.json"),
-                    here_dir.join("../share/ai-hil-debugger/mcp-tools.json"),
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .parent()
-                        .unwrap()
-                        .join("daemon/mcp-tools.json"),
-                ];
-                if let Some(path) = candidates.iter().find(|p| p.is_file()) {
-                    serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())
+                let filename = if mcp_profile == "full" {
+                    "mcp-tools.json"
                 } else {
-                    dispatch(&jobs, &mut bridge, method, &params)
+                    "mcp-tools-compact.json"
+                };
+                if let Ok(override_dir) = std::env::var("AI_HIL_MCP_CATALOG_DIR") {
+                    let p = PathBuf::from(override_dir).join(filename);
+                    if p.is_file() {
+                        return serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
+                            .map_err(|e| e.to_string());
+                    }
+                }
+                if mcp_profile == "full" {
+                    serde_json::from_str(EMBEDDED_FULL_TOOLS_JSON).map_err(|e| e.to_string())
+                } else {
+                    serde_json::from_str(EMBEDDED_COMPACT_TOOLS_JSON).map_err(|e| e.to_string())
                 }
             }
             "tools/call" | "call_tool" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).map(|v| v as usize);
                 Ok(match dispatch(&jobs, &mut bridge, name, &args) {
                     Ok(value) => {
                         let is_error = matches!(
                             value.get("status").and_then(|v| v.as_str()),
                             Some("error" | "resource_busy")
                         );
-                        json!({"content":[{"type":"text","text":value.to_string()}],"isError":is_error})
+                        let text = apply_native_token_budget(value, max_chars);
+                        json!({"content":[{"type":"text","text":text}],"isError":is_error})
                     }
-                    Err(error) => json!({"content":[{"type":"text","text":error}],"isError":true}),
+                    Err(error) => {
+                        let hint = if error.contains("occupied") || error.contains("busy") {
+                            "Check desktop UI control mode (MCP 共享) or stop active RTT/JScope streams."
+                        } else if error.contains("probe") || error.contains("No debug probe") {
+                            "Run `hil_probe(action='list')` to verify connected probes and explicit `probe_id`."
+                        } else if error.contains("Serial") || error.contains("port") {
+                            "Run `hil_serial(action='list')` or `hil_serial(action='ui_state')` to inspect active serial ports."
+                        } else {
+                            "Verify parameters and hardware connection before retrying."
+                        };
+                        let err_payload = serde_json::to_string(&json!({
+                            "status": "error",
+                            "tool": name,
+                            "error": error,
+                            "hint": hint
+                        }))
+                        .unwrap_or(error);
+                        json!({"content":[{"type":"text","text":err_payload}],"isError":true})
+                    }
                 })
             }
             _ => dispatch(&jobs, &mut bridge, method, &params),
-        };
+        })();
         let response = match result {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
             Err(message) => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":message}})
+                let (code, clean_msg) = if let Some(rest) = message.strip_prefix("INVALID_PARAMS: ") {
+                    (-32602, rest.to_string())
+                } else if message.contains("Unknown MCP tool") || message.contains("Method not found") {
+                    (-32601, message)
+                } else {
+                    (-32603, message)
+                };
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":clean_msg}})
             }
         };
         writeln!(stdout, "{response}").map_err(|e| e.to_string())?;

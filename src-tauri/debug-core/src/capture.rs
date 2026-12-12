@@ -133,7 +133,10 @@ impl Capture {
             if let Err(error) = result { *errors.lock().unwrap() = Some(error); }
             let error = errors.lock().unwrap().clone();
             let summary = serde_json::json!({"schema_version": 1, "complete": error.is_none(), "error": error});
-            if let Err(error) = fs::write(output.join("manifest.json"), summary.to_string()) { *errors.lock().unwrap() = Some(error.to_string()); }
+            let manifest_tmp = output.join(format!("manifest.json.tmp.{}", std::process::id()));
+            if let Err(error) = fs::write(&manifest_tmp, summary.to_string()).and_then(|_| fs::rename(&manifest_tmp, output.join("manifest.json"))) {
+                *errors.lock().unwrap() = Some(error.to_string());
+            }
         });
         self.recording = Some(Recording { sender, worker, directory });
         self.last_directory = self.recording.as_ref().map(|r|r.directory.clone());
@@ -163,7 +166,14 @@ pub fn read_recording(path: &Path, after: usize, limit: usize) -> Result<serde_j
     let paths = if path.is_dir() {
         let mut paths: Vec<_> = fs::read_dir(path).map_err(|e| e.to_string())?.filter_map(Result::ok).map(|e| e.path())
             .filter(|p| p.file_name().unwrap_or_default().to_string_lossy().starts_with("events-") && p.extension().map_or(false, |x| x == "jsonl")).collect();
-        paths.sort(); paths
+        paths.sort_by_key(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("events-"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        paths
     } else { vec![path.to_path_buf()] };
     if paths.is_empty() { return Err("No event files found".into()); }
     let mut events = Vec::new(); let mut count = 0usize; let mut warnings = Vec::new();

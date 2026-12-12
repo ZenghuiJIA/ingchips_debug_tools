@@ -64,17 +64,31 @@ impl EventBus {
 
     pub fn subscribe(&self, cb: impl Fn(&BackendEvent) + Send + Sync + 'static) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.subscribers.write().unwrap().push((id, Arc::new(cb)));
+        self.subscribers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::new(cb)));
         id
     }
 
     pub fn unsubscribe(&self, id: u64) {
-        self.subscribers.write().unwrap().retain(|(sub_id, _)| *sub_id != id);
+        self.subscribers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(sub_id, _)| *sub_id != id);
     }
 
     pub fn emit(&self, event: BackendEvent) {
-        let subs = self.subscribers.read().unwrap();
-        for (_, cb) in subs.iter() {
+        // Snapshot subscriber handles before invoking callbacks so re-entrant subscribe/unsubscribe
+        // never deadlocks on writer-preferring RwLocks (Windows SRWLock / glibc).
+        let snapshot: Vec<Subscriber> = self
+            .subscribers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, cb)| Arc::clone(cb))
+            .collect();
+        for cb in snapshot {
             cb(&event);
         }
     }

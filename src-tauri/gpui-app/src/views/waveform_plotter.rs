@@ -19,13 +19,25 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_POINTS: usize = 4000;
 const MAX_CHANNELS: usize = 24;
 const SAMPLE_RATE_HZ: f64 = 50.0;
+
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 const CHANNEL_COLORS: [u32; 8] = [
     0x10b981, 0x06b6d4, 0xf59e0b, 0xf43f5e, 0xa855f7, 0x3b82f6, 0xec4899, 0x84cc16,
+];
+
+/// High-contrast channel palette for light themes so bright yellow/lime remain legible.
+const CHANNEL_COLORS_LIGHT: [u32; 8] = [
+    0x047857, 0x0e7490, 0xb45309, 0xbe123c, 0x7e22ce, 0x1d4ed8, 0xbe185d, 0x4d7c0f,
 ];
 
 /// Configurable waveform UI refresh rate presets (20Hz .. Unlimited).
@@ -36,7 +48,7 @@ const REFRESH_PRESETS: [(&str, u64); 7] = [
     ("60Hz", 16),
     ("120Hz", 8),
     ("240Hz", 4),
-    ("无限制", 1),
+    ("极速(250Hz)", 4),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +86,29 @@ pub fn find_trigger_window_start(
     mode: TriggerMode,
     level: f64,
 ) -> Option<usize> {
+    find_trigger_window_start_scaled(values, 1.0, visible_pts, mode, level)
+}
+
+/// Trigger edge finder honoring channel `y_scale` consistently with rendered traces.
+pub fn find_trigger_window_start_scaled(
+    values: &VecDeque<f64>,
+    y_scale: f64,
+    visible_pts: usize,
+    mode: TriggerMode,
+    level: f64,
+) -> Option<usize> {
+    find_trigger_window_start_transformed(values, y_scale, 0.0, visible_pts, mode, level)
+}
+
+/// Trigger edge finder honoring both channel `y_scale` and `y_offset` (`v * y_scale + y_offset`).
+pub fn find_trigger_window_start_transformed(
+    values: &VecDeque<f64>,
+    y_scale: f64,
+    y_offset: f64,
+    visible_pts: usize,
+    mode: TriggerMode,
+    level: f64,
+) -> Option<usize> {
     if mode == TriggerMode::Off || values.len() < 4 || visible_pts < 4 {
         return None;
     }
@@ -88,8 +123,8 @@ pub fn find_trigger_window_start(
         return None;
     }
     for i in (scan_start..scan_end).rev() {
-        let prev = values[i - 1];
-        let curr = values[i];
+        let prev = values[i - 1] * y_scale + y_offset;
+        let curr = values[i] * y_scale + y_offset;
         let crossed = match mode {
             TriggerMode::Rising | TriggerMode::SingleRising => prev < level && curr >= level,
             TriggerMode::Falling => prev > level && curr <= level,
@@ -127,37 +162,70 @@ pub fn compute_cursor_delta(
     Some((ia, ib, dt_ms, freq_hz, dy))
 }
 
-/// Peak-preserving Min-Max decimation so high-rate streams (up to 4000 pts @ 240Hz/Unlimited)
-/// never stall GPU path tessellation while preserving every transient spike.
-pub fn decimate_minmax(values: &[f64], max_buckets: usize) -> Vec<f64> {
-    if values.len() <= max_buckets * 2 {
-        return values.to_vec();
+/// Peak-preserving Min-Max decimation returning chronological `(normalized_x, value)` pairs
+/// so flat segments never warp the horizontal time axis and cursors align accurately.
+pub fn decimate_minmax_indexed(values: &[f64], max_buckets: usize) -> Vec<(f32, f64)> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
     }
-    let mut out = Vec::with_capacity(max_buckets * 2);
-    let step = values.len() as f64 / max_buckets as f64;
-    for b in 0..max_buckets {
+    let denom = (n - 1).max(1) as f32;
+    if n <= max_buckets.max(1) * 2 {
+        return values
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (i as f32 / denom, v))
+            .collect();
+    }
+    let buckets = max_buckets.max(1);
+    let mut out = Vec::with_capacity(buckets * 2);
+    let step = n as f64 / buckets as f64;
+    for b in 0..buckets {
         let start = (b as f64 * step) as usize;
         let end = (((b + 1) as f64 * step) as usize)
-            .min(values.len())
+            .min(n)
             .max(start + 1);
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        for &v in &values[start..end] {
+        let mut lo_idx = start;
+        let mut hi_idx = start;
+        for (offset, &v) in values[start..end].iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let idx = start + offset;
             if v < lo {
                 lo = v;
+                lo_idx = idx;
             }
             if v > hi {
                 hi = v;
+                hi_idx = idx;
             }
         }
         if lo.is_finite() && hi.is_finite() {
-            out.push(lo);
-            if (hi - lo).abs() > 1e-12 {
-                out.push(hi);
+            if lo_idx == hi_idx {
+                out.push((lo_idx as f32 / denom, lo));
+            } else if lo_idx < hi_idx {
+                out.push((lo_idx as f32 / denom, lo));
+                out.push((hi_idx as f32 / denom, hi));
+            } else {
+                out.push((hi_idx as f32 / denom, hi));
+                out.push((lo_idx as f32 / denom, lo));
             }
         }
     }
     out
+}
+
+/// Legacy flat Min-Max decimation retained for callers expecting plain `Vec<f64>`.
+#[allow(dead_code)]
+pub fn decimate_minmax(values: &[f64], max_buckets: usize) -> Vec<f64> {
+    decimate_minmax_indexed(values, max_buckets)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -166,32 +234,92 @@ pub struct ChannelSeries {
     pub color: Hsla,
     pub visible: bool,
     pub y_scale: f64,
+    pub y_offset: f64,
+    pub is_simulated: bool,
     pub values: VecDeque<f64>,
+    pub timestamps_ms: VecDeque<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct ChannelSummary {
+    name: String,
+    color: Hsla,
+    visible: bool,
+    y_scale: f64,
+    y_offset: f64,
+    is_simulated: bool,
+    min: f64,
+    max: f64,
+    last: f64,
 }
 
 impl ChannelSeries {
+    #[cfg(test)]
     fn new(name: impl Into<String>, color_hex: u32) -> Self {
+        Self::new_with_sim(name, color_hex, false)
+    }
+
+    fn new_with_sim(name: impl Into<String>, color_hex: u32, is_simulated: bool) -> Self {
         Self {
             name: name.into(),
             color: rgb(color_hex).into(),
             visible: true,
             y_scale: 1.0,
+            y_offset: 0.0,
+            is_simulated,
             values: VecDeque::with_capacity(MAX_POINTS),
+            timestamps_ms: VecDeque::with_capacity(MAX_POINTS),
         }
     }
 
-    fn push(&mut self, v: f64) {
+    fn push_with_ts(&mut self, v: f64, ts_ms: u64) {
         if self.values.len() >= MAX_POINTS {
             self.values.pop_front();
+            self.timestamps_ms.pop_front();
         }
         self.values.push_back(v);
+        self.timestamps_ms.push_back(ts_ms);
+    }
+
+    /// Estimate actual sample rate (Hz) from recent timestamps; returns `(fs_hz, is_measured)`.
+    pub fn measured_sample_rate_hz(&self) -> (f64, bool) {
+        if self.is_simulated || self.timestamps_ms.len() < 4 {
+            return (SAMPLE_RATE_HZ, false);
+        }
+        let n = self.timestamps_ms.len();
+        let lookback = n.min(64);
+        let first_ts = self.timestamps_ms[n - lookback];
+        let last_ts = self.timestamps_ms[n - 1];
+        if last_ts > first_ts {
+            let dt_ms = (last_ts - first_ts) as f64;
+            let hz = (((lookback - 1) as f64) * 1000.0 / dt_ms).clamp(0.5, 200_000.0);
+            (hz, true)
+        } else {
+            (SAMPLE_RATE_HZ, false)
+        }
+    }
+
+    fn summary(&self) -> ChannelSummary {
+        let (min, max) = self.min_max();
+        let last = self.values.back().copied().unwrap_or(0.0) * self.y_scale + self.y_offset;
+        ChannelSummary {
+            name: self.name.clone(),
+            color: self.color,
+            visible: self.visible,
+            y_scale: self.y_scale,
+            y_offset: self.y_offset,
+            is_simulated: self.is_simulated,
+            min,
+            max,
+            last,
+        }
     }
 
     fn min_max(&self) -> (f64, f64) {
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         for &v in &self.values {
-            let sv = v * self.y_scale;
+            let sv = v * self.y_scale + self.y_offset;
             if sv < min {
                 min = sv;
             }
@@ -230,11 +358,18 @@ pub struct WaveformPlotterView {
     data_dirty: Arc<AtomicBool>,
     paused: bool,
     sim_running: bool,
+    sim_gen: u64,
+    is_visible: Arc<AtomicBool>,
     sim_tick: u64,
     auto_scale: bool,
     show_fft_spectrum: bool,
+    fft_db_scale: bool,
+    fft_hover_nx: Option<f32>,
+    last_fft_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    show_xy_mode: bool,
     stacked_mode: bool,
     show_quick_pad: bool,
+    quick_pad_port: Option<String>,
     protocol_idx: usize,
     selected_dsp_ch: usize,
     window_points_idx: usize,
@@ -266,22 +401,29 @@ pub struct WaveformPlotterView {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for WaveformPlotterView {
+    fn drop(&mut self) {
+        self.backend.events.unsubscribe(self._sub_id);
+    }
+}
+
 impl WaveformPlotterView {
     pub fn new(backend: DesktopBackend, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let channels = Arc::new(Mutex::new(vec![
-            ChannelSeries::new("CH1_Sin", CHANNEL_COLORS[0]),
-            ChannelSeries::new("CH2_Cos", CHANNEL_COLORS[1]),
-            ChannelSeries::new("CH3_Tri", CHANNEL_COLORS[2]),
+            ChannelSeries::new_with_sim("[SIM] CH1_Sin", CHANNEL_COLORS[0], true),
+            ChannelSeries::new_with_sim("[SIM] CH2_Cos", CHANNEL_COLORS[1], true),
+            ChannelSeries::new_with_sim("[SIM] CH3_Tri", CHANNEL_COLORS[2], true),
         ]));
 
         {
             let mut chs = channels.lock().unwrap();
             for i in 0..180 {
                 let t = i as f64 / SAMPLE_RATE_HZ;
-                chs[0].push((2.0 * PI * 2.0 * t).sin() * 10.0);
-                chs[1].push((2.0 * PI * 2.0 * t).cos() * 8.0);
+                let ts = (i as u64) * 20;
+                chs[0].push_with_ts((2.0 * PI * 2.0 * t).sin() * 10.0, ts);
+                chs[1].push_with_ts((2.0 * PI * 2.0 * t).cos() * 8.0, ts);
                 let tri = (2.0 / PI) * ((2.0 * PI * 1.0 * t).sin()).asin() * 6.0;
-                chs[2].push(tri);
+                chs[2].push_with_ts(tri, ts);
             }
         }
 
@@ -291,13 +433,27 @@ impl WaveformPlotterView {
         let sub_id = backend.events.subscribe(move |ev| {
             if let BackendEvent::WaveformPoints(wp) = ev {
                 let mut chs = ch_ref.lock().unwrap();
+                let incoming_is_sim = wp.port.eq_ignore_ascii_case("SIM")
+                    || wp.points.iter().all(|p| p.channel.starts_with("[SIM]"));
+                // Never mix real hardware samples into startup demo channels
+                if !incoming_is_sim && !chs.is_empty() && chs.iter().all(|c| c.is_simulated) {
+                    chs.clear();
+                }
                 for pt in &wp.points {
+                    if !pt.value.is_finite() {
+                        continue;
+                    }
+                    let ts = if pt.timestamp_ms > 0 {
+                        pt.timestamp_ms
+                    } else {
+                        now_ms_u64()
+                    };
                     if let Some(existing) = chs.iter_mut().find(|c| c.name == pt.channel) {
-                        existing.push(pt.value);
+                        existing.push_with_ts(pt.value, ts);
                     } else if chs.len() < MAX_CHANNELS {
                         let color = CHANNEL_COLORS[chs.len() % CHANNEL_COLORS.len()];
-                        let mut c = ChannelSeries::new(pt.channel.clone(), color);
-                        c.push(pt.value);
+                        let mut c = ChannelSeries::new_with_sim(pt.channel.clone(), color, incoming_is_sim);
+                        c.push_with_ts(pt.value, ts);
                         chs.push(c);
                     }
                 }
@@ -361,6 +517,12 @@ impl WaveformPlotterView {
                     "Custom Binary" => 3,
                     _ => 0,
                 };
+                this.backend
+                    .serial
+                    .set_telemetry_mode(hil_desktop_core::TelemetryParserMode::from_u8(
+                        this.protocol_idx as u8,
+                    ));
+                this.backend.notify_info(format!("波形协议解析已切换为: {}", chosen));
                 cx.notify();
             }
         });
@@ -376,14 +538,23 @@ impl WaveformPlotterView {
         });
 
         // Configurable refresh-rate wake-up loop (20Hz .. Unlimited)
+        let is_visible = Arc::new(AtomicBool::new(false));
+        let vis_ref = Arc::clone(&is_visible);
         cx.spawn(async move |this, cx| {
             loop {
                 let idx = (rate_ref.load(Ordering::Relaxed) as usize) % REFRESH_PRESETS.len();
-                let ms = REFRESH_PRESETS[idx].1;
+                let ms = if vis_ref.load(Ordering::Relaxed) {
+                    REFRESH_PRESETS[idx].1
+                } else {
+                    250
+                };
                 cx.background_executor().timer(Duration::from_millis(ms)).await;
                 let keep = this
                     .update(cx, |view, cx| {
-                        if !view.paused && view.data_dirty.swap(false, Ordering::AcqRel) {
+                        if !view.paused
+                            && view.is_visible.load(Ordering::Relaxed)
+                            && view.data_dirty.swap(false, Ordering::AcqRel)
+                        {
                             view.check_single_shot_trigger();
                             cx.notify();
                         }
@@ -404,11 +575,18 @@ impl WaveformPlotterView {
             data_dirty,
             paused: false,
             sim_running: false,
+            sim_gen: 0,
+            is_visible,
             sim_tick: 180,
             auto_scale: true,
             show_fft_spectrum: false,
+            fft_db_scale: false,
+            fft_hover_nx: None,
+            last_fft_bounds: Arc::new(Mutex::new(None)),
+            show_xy_mode: false,
             stacked_mode: false,
             show_quick_pad: false,
+            quick_pad_port: None,
             protocol_idx: 0,
             selected_dsp_ch: 0,
             window_points_idx: 1, // 300 pts
@@ -444,6 +622,10 @@ impl WaveformPlotterView {
         self.locale = locale;
     }
 
+    pub fn set_visible(&mut self, visible: bool) {
+        self.is_visible.store(visible, Ordering::Release);
+    }
+
     pub fn channel_count(&self) -> usize {
         self.channels.lock().unwrap().len()
     }
@@ -463,10 +645,18 @@ impl WaveformPlotterView {
         if let Some(ch) = chs.get(self.selected_dsp_ch).or_else(|| chs.first()) {
             let n = ch.values.len();
             if n >= 2 {
-                let prev = ch.values[n - 2] * ch.y_scale;
-                let curr = ch.values[n - 1] * ch.y_scale;
+                let prev = ch.values[n - 2] * ch.y_scale + ch.y_offset;
+                let curr = ch.values[n - 1] * ch.y_scale + ch.y_offset;
                 if prev < self.trigger_level && curr >= self.trigger_level
-                    && find_trigger_window_start(&ch.values, vis_pts, TriggerMode::SingleRising, self.trigger_level).is_some()
+                    && find_trigger_window_start_transformed(
+                        &ch.values,
+                        ch.y_scale,
+                        ch.y_offset,
+                        vis_pts,
+                        TriggerMode::SingleRising,
+                        self.trigger_level,
+                    )
+                    .is_some()
                 {
                     self.trigger_armed = false;
                     self.paused = true;
@@ -495,12 +685,19 @@ impl WaveformPlotterView {
         }
         self.sim_tick += 1;
         let t = self.sim_tick as f64 / SAMPLE_RATE_HZ;
+        let ts = self.sim_tick * 20;
         let mut chs = self.channels.lock().unwrap();
+        if !chs.iter().any(|c| c.is_simulated) {
+            chs.clear();
+            chs.push(ChannelSeries::new_with_sim("[SIM] CH1_Sin", CHANNEL_COLORS[0], true));
+            chs.push(ChannelSeries::new_with_sim("[SIM] CH2_Cos", CHANNEL_COLORS[1], true));
+            chs.push(ChannelSeries::new_with_sim("[SIM] CH3_Tri", CHANNEL_COLORS[2], true));
+        }
         if chs.len() >= 3 {
-            chs[0].push((2.0 * PI * 2.0 * t).sin() * 10.0);
-            chs[1].push((2.0 * PI * 2.0 * t).cos() * 8.0);
+            chs[0].push_with_ts((2.0 * PI * 2.0 * t).sin() * 10.0, ts);
+            chs[1].push_with_ts((2.0 * PI * 2.0 * t).cos() * 8.0, ts);
             let tri = (2.0 / PI) * ((2.0 * PI * 1.0 * t).sin()).asin() * 6.0;
-            chs[2].push(tri);
+            chs[2].push_with_ts(tri, ts);
         }
         drop(chs);
         self.check_single_shot_trigger();
@@ -508,17 +705,21 @@ impl WaveformPlotterView {
 
     fn toggle_simulation(&mut self, cx: &mut Context<Self>) {
         self.sim_running = !self.sim_running;
+        self.sim_gen = self.sim_gen.wrapping_add(1);
+        let my_gen = self.sim_gen;
         if self.sim_running {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(20)).await;
                     let keep_going = this
                         .update(cx, |view, cx| {
-                            if !view.sim_running {
+                            if !view.sim_running || view.sim_gen != my_gen {
                                 return false;
                             }
                             view.step_simulation();
-                            cx.notify();
+                            if view.is_visible.load(Ordering::Relaxed) {
+                                cx.notify();
+                            }
                             true
                         })
                         .unwrap_or(false);
@@ -633,6 +834,9 @@ impl WaveformPlotterView {
     fn render_toolbar(
         &self,
         primary_name: &str,
+        eff_fs_hz: f64,
+        fs_measured: bool,
+        has_sim_only: bool,
         card_bg: Hsla,
         border: Hsla,
         cx: &mut Context<Self>,
@@ -706,9 +910,25 @@ impl WaveformPlotterView {
                                     .label(if self.show_fft_spectrum { "FFT 频谱" } else { "时域波形" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_fft_spectrum = !this.show_fft_spectrum;
+                                        if this.show_fft_spectrum {
+                                            this.show_xy_mode = false;
+                                        }
                                         cx.notify();
                                     }));
                                 if self.show_fft_spectrum { b.primary() } else { b }
+                            })
+                            .child({
+                                let b = Button::new("wave-xy-mode")
+                                    .small()
+                                    .label("XY 相位图")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_xy_mode = !this.show_xy_mode;
+                                        if this.show_xy_mode {
+                                            this.show_fft_spectrum = false;
+                                        }
+                                        cx.notify();
+                                    }));
+                                if self.show_xy_mode { b.primary() } else { b }
                             })
                             .child(
                                 Button::new("wave-export-csv")
@@ -718,18 +938,22 @@ impl WaveformPlotterView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let chs = this.channels.lock().unwrap().clone();
                                         let max_len = chs.iter().map(|c| c.values.len()).max().unwrap_or(0);
-                                        let mut csv = String::from("index");
+                                        let mut csv = String::from("index,timestamp_ms");
                                         for c in &chs {
                                             csv.push(',');
                                             csv.push_str(&c.name);
                                         }
                                         csv.push('\n');
                                         for i in 0..max_len {
-                                            csv.push_str(&i.to_string());
+                                            let ts = chs
+                                                .iter()
+                                                .find_map(|c| c.timestamps_ms.get(i).copied())
+                                                .unwrap_or(0);
+                                            csv.push_str(&format!("{},{}", i, ts));
                                             for c in &chs {
                                                 csv.push(',');
-                                                if let Some(v) = c.values.get(i) {
-                                                    csv.push_str(&format!("{:.6}", v));
+                                                if let Some(&v) = c.values.get(i) {
+                                                    csv.push_str(&format!("{:.6}", v * c.y_scale + c.y_offset));
                                                 }
                                             }
                                             csv.push('\n');
@@ -763,13 +987,20 @@ impl WaveformPlotterView {
                                     .label("JSON")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let chs = this.channels.lock().unwrap().clone();
+                                        let (fs_hz, fs_meas) = chs
+                                            .get(this.selected_dsp_ch)
+                                            .or_else(|| chs.first())
+                                            .map(|c| c.measured_sample_rate_hz())
+                                            .unwrap_or((SAMPLE_RATE_HZ, false));
                                         let payload = serde_json::json!({
-                                            "sample_rate_hz": SAMPLE_RATE_HZ,
+                                            "sample_rate_hz": fs_hz,
+                                            "sample_rate_measured": fs_meas,
                                             "channels": chs.iter().map(|c| {
                                                 let vals: Vec<f64> = c.values.iter().copied().collect();
                                                 let stats = measure_waveform(&vals);
                                                 serde_json::json!({
                                                     "name": c.name,
+                                                    "simulated": c.is_simulated,
                                                     "count": vals.len(),
                                                     "vpp": stats.as_ref().map(|s| s.max - s.min),
                                                     "rms": stats.as_ref().map(|s| s.rms),
@@ -808,12 +1039,12 @@ impl WaveformPlotterView {
                                     .label("FFT")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let chs = this.channels.lock().unwrap().clone();
-                                        let target_vals: Vec<f64> = chs
+                                        let (target_vals, fs_hz): (Vec<f64>, f64) = chs
                                             .get(this.selected_dsp_ch)
                                             .or_else(|| chs.first())
-                                            .map(|c| c.values.iter().copied().collect())
-                                            .unwrap_or_default();
-                                        let Some(fft) = compute_fft(&target_vals, SAMPLE_RATE_HZ) else {
+                                            .map(|c| (c.values.iter().copied().collect(), c.measured_sample_rate_hz().0))
+                                            .unwrap_or((Vec::new(), SAMPLE_RATE_HZ));
+                                        let Some(fft) = compute_fft(&target_vals, fs_hz) else {
                                             this.backend.notify_warn("采样点不足，暂无 FFT 频谱可导出");
                                             return;
                                         };
@@ -862,10 +1093,15 @@ impl WaveformPlotterView {
                                         }
                                         if let Some(c) = chs.get(this.selected_dsp_ch).or_else(|| chs.first()) {
                                             let vals: Vec<f64> = c.values.iter().copied().collect();
-                                            if let Some(f) = compute_fft(&vals, SAMPLE_RATE_HZ) {
+                                            let (fs_hz, fs_meas) = c.measured_sample_rate_hz();
+                                            if let Some(f) = compute_fft(&vals, fs_hz) {
                                                 md.push_str(&format!(
-                                                    "\nFFT Peak ({}): {:.2} Hz (Mag {:.3})\n",
-                                                    c.name, f.peak_frequency_hz, f.peak_magnitude
+                                                    "\nFFT Peak ({} @ {:.1} Hz {}): {:.2} Hz (Mag {:.3})\n",
+                                                    c.name,
+                                                    fs_hz,
+                                                    if fs_meas { "measured" } else { "sim/default" },
+                                                    f.peak_frequency_hz,
+                                                    f.peak_magnitude
                                                 ));
                                             }
                                         }
@@ -881,13 +1117,30 @@ impl WaveformPlotterView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         for ch in this.channels.lock().unwrap().iter_mut() {
                                             ch.values.clear();
+                                            ch.timestamps_ms.clear();
                                         }
                                         this.pan_offset_pts = 0;
+                                        this.last_dsp_eval = None;
+                                        this.cached_fft_bins.clear();
+                                        this.cached_kpi = ("--".into(), "--".into(), "--".into(), "--".into());
                                         cx.notify();
                                     })),
                             ),
                     )
-                    .child(Tag::secondary().small().child(format!("DSP: {}", primary_name))),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .when(self.sim_running || has_sim_only, |this| {
+                                this.child(Tag::warning().small().child("SIM 仿真数据"))
+                            })
+                            .child(Tag::info().small().child(format!(
+                                "Fs: {:.1} Hz ({})",
+                                eff_fs_hz,
+                                if fs_measured { "实测" } else { "仿真/默认" }
+                            )))
+                            .child(Tag::secondary().small().child(format!("DSP: {}", primary_name))),
+                    ),
             )
             // Row 2: Oscilloscope Interactive Controls (Trigger, Cursors, Zoom, VOFA+ Quick Pad)
             .child(
@@ -912,20 +1165,42 @@ impl WaveformPlotterView {
                                     Button::new("trig-lvl-down")
                                         .xsmall()
                                         .ghost()
-                                        .label("-1")
+                                        .label("-步进")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_level -= 1.0;
+                                            let step = this.channels.lock().unwrap().get(this.selected_dsp_ch)
+                                                .map(|c| {
+                                                    let (mn, mx) = c.min_max();
+                                                    ((mx - mn) * 0.05).max(0.01)
+                                                })
+                                                .unwrap_or(1.0);
+                                            this.trigger_level -= step;
                                             cx.notify();
                                         })),
                                 )
-                                .child(Tag::warning().xsmall().child(format!("电平 {:+.1}", self.trigger_level)))
+                                .child(Tag::warning().xsmall().child(format!("电平 {:+.2}", self.trigger_level)))
                                 .child(
                                     Button::new("trig-lvl-up")
                                         .xsmall()
                                         .ghost()
-                                        .label("+1")
+                                        .label("+步进")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_level += 1.0;
+                                            let step = this.channels.lock().unwrap().get(this.selected_dsp_ch)
+                                                .map(|c| {
+                                                    let (mn, mx) = c.min_max();
+                                                    ((mx - mn) * 0.05).max(0.01)
+                                                })
+                                                .unwrap_or(1.0);
+                                            this.trigger_level += step;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("trig-lvl-zero")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("归零")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_level = 0.0;
                                             cx.notify();
                                         })),
                                 )
@@ -982,8 +1257,23 @@ impl WaveformPlotterView {
 
     #[inline(never)]
     fn render_quick_control_bar(&self, card_bg: Hsla, border: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_ports = self.backend.serial.active_ports();
-        let target_port = active_ports.first().map(|(p, _)| p.clone());
+        let active_ports: Vec<String> = self
+            .backend
+            .serial
+            .active_ports()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        let resolved_port: Option<String> = match &self.quick_pad_port {
+            Some(p) if active_ports.iter().any(|ap| ap.eq_ignore_ascii_case(p)) => Some(p.clone()),
+            _ if active_ports.len() == 1 => Some(active_ports[0].clone()),
+            _ => None,
+        };
+        let port_btn_label = match &resolved_port {
+            Some(p) => format!("VOFA+ 联动串口: {}", p),
+            None if active_ports.len() > 1 => format!("请选择目标串口 ({} 个已开)", active_ports.len()),
+            None => "未连接串口 (请先打开串口或 VCOM0)".into(),
+        };
         h_flex()
             .w_full()
             .px_3()
@@ -995,22 +1285,49 @@ impl WaveformPlotterView {
             .border_t_1()
             .border_color(border)
             .child(
-                Tag::info()
+                Button::new("wave-qpad-port")
                     .xsmall()
-                    .child(match &target_port {
-                        Some(p) => format!("VOFA+ 联动串口: {}", p),
-                        None => "未连接串口 (请先打开串口或 VCOM0)".into(),
-                    }),
+                    .ghost()
+                    .label(port_btn_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let ports: Vec<String> = this
+                            .backend
+                            .serial
+                            .active_ports()
+                            .into_iter()
+                            .map(|(p, _)| p)
+                            .collect();
+                        if ports.is_empty() {
+                            this.quick_pad_port = None;
+                        } else {
+                            this.quick_pad_port = match &this.quick_pad_port {
+                                None => Some(ports[0].clone()),
+                                Some(cur) => {
+                                    let pos = ports.iter().position(|p| p == cur);
+                                    match pos {
+                                        Some(i) if i + 1 < ports.len() => Some(ports[i + 1].clone()),
+                                        _ => Some(ports[0].clone()),
+                                    }
+                                }
+                            };
+                        }
+                        cx.notify();
+                    })),
             )
             .children(QUICK_PAD_ACTIONS.iter().enumerate().map(|(idx, act)| {
-                let port_opt = target_port.clone();
+                let port_opt = resolved_port.clone();
+                let multi_open = active_ports.len() > 1;
                 let cmd = act.cmd;
                 Button::new(("wave-qpad", idx))
                     .xsmall()
                     .label(act.label)
                     .on_click(cx.listener(move |this, _, _, _cx| {
                         let Some(port) = port_opt.as_deref() else {
-                            this.backend.notify_warn("请先在串口终端打开物理串口或 VCOM0");
+                            if multi_open {
+                                this.backend.notify_warn("当前打开了多个串口，请先点击左侧按钮显式选择 VOFA+ 目标串口");
+                            } else {
+                                this.backend.notify_warn("请先在串口终端打开物理串口或 VCOM0");
+                            }
                             return;
                         };
                         match this.backend.serial.send(port, cmd.as_bytes()) {
@@ -1024,7 +1341,7 @@ impl WaveformPlotterView {
     #[inline(never)]
     fn render_channel_sidebar(
         &self,
-        snapshot: &[ChannelSeries],
+        summaries: &[ChannelSummary],
         card_bg: Hsla,
         border: Hsla,
         muted_fg: Hsla,
@@ -1041,9 +1358,9 @@ impl WaveformPlotterView {
                 v_flex()
                     .gap_2()
                     .child(div().text_xs().font_bold().text_color(muted_fg).child("信号通道 (点击选 DSP · 眼睛显隐)"))
-                    .children(snapshot.iter().enumerate().map(|(idx, ch)| {
-                        let (min, max) = ch.min_max();
-                        let last = ch.values.back().copied().unwrap_or(0.0) * ch.y_scale;
+                    .children(summaries.iter().enumerate().map(|(idx, ch)| {
+                        let (min, max) = (ch.min, ch.max);
+                        let last = ch.last;
                         let is_dsp = idx == self.selected_dsp_ch;
                         v_flex()
                             .id(("ch-card", idx))
@@ -1080,6 +1397,7 @@ impl WaveformPlotterView {
                                             .items_center()
                                             .child(div().w(px(8.)).h(px(8.)).flex_shrink_0().rounded_full().bg(ch.color))
                                             .child(div().truncate().text_xs().font_semibold().child(ch.name.clone()))
+                                            .when(ch.is_simulated, |this| this.child(Tag::warning().xsmall().child("SIM")))
                                             .when(is_dsp, |this| this.child(Tag::info().xsmall().child("DSP"))),
                                     )
                                     .child(
@@ -1088,6 +1406,7 @@ impl WaveformPlotterView {
                                             .ghost()
                                             .icon(if ch.visible { IconName::Eye } else { IconName::EyeOff })
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
                                                 if let Some(c) = this.channels.lock().unwrap().get_mut(idx) {
                                                     c.visible = !c.visible;
                                                 }
@@ -1116,9 +1435,26 @@ impl WaveformPlotterView {
                                                     .ghost()
                                                     .label("÷2")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
                                                         if let Some(c) = this.channels.lock().unwrap().get_mut(idx) {
                                                             c.y_scale = (c.y_scale * 0.5).max(0.001);
                                                         }
+                                                        this.last_dsp_eval = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("ch-s1x", idx))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("1×")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(c) = this.channels.lock().unwrap().get_mut(idx) {
+                                                            c.y_scale = 1.0;
+                                                            c.y_offset = 0.0;
+                                                        }
+                                                        this.last_dsp_eval = None;
                                                         cx.notify();
                                                     })),
                                             )
@@ -1128,9 +1464,41 @@ impl WaveformPlotterView {
                                                     .ghost()
                                                     .label("×2")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
                                                         if let Some(c) = this.channels.lock().unwrap().get_mut(idx) {
                                                             c.y_scale = (c.y_scale * 2.0).min(1000.0);
                                                         }
+                                                        this.last_dsp_eval = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("ch-off-dn", idx))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("-Y")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(c) = this.channels.lock().unwrap().get_mut(idx) {
+                                                            let (mn, mx) = c.min_max();
+                                                            c.y_offset -= ((mx - mn) * 0.1).max(0.5);
+                                                        }
+                                                        this.last_dsp_eval = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("ch-off-up", idx))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("+Y")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(c) = this.channels.lock().unwrap().get_mut(idx) {
+                                                            let (mn, mx) = c.min_max();
+                                                            c.y_offset += ((mx - mn) * 0.1).max(0.5);
+                                                        }
+                                                        this.last_dsp_eval = None;
                                                         cx.notify();
                                                     })),
                                             ),
@@ -1143,11 +1511,16 @@ impl WaveformPlotterView {
                                     .text_color(muted_fg)
                                     .truncate()
                                     .child(format!(
-                                        "Min {:+.1} ~ Max {:+.1}{}",
+                                        "Min {:+.1} ~ Max {:+.1}{}{}",
                                         min,
                                         max,
                                         if (ch.y_scale - 1.0).abs() > 1e-4 {
                                             format!(" (×{:.2})", ch.y_scale)
+                                        } else {
+                                            String::new()
+                                        },
+                                        if ch.y_offset.abs() > 1e-4 {
+                                            format!(" ({:+.1})", ch.y_offset)
                                         } else {
                                             String::new()
                                         }
@@ -1161,60 +1534,130 @@ impl WaveformPlotterView {
 impl Render for WaveformPlotterView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
         let bg = theme.background;
         let card_bg = theme.secondary;
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
 
-        let snapshot: Vec<ChannelSeries> = self.channels.lock().unwrap().clone();
         let vis_pts = self.effective_visible_pts();
 
-        let primary_ch = snapshot
-            .get(self.selected_dsp_ch)
-            .filter(|c| !c.values.is_empty())
-            .or_else(|| snapshot.iter().find(|c| c.visible && !c.values.is_empty()));
-        let primary_name = primary_ch.map(|c| c.name.as_str()).unwrap_or("--");
-
-        // Trigger window start anchor (if enabled and not manually panned)
-        let trig_start = if self.pan_offset_pts == 0 {
-            primary_ch.and_then(|c| {
-                find_trigger_window_start(&c.values, vis_pts, self.trigger_mode, self.trigger_level)
-            })
-        } else {
-            None
-        };
-
-        // Slice helper honoring zoom + pan + trigger anchor
-        let slice_for = |ch: &ChannelSeries| -> Vec<f64> {
-            let total = ch.values.len();
-            if total == 0 {
-                return Vec::new();
-            }
-            let start = if let Some(ts) = trig_start {
-                ts.min(total.saturating_sub(vis_pts))
-            } else {
-                let end = total.saturating_sub(self.pan_offset_pts);
-                end.saturating_sub(vis_pts)
-            };
-            let end = (start + vis_pts).min(total);
-            ch.values
+        // Extract only needed summaries and visible slices under a brief lock (avoid cloning 24x4000 VecDeques)
+        let (
+            summaries,
+            primary_name,
+            eff_fs_hz,
+            fs_measured,
+            has_sim_only,
+            primary_slice,
+            primary_ts,
+            visible_slices,
+        ) = {
+            let chs = self.channels.lock().unwrap();
+            let summaries: Vec<ChannelSummary> = chs
                 .iter()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .map(|&v| v * ch.y_scale)
-                .collect()
-        };
+                .enumerate()
+                .map(|(idx, c)| {
+                    let mut s = c.summary();
+                    if !is_dark {
+                        s.color = rgb(CHANNEL_COLORS_LIGHT[idx % CHANNEL_COLORS_LIGHT.len()]).into();
+                    }
+                    s
+                })
+                .collect();
+            let has_sim_only = !chs.is_empty() && chs.iter().all(|c| c.is_simulated);
+            let primary_ch = chs
+                .get(self.selected_dsp_ch)
+                .filter(|c| !c.values.is_empty())
+                .or_else(|| chs.iter().find(|c| c.visible && !c.values.is_empty()));
+            let primary_name = primary_ch
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "--".to_string());
+            let (eff_fs_hz, fs_measured) = primary_ch
+                .map(|c| c.measured_sample_rate_hz())
+                .unwrap_or((SAMPLE_RATE_HZ, false));
 
-        let primary_slice: Vec<f64> = primary_ch.map(slice_for).unwrap_or_default();
+            let trig_start = if self.pan_offset_pts == 0 {
+                primary_ch.and_then(|c| {
+                    find_trigger_window_start_transformed(
+                        &c.values,
+                        c.y_scale,
+                        c.y_offset,
+                        vis_pts,
+                        self.trigger_mode,
+                        self.trigger_level,
+                    )
+                })
+            } else {
+                None
+            };
+
+            let slice_for = |ch: &ChannelSeries| -> (Vec<f64>, Vec<u64>) {
+                let total = ch.values.len();
+                if total == 0 {
+                    return (Vec::new(), Vec::new());
+                }
+                let start = if let Some(ts) = trig_start {
+                    ts.min(total.saturating_sub(vis_pts))
+                } else {
+                    let end = total.saturating_sub(self.pan_offset_pts);
+                    end.saturating_sub(vis_pts)
+                };
+                let end = (start + vis_pts).min(total);
+                let vals = ch
+                    .values
+                    .iter()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .map(|&v| v * ch.y_scale + ch.y_offset)
+                    .collect();
+                let tss = ch
+                    .timestamps_ms
+                    .iter()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .copied()
+                    .collect();
+                (vals, tss)
+            };
+
+            let (primary_slice, primary_ts): (Vec<f64>, Vec<u64>) = primary_ch
+                .map(slice_for)
+                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            let visible_slices: Vec<(String, Hsla, Vec<f64>)> = chs
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.visible)
+                .map(|(idx, c)| {
+                    let col = if is_dark {
+                        c.color
+                    } else {
+                        rgb(CHANNEL_COLORS_LIGHT[idx % CHANNEL_COLORS_LIGHT.len()]).into()
+                    };
+                    (c.name.clone(), col, slice_for(c).0)
+                })
+                .filter(|(_, _, sl)| sl.len() >= 2)
+                .collect();
+
+            (
+                summaries,
+                primary_name,
+                eff_fs_hz,
+                fs_measured,
+                has_sim_only,
+                primary_slice,
+                primary_ts,
+                visible_slices,
+            )
+        };
 
         // Compute Y range (with Y-zoom centered on midpoint)
         let (raw_y_min, raw_y_max) = if self.auto_scale {
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
-            for ch in snapshot.iter().filter(|c| c.visible) {
-                let sl = slice_for(ch);
-                for &v in &sl {
+            for (_, _, sl) in &visible_slices {
+                for &v in sl {
                     if v < lo { lo = v; }
                     if v > hi { hi = v; }
                 }
@@ -1232,14 +1675,14 @@ impl Render for WaveformPlotterView {
         let half_span = ((raw_y_max - raw_y_min) * 0.5 / self.y_zoom.clamp(0.25, 16.0)).max(1e-4);
         let (y_min, y_max) = (y_mid - half_span, y_mid + half_span);
 
-        // Throttle DSP + Radix-2 FFT recomputation to ~8Hz
+        // Throttle DSP + Radix-2 FFT recomputation to ~8Hz using real measured Fs
         let should_eval_dsp = self
             .last_dsp_eval
             .map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
         if should_eval_dsp {
             if !primary_slice.is_empty() {
                 let stats = measure_waveform(&primary_slice);
-                let fft = compute_fft(&primary_slice, SAMPLE_RATE_HZ);
+                let fft = compute_fft(&primary_slice, eff_fs_hz);
                 self.cached_fft_bins = fft.as_ref().map(|f| f.bins.clone()).unwrap_or_default();
                 self.cached_kpi = (
                     stats.as_ref().map(|s| format!("{:.2}", s.peak_to_peak)).unwrap_or_else(|| "--".into()),
@@ -1256,14 +1699,6 @@ impl Render for WaveformPlotterView {
         let (vpp_str, rms_str, mean_str, fft_str) = self.cached_kpi.clone();
         let fft_bins_snapshot = self.cached_fft_bins.clone();
 
-        // Visible traces: (name, color, decimated_values, raw_slice_for_hover)
-        let visible_slices: Vec<(String, Hsla, Vec<f64>)> = snapshot
-            .iter()
-            .filter(|c| c.visible)
-            .map(|c| (c.name.clone(), c.color, slice_for(c)))
-            .filter(|(_, _, sl)| sl.len() >= 2)
-            .collect();
-
         // Crosshair hover readout string
         let hover_readout: Option<String> = self.hover_nx.and_then(|nx| {
             if visible_slices.is_empty() {
@@ -1277,10 +1712,18 @@ impl Render for WaveformPlotterView {
             Some(parts.join("  "))
         });
 
-        // Dual cursor A/B delta readout
+        // Dual cursor A/B delta readout using actual sample timestamps when available
         let cursor_delta_str: Option<String> = match (self.cursor_a_nx, self.cursor_b_nx) {
-            (Some(a), Some(b)) => compute_cursor_delta(&primary_slice, a, b, SAMPLE_RATE_HZ).map(
-                |(ia, ib, dt_ms, freq_hz, dy)| {
+            (Some(a), Some(b)) => compute_cursor_delta(&primary_slice, a, b, eff_fs_hz).map(
+                |(ia, ib, fallback_dt_ms, fallback_freq_hz, dy)| {
+                    let (dt_ms, freq_hz) = match (primary_ts.get(ia), primary_ts.get(ib)) {
+                        (Some(&ta), Some(&tb)) if ta != tb => {
+                            let d = tb.abs_diff(ta) as f64;
+                            let f = if d > 0.0 { 1000.0 / d } else { 0.0 };
+                            (d, f)
+                        }
+                        _ => (fallback_dt_ms, fallback_freq_hz),
+                    };
                     format!(
                         "游标 A:#{}  B:#{}  |  Δt = {:.1} ms ({:.2} Hz)  |  ΔY({}) = {:+.3}",
                         ia, ib, dt_ms, freq_hz, primary_name, dy
@@ -1298,9 +1741,22 @@ impl Render for WaveformPlotterView {
             _ => None,
         };
 
-        let paint_traces: Vec<(String, Hsla, Vec<f64>)> = visible_slices
+        // Optional XY phase pair (first two visible channels)
+        let xy_pair: Option<(String, String, Vec<(f64, f64)>)> = if self.show_xy_mode && visible_slices.len() >= 2 {
+            let (nx_name, _, x_vals) = &visible_slices[0];
+            let (ny_name, _, y_vals) = &visible_slices[1];
+            let len = x_vals.len().min(y_vals.len());
+            let pts: Vec<(f64, f64)> = (0..len)
+                .map(|i| (x_vals[x_vals.len() - len + i], y_vals[y_vals.len() - len + i]))
+                .collect();
+            Some((nx_name.clone(), ny_name.clone(), pts))
+        } else {
+            None
+        };
+
+        let paint_traces: Vec<(String, Hsla, Vec<(f32, f64)>)> = visible_slices
             .into_iter()
-            .map(|(n, col, sl)| (n, col, decimate_minmax(&sl, 600)))
+            .map(|(n, col, sl)| (n, col, decimate_minmax_indexed(&sl, 600)))
             .collect();
 
         let grid_color = border.opacity(0.45);
@@ -1316,7 +1772,7 @@ impl Render for WaveformPlotterView {
         v_flex()
             .size_full()
             .bg(bg)
-            .child(self.render_toolbar(primary_name, card_bg, border, cx))
+            .child(self.render_toolbar(&primary_name, eff_fs_hz, fs_measured, has_sim_only, card_bg, border, cx))
             // 4 KPI Metric Cards
             .child(
                 h_flex()
@@ -1367,10 +1823,31 @@ impl Render for WaveformPlotterView {
                     .gap_3()
                     .overflow_hidden()
                     .child(if self.show_fft_spectrum {
-                        let purple: Hsla = rgb(0xa855f7).into();
-                        let emerald: Hsla = rgb(0x10b981).into();
+                        let purple: Hsla = if is_dark { rgb(0xa855f7).into() } else { rgb(0x7e22ce).into() };
+                        let emerald: Hsla = if is_dark { rgb(0x10b981).into() } else { rgb(0x047857).into() };
+                        let amber: Hsla = rgb(0xf59e0b).into();
                         let max_freq = fft_bins_snapshot.last().map(|(f, _)| *f).unwrap_or(25.0);
+                        let fft_db = self.fft_db_scale;
+                        let fft_bounds_sink = Arc::clone(&self.last_fft_bounds);
+                        let fft_hover_idx: Option<usize> = self.fft_hover_nx.and_then(|nx| {
+                            if fft_bins_snapshot.is_empty() {
+                                None
+                            } else {
+                                Some(((nx.clamp(0.0, 1.0) * (fft_bins_snapshot.len() - 1) as f32).round() as usize).min(fft_bins_snapshot.len() - 1))
+                            }
+                        });
+                        let max_mag_for_hover = fft_bins_snapshot
+                            .iter()
+                            .map(|(_, m)| *m)
+                            .fold(1e-9_f64, f64::max);
+                        let fft_hover_label = fft_hover_idx.and_then(|i| {
+                            fft_bins_snapshot.get(i).map(|(f, m)| {
+                                let db = 20.0 * (m.max(1e-12) / max_mag_for_hover).log10();
+                                format!("{:.2} Hz · Mag {:.3} ({:.1} dB)", f, m, db)
+                            })
+                        });
                         div()
+                            .id("wave-fft-canvas")
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -1380,9 +1857,22 @@ impl Render for WaveformPlotterView {
                             .border_color(border)
                             .bg(card_bg)
                             .overflow_hidden()
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                let b = *this.last_fft_bounds.lock().unwrap();
+                                if let Some(bounds) = b {
+                                    let w: f32 = bounds.size.width.into();
+                                    if w > 1.0 {
+                                        let rel: f32 = (ev.position.x - bounds.origin.x).into();
+                                        this.fft_hover_nx = Some((rel / w).clamp(0.0, 1.0));
+                                        cx.notify();
+                                    }
+                                }
+                            }))
                             .child(
                                 canvas(
-                                    move |_bounds, _window, _cx| {},
+                                    move |bounds, _window, _cx| {
+                                        *fft_bounds_sink.lock().unwrap() = Some(bounds);
+                                    },
                                     move |bounds, _, window, _cx| {
                                         let w = bounds.size.width;
                                         let h = bounds.size.height;
@@ -1414,11 +1904,22 @@ impl Render for WaveformPlotterView {
                                             }
                                         }
                                         for (i, &(_, mag)) in fft_bins_snapshot.iter().enumerate() {
-                                            let norm = (mag / max_mag).clamp(0.0, 1.0) as f32;
+                                            let norm = if fft_db {
+                                                let db = 20.0 * (mag.max(1e-12) / max_mag).log10();
+                                                ((db + 80.0) / 80.0).clamp(0.0, 1.0) as f32
+                                            } else {
+                                                (mag / max_mag).clamp(0.0, 1.0) as f32
+                                            };
                                             let bh = (h - px(24.)) * norm;
                                             let bx = bounds.origin.x + bar_step * i as f32;
                                             let by = bounds.origin.y + h - px(18.) - bh;
-                                            let col = if i == peak_idx { emerald } else { purple.opacity(0.8) };
+                                            let col = if fft_hover_idx == Some(i) {
+                                                amber
+                                            } else if i == peak_idx {
+                                                emerald
+                                            } else {
+                                                purple.opacity(0.82)
+                                            };
                                             window.paint_quad(fill(Bounds::new(point(bx, by), size(bar_w, bh)), col));
                                         }
                                     },
@@ -1435,16 +1936,132 @@ impl Render for WaveformPlotterView {
                                     .font_family(mono.clone())
                                     .text_size(px(10.))
                                     .text_color(muted_fg)
-                                    .child("0.0 Hz")
+                                    .child(if fft_db { "0.0 Hz (-80..0 dB)" } else { "0.0 Hz (Linear)" })
                                     .child(format!("{:.1} Hz (Mid)", max_freq * 0.5))
                                     .child(format!("{:.1} Hz (Nyquist)", max_freq)),
+                            )
+                            .child(
+                                h_flex()
+                                    .absolute()
+                                    .top_2()
+                                    .right_3()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .when_some(fft_hover_label, |el, lbl| {
+                                        el.child(Tag::warning().small().child(lbl))
+                                    })
+                                    .child(
+                                        Button::new("fft-db-tog")
+                                            .xsmall()
+                                            .label(if fft_db { "刻度: dB" } else { "刻度: 线性" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fft_db_scale = !this.fft_db_scale;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(Tag::primary().small().child(format!("Radix-2 FFT · Peak {}", fft_str))),
+                            )
+                            .into_any_element()
+                    } else if self.show_xy_mode {
+                        let cyan: Hsla = rgb(0x06b6d4).into();
+                        let emerald: Hsla = rgb(0x10b981).into();
+                        let (x_label, y_label, pts) = xy_pair.unwrap_or_else(|| {
+                            ("X (需≥2可见通道)".into(), "Y".into(), Vec::new())
+                        });
+                        let pt_count = pts.len();
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    move |_bounds, _window, _cx| {},
+                                    move |bounds, _, window, _cx| {
+                                        let w = bounds.size.width;
+                                        let h = bounds.size.height;
+                                        if w <= px(16.) || h <= px(16.) {
+                                            return;
+                                        }
+                                        // Grid + center axes
+                                        for i in 1..6 {
+                                            let fx = bounds.origin.x + w * (i as f32 / 6.0);
+                                            let fy = bounds.origin.y + h * (i as f32 / 6.0);
+                                            let mut pv = PathBuilder::stroke(px(1.0));
+                                            pv.move_to(point(fx, bounds.origin.y));
+                                            pv.line_to(point(fx, bounds.origin.y + h));
+                                            if let Ok(p) = pv.build() { window.paint_path(p, grid_color); }
+                                            let mut ph = PathBuilder::stroke(px(1.0));
+                                            ph.move_to(point(bounds.origin.x, fy));
+                                            ph.line_to(point(bounds.origin.x + w, fy));
+                                            if let Ok(p) = ph.build() { window.paint_path(p, grid_color); }
+                                        }
+                                        if pts.len() < 2 {
+                                            return;
+                                        }
+                                        let (mut x_lo, mut x_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                                        let (mut y_lo, mut y_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                                        for &(x, y) in &pts {
+                                            if x < x_lo { x_lo = x; }
+                                            if x > x_hi { x_hi = x; }
+                                            if y < y_lo { y_lo = y; }
+                                            if y > y_hi { y_hi = y; }
+                                        }
+                                        if (x_hi - x_lo).abs() < 1e-6 { x_lo -= 1.0; x_hi += 1.0; }
+                                        if (y_hi - y_lo).abs() < 1e-6 { y_lo -= 1.0; y_hi += 1.0; }
+                                        let x_pad = (x_hi - x_lo) * 0.1;
+                                        let y_pad = (y_hi - y_lo) * 0.1;
+                                        let (xmin, xspan) = (x_lo - x_pad, (x_hi - x_lo + 2.0 * x_pad).max(1e-6));
+                                        let (ymin, yspan) = (y_lo - y_pad, (y_hi - y_lo + 2.0 * y_pad).max(1e-6));
+
+                                        let mut pb = PathBuilder::stroke(px(2.0));
+                                        let mut last_pt = None;
+                                        for (i, &(x, y)) in pts.iter().enumerate() {
+                                            let nx = ((x - xmin) / xspan).clamp(0.0, 1.0) as f32;
+                                            let ny = ((y - ymin) / yspan).clamp(0.0, 1.0) as f32;
+                                            let pt = point(
+                                                bounds.origin.x + w * nx,
+                                                bounds.origin.y + h * (1.0 - ny),
+                                            );
+                                            if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
+                                            last_pt = Some(pt);
+                                        }
+                                        if let Ok(path) = pb.build() {
+                                            window.paint_path(path, cyan);
+                                        }
+                                        if let Some(lp) = last_pt {
+                                            window.paint_quad(fill(
+                                                Bounds::new(point(lp.x - px(4.), lp.y - px(4.)), size(px(8.), px(8.))),
+                                                emerald,
+                                            ));
+                                        }
+                                    },
+                                )
+                                .size_full(),
                             )
                             .child(
                                 div()
                                     .absolute()
                                     .top_2()
                                     .right_3()
-                                    .child(Tag::primary().small().child(format!("Radix-2 FFT · Peak {}", fft_str))),
+                                    .child(Tag::info().small().child(format!("XY Lissajous · {} pts", pt_count))),
+                            )
+                            .child(
+                                h_flex()
+                                    .absolute()
+                                    .bottom_2()
+                                    .left_2()
+                                    .gap_3()
+                                    .font_family(mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(muted_fg)
+                                    .child(format!("X轴: {}", x_label))
+                                    .child(format!("Y轴: {}", y_label)),
                             )
                             .into_any_element()
                     } else {
@@ -1511,7 +2128,7 @@ impl Render for WaveformPlotterView {
                                                 }
                                                 let mut lo = f64::INFINITY;
                                                 let mut hi = f64::NEG_INFINITY;
-                                                for &v in values {
+                                                for &(_, v) in values {
                                                     if v < lo { lo = v; }
                                                     if v > hi { hi = v; }
                                                 }
@@ -1523,9 +2140,7 @@ impl Render for WaveformPlotterView {
                                                 let lmin = lo - pad;
                                                 let lspan = ((hi + pad) - lmin).max(1e-6);
                                                 let mut pb = PathBuilder::stroke(px(2.0));
-                                                let count = values.len();
-                                                for (i, &val) in values.iter().enumerate() {
-                                                    let nx = i as f32 / (count - 1).max(1) as f32;
+                                                for (i, &(nx, val)) in values.iter().enumerate() {
                                                     let ny = ((val - lmin) / lspan).clamp(0.0, 1.0) as f32;
                                                     let pt = point(
                                                         bounds.origin.x + w * nx,
@@ -1572,9 +2187,7 @@ impl Render for WaveformPlotterView {
                                             }
                                             for (_name, color, values) in &paint_traces {
                                                 let mut pb = PathBuilder::stroke(px(2.1));
-                                                let count = values.len();
-                                                for (i, &val) in values.iter().enumerate() {
-                                                    let nx = i as f32 / (count - 1).max(1) as f32;
+                                                for (i, &(nx, val)) in values.iter().enumerate() {
                                                     let ny = ((val - y_min) / span).clamp(0.0, 1.0) as f32;
                                                     let pt = point(
                                                         bounds.origin.x + w * nx,
@@ -1643,11 +2256,11 @@ impl Render for WaveformPlotterView {
                                     div()
                                         .absolute()
                                         .bottom_2()
-                                        .left_2()
+                                        .right_3()
                                         .px_2()
                                         .py_0p5()
                                         .rounded_md()
-                                        .bg(bg.opacity(0.85))
+                                        .bg(bg.opacity(0.88))
                                         .border_1()
                                         .border_color(border)
                                         .font_family(mono.clone())
@@ -1670,7 +2283,7 @@ impl Render for WaveformPlotterView {
                             })
                             .into_any_element()
                     })
-                    .child(self.render_channel_sidebar(&snapshot, card_bg, border, muted_fg, mono, cx)),
+                    .child(self.render_channel_sidebar(&summaries, card_bg, border, muted_fg, mono, cx)),
             )
             .when(self.show_quick_pad, |this| {
                 this.child(self.render_quick_control_bar(card_bg, border, cx))
@@ -1727,5 +2340,37 @@ mod tests {
         assert!((dt_ms - 1000.0).abs() < 1e-6);
         assert!((freq_hz - 1.0).abs() < 1e-6);
         assert!((dy - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn decimate_minmax_indexed_preserves_horizontal_time_positions() {
+        let mut vals = vec![0.0_f64; 1000];
+        vals[750] = 9.0; // sharp spike at 75%
+        let dec = decimate_minmax_indexed(&vals, 100);
+        let spike = dec.iter().find(|(_, v)| (*v - 9.0).abs() < 1e-6).unwrap();
+        assert!((spike.0 - 0.75).abs() < 0.02, "expected spike near x=0.75, got {}", spike.0);
+    }
+
+    #[test]
+    fn measured_sample_rate_tracks_real_timestamps() {
+        let mut ch = ChannelSeries::new("CH_HW", 0x10b981);
+        for i in 0..20u64 {
+            ch.push_with_ts(i as f64, 1000 + i * 10); // 10ms period = 100 Hz
+        }
+        let (fs, measured) = ch.measured_sample_rate_hz();
+        assert!(measured);
+        assert!((fs - 100.0).abs() < 0.5, "expected ~100 Hz, got {}", fs);
+    }
+
+    #[test]
+    fn trigger_finder_honors_y_scale_and_y_offset() {
+        let mut vals = VecDeque::new();
+        for i in 0..100 {
+            vals.push_back((i as f64) * 0.1); // raw 0.0..9.9
+        }
+        // Without offset, crossing 15.0 with y_scale=1.0 is impossible
+        assert_eq!(find_trigger_window_start_transformed(&vals, 1.0, 0.0, 40, TriggerMode::Rising, 15.0), None);
+        // With y_offset=+10.0, 0..9.9 becomes 10.0..19.9, crossing 15.0 cleanly!
+        assert!(find_trigger_window_start_transformed(&vals, 1.0, 10.0, 40, TriggerMode::Rising, 15.0).is_some());
     }
 }

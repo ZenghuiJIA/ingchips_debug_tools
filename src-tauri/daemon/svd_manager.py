@@ -107,8 +107,9 @@ class SvdManager:
 
         abs_path = os.path.abspath(pack_path)
 
-        # Invalidate SVD parsed tree cache
+        # Invalidate SVD parsed tree & register policy caches
         cls._svd_root_cache.clear()
+        cls._register_policies.clear()
 
         from daemon_entry import ensure_cmsis_pack
         if not ensure_cmsis_pack():
@@ -384,8 +385,10 @@ class SvdManager:
                 fname = f.findtext("name", "").strip()
                 fdesc = f.findtext("description", "").strip()
                 faccess = f.findtext("access", access)
-                read_action = read_action or f.findtext('readAction')
-                modified_write = modified_write or f.findtext('modifiedWriteValues')
+                f_read_action = f.findtext('readAction') or read_action
+                f_modified_write = f.findtext('modifiedWriteValues') or modified_write
+                if f.findtext('readAction'):
+                    read_action = read_action or f.findtext('readAction')
 
                 bit_offset = 0
                 bit_width = 1
@@ -412,7 +415,9 @@ class SvdManager:
                     "bit_offset": bit_offset,
                     "bit_width": bit_width,
                     "bit_range": range_str,
-                    "access": faccess
+                    "access": faccess,
+                    "read_action": f_read_action,
+                    "modified_write": f_modified_write,
                 })
             fields.sort(key=lambda x: x["bit_offset"])
 
@@ -431,7 +436,22 @@ class SvdManager:
                     dim_inc = 4
 
                 dim_idx_str = r.findtext("dimIndex")
-                dim_indices = [s.strip() for s in dim_idx_str.split(",")] if dim_idx_str else [str(i) for i in range(dim_count)]
+                if dim_idx_str:
+                    dim_indices = []
+                    for tok in dim_idx_str.split(","):
+                        tok = tok.strip()
+                        if "-" in tok:
+                            parts = tok.split("-", 1)
+                            a, b = parts[0].strip(), parts[1].strip()
+                            if a.isdigit() and b.isdigit() and int(a) <= int(b) and (int(b) - int(a)) < 4096:
+                                dim_indices.extend(str(v) for v in range(int(a), int(b) + 1))
+                                continue
+                            if len(a) == 1 and len(b) == 1 and ord(a) <= ord(b) and (ord(b) - ord(a)) < 64:
+                                dim_indices.extend(chr(c) for c in range(ord(a), ord(b) + 1))
+                                continue
+                        dim_indices.append(tok)
+                else:
+                    dim_indices = [str(i) for i in range(dim_count)]
                 if len(dim_indices) < dim_count:
                     dim_indices.extend([str(i) for i in range(len(dim_indices), dim_count)])
 
@@ -498,13 +518,36 @@ class SvdManager:
                 registers.extend(parse_register_element(r, 0))
 
         registers.sort(key=lambda x: x["raw_address"])
+        norm_dev = (device_name or "").strip().lower()
         for register in registers:
             cls._register_policies[(device_name, register['raw_address'])] = register
+            cls._register_policies[(norm_dev, register['raw_address'])] = register
         return registers
 
     @classmethod
-    def _policy(cls, device, address, write=False, field=False):
+    def _policy(cls, device, address, write=False, field=False, bit_offset=None, bit_width=None):
         policy = cls._register_policies.get((device, address))
+        if policy is None and device is not None:
+            policy = cls._register_policies.get((str(device).strip().lower(), address))
+        if policy is None and not device:
+            # If only one unique SVD definition matches this address in cache, resolve it safely.
+            matches = [reg for (dev_k, addr_k), reg in cls._register_policies.items() if addr_k == address]
+            unique_names = {m.get("name") for m in matches}
+            if len(unique_names) == 1 and matches:
+                policy = matches[0]
+        if policy is None and device:
+            # Auto-hydrate register policy cache if worker restarted and device SVD is installed
+            try:
+                periphs = cls.get_peripherals(device)
+                for p in periphs:
+                    p_base = int(p.get("raw_base_address", p.get("raw_address", 0)))
+                    if p_base <= address < p_base + 0x10000:
+                        cls.get_registers(device, p["name"])
+                        policy = cls._register_policies.get((device, address)) or cls._register_policies.get((str(device).strip().lower(), address))
+                        if policy is not None:
+                            break
+            except Exception:
+                pass
         if policy is None:
             raise ValueError('Load the SVD register definitions for this device before accessing registers')
         size = policy['size']
@@ -515,8 +558,21 @@ class SvdManager:
         if write:
             if policy['access'] not in ('read-write', 'write-only') or policy.get('modified_write'):
                 raise ValueError('Register has restricted/special write semantics')
-            if field and (policy['access'] != 'read-write' or policy.get('read_action') or any(f['access'] != 'read-write' for f in policy['fields'])):
-                raise ValueError('Read-modify-write is unsafe for this register')
+            if field:
+                if policy['access'] != 'read-write' or policy.get('read_action'):
+                    raise ValueError('Read-modify-write is unsafe for this register')
+                # Check if ANY sibling field is write-only or has destructive modifiedWriteValues
+                for f in policy.get('fields', []):
+                    f_acc = f.get('access', 'read-write')
+                    if f_acc == 'write-only' or f.get('modified_write'):
+                        raise ValueError(f"Read-modify-write is unsafe because field '{f.get('name')}' has {f_acc}/special write semantics")
+                    # Ensure target bit range does not overlap a read-only field
+                    if bit_offset is not None and bit_width is not None and f_acc == 'read-only':
+                        f_lo = int(f.get('bit_offset', 0))
+                        f_hi = f_lo + int(f.get('bit_width', 1))
+                        t_hi = bit_offset + bit_width
+                        if bit_offset < f_hi and f_lo < t_hi:
+                            raise ValueError(f"Target bits [{bit_offset}:{t_hi-1}] overlap read-only field '{f.get('name')}'")
         return policy
 
     @classmethod
@@ -573,7 +629,7 @@ class SvdManager:
 
     @classmethod
     def write_field(cls, address: int, bit_offset: int, bit_width: int, field_value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None) -> Dict[str, Any]:
-        policy = cls._policy(target_override, address, write=True, field=True)
+        policy = cls._policy(target_override, address, write=True, field=True, bit_offset=bit_offset, bit_width=bit_width)
         if not (0 <= bit_offset < policy['size'] and 1 <= bit_width <= policy['size'] - bit_offset and 0 <= field_value < (1 << bit_width)):
             raise ValueError('Invalid bit-field range or value')
         from daemon_entry import PyOCDController

@@ -40,6 +40,9 @@ impl Journal {
             }
         }
     }
+    pub fn oldest_offset(&self) -> u64 {
+        self.chunks.front().map_or(self.end, |c| c.start)
+    }
     pub fn read(&self, cursor: u64) -> Result<(Vec<Chunk>, u64), String> {
         if let Some(e) = &self.error {
             return Err(e.clone());

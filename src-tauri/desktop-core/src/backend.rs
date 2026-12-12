@@ -1,6 +1,8 @@
 use crate::daemon::DaemonClient;
+use crate::desktop_bridge::DesktopBridgeServer;
 use crate::event_bus::{BackendEvent, EventBus, ToastLevel};
 use crate::metrics::{MetricsCollector, SystemMetrics};
+use crate::network::NetworkService;
 use crate::probe_backend::DebugProbeManager;
 use crate::serial::SerialService;
 use std::sync::Arc;
@@ -9,8 +11,10 @@ use std::sync::Arc;
 pub struct DesktopBackend {
     pub events: EventBus,
     pub serial: Arc<SerialService>,
+    pub network: Arc<NetworkService>,
     pub daemon: Arc<DaemonClient>,
     pub debug_probe: Arc<DebugProbeManager>,
+    pub bridge: Arc<DesktopBridgeServer>,
     pub metrics: Arc<MetricsCollector>,
 }
 
@@ -24,14 +28,25 @@ impl DesktopBackend {
     pub fn new() -> Self {
         let events = EventBus::new();
         let serial = Arc::new(SerialService::new(events.clone()));
+        let network = Arc::new(NetworkService::new(events.clone()));
         let daemon = Arc::new(DaemonClient::new());
         let debug_probe = Arc::new(DebugProbeManager::new(Arc::clone(&daemon)));
+        let bridge = DesktopBridgeServer::new(
+            Arc::clone(&serial),
+            Arc::clone(&debug_probe),
+            events.clone(),
+        );
+        if !cfg!(test) {
+            let _ = bridge.start(true);
+        }
         let metrics = Arc::new(MetricsCollector::new());
         Self {
             events,
             serial,
+            network,
             daemon,
             debug_probe,
+            bridge,
             metrics,
         }
     }
@@ -64,7 +79,9 @@ impl DesktopBackend {
     }
 
     pub fn shutdown(&self) {
+        self.bridge.stop();
         self.debug_probe.release_native_probe();
+        self.network.stop_all();
         self.serial.close_all();
         self.daemon.stop();
     }
