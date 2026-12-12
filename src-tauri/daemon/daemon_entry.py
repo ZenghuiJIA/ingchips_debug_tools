@@ -176,13 +176,21 @@ def get_primary_packs_dir() -> str:
         pass
     return primary
 
-def discover_and_load_packs() -> List[str]:
+_PACKS_LAST_SCAN: float = 0.0
+_PACKS_SCAN_TTL_SEC: float = 30.0
+
+
+def discover_and_load_packs(force: bool = False) -> List[str]:
     """Find and dynamically populate targets & algorithms from .pack files in packs/ directories."""
-    global _DISCOVERED_PACKS
+    global _DISCOVERED_PACKS, _PACKS_LAST_SCAN
     if not ensure_cmsis_pack():
         return []
 
     with _PACKS_LOCK:
+        now = time.monotonic()
+        if not force and _PACKS_LAST_SCAN > 0.0 and (now - _PACKS_LAST_SCAN) < _PACKS_SCAN_TTL_SEC:
+            return list(_DISCOVERED_PACKS)
+        _PACKS_LAST_SCAN = now
         candidates = []
         candidates.append(get_primary_packs_dir())
         if getattr(sys, "frozen", False):
@@ -200,7 +208,6 @@ def discover_and_load_packs() -> List[str]:
             for rel_sub in os.listdir(release_parent):
                 if rel_sub.startswith("AI-HIL-Debugger-"):
                     candidates.append(os.path.join(release_parent, rel_sub, "packs"))
-        candidates.append(r"C:\ming\python\get_svd")
 
         for d in candidates:
             if not os.path.isdir(d):
@@ -448,6 +455,18 @@ class _PersistentProbePool:
     _idle_ttl_sec: float = 15.0
 
     @classmethod
+    def active_probe_id(cls) -> Optional[str]:
+        with cls._lock:
+            if cls._session is not None:
+                try:
+                    return getattr(cls._session, "probe_id", None) or (
+                        cls._key[0] if cls._key else None
+                    )
+                except Exception:
+                    return None
+            return None
+
+    @classmethod
     def release_all(cls) -> None:
         with cls._lock:
             if cls._session is not None:
@@ -585,9 +604,7 @@ class PyOCDController:
 
     @staticmethod
     def read_core_registers(probe_id: Optional[str] = None, target_override: Optional[str] = None) -> Dict[str, Any]:
-        session = PyOCDController._create_session(probe_id, target_override)
-        with session:
-            target = session.board.target
+        def _do_read_regs(target):
             was_running = target.is_running()
             if was_running:
                 target.halt()
@@ -633,6 +650,10 @@ class PyOCDController:
                 if was_running:
                     target.resume()
 
+        return _PersistentProbePool.execute_with_session(
+            probe_id, target_override, None, None, _do_read_regs
+        )
+
     @staticmethod
     def read_memory(address: int, count: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None, compact: bool = False) -> Dict[str, Any]:
         if count < 1 or count > 4096:
@@ -669,42 +690,54 @@ class PyOCDController:
     def write_memory(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
         if not 0 <= address <= 0xFFFFFFFC or address % 4 or not 0 <= value <= 0xFFFFFFFF:
             raise ValueError('32-bit write requires an aligned address and uint32 value')
-        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency)
-        with session:
-            target = session.board.target
+
+        def _do_write(target):
             target.write32(address, value)
             return {"address": f"0x{address:08X}", "value": f"0x{value:08X}", "status": "success"}
+
+        return _PersistentProbePool.execute_with_session(
+            probe_id, target_override, frequency, None, _do_write
+        )
 
     @staticmethod
     def write_memory_byte(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
         if not 0 <= address <= 0xFFFFFFFF or not 0 <= value <= 255:
             raise ValueError('Byte write requires a 32-bit address and uint8 value')
-        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency)
-        with session:
-            target = session.board.target
+
+        def _do_write_byte(target):
             target.write8(address, value & 0xFF)
             return {"address": f"0x{address:08X}", "value": f"0x{value & 0xFF:02X}", "status": "success"}
 
+        return _PersistentProbePool.execute_with_session(
+            probe_id, target_override, frequency, None, _do_write_byte
+        )
+
     @staticmethod
     def dump_memory_to_file(address: int, count: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
-        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency)
-        with session:
-            target = session.board.target
+        def _do_dump(target):
             chunk_size = 4096
             bytes_written = 0
             with open(file_path, "wb") as f:
                 while bytes_written < count:
                     to_read = min(chunk_size, count - bytes_written)
-                    chunk = target.read_memory_block8(address + bytes_written, to_read)
-                    f.write(bytes(chunk))
+                    cur_addr = address + bytes_written
+                    if (cur_addr % 4 == 0) and (to_read % 4 == 0):
+                        words = target.read_memory_block32(cur_addr, to_read // 4)
+                        f.write(struct.pack(f"<{len(words)}I", *words))
+                    else:
+                        chunk = target.read_memory_block8(cur_addr, to_read)
+                        f.write(bytes(chunk))
                     bytes_written += to_read
-
             return {
                 "status": "success",
                 "address": f"0x{address:08X}",
                 "count": bytes_written,
-                "file_path": file_path
+                "file_path": file_path,
             }
+
+        return _PersistentProbePool.execute_with_session(
+            probe_id, target_override, frequency, None, _do_dump
+        )
 
     @staticmethod
     def load_file_to_memory(address: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None) -> Dict[str, Any]:
@@ -3762,8 +3795,8 @@ DIRECT_TOOL_METHODS = [
 
 
 def wrap_tool_result(payload: Any) -> Dict[str, Any]:
-    """把工具原始返回值包装成 MCP CallToolResult。"""
-    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2)
+    """把工具原始返回值包装成紧凑 MCP CallToolResult（省去缩进空白，降低管道负载与 Agent Token 消耗）。"""
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
@@ -3807,11 +3840,13 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         return acknowledge_recovery(arguments['probe_id'],arguments.get('confirmation'))
     if name in ('write_memory','write_memory_byte','load_file_to_memory','flash_firmware','reset_target','svd_write_register','svd_write_field'):
         from flash_control import require_recovered
-        selected=arguments.get('probe_id')
+        selected = arguments.get('probe_id') or _PersistentProbePool.active_probe_id()
         if not selected:
-            probes=PyOCDController.list_probes()
-            if len(probes)==1:selected=probes[0]['unique_id']
-        if selected:require_recovered(selected)
+            probes = PyOCDController.list_probes()
+            if len(probes) == 1:
+                selected = probes[0]['unique_id']
+        if selected:
+            require_recovered(selected)
     if name in ('get_debug_capabilities','analyze_instrumentation','analyze_crash_bundle','analyze_power_capture','start_debug_analysis','get_debug_analysis_status','stop_debug_analysis','get_debug_analysis_result'):
         from debug_service import dispatch
         return dispatch(name,arguments)
@@ -3848,13 +3883,24 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         if count > 16*1024*1024: raise ValueError('Framebuffer exceeds 16 MiB')
         address = int(str(p['address']), 0) if isinstance(p['address'], str) else p['address']
         if address < 0 or address + count > 2**32: raise ValueError('Framebuffer address overflow')
-        with PyOCDController._create_session(p.get('probe_id'), p.get('target_override'), frequency=p.get('frequency')) as session:
+        def _do_fb(target):
             data = bytearray()
             for offset in range(0, count, 4096):
-                size = min(4096, count-offset)
-                chunk = session.board.target.read_memory_block8(address+offset,size)
-                if len(chunk) != size: raise RuntimeError('Incomplete framebuffer read')
+                size = min(4096, count - offset)
+                cur_addr = address + offset
+                if (cur_addr % 4 == 0) and (size % 4 == 0):
+                    words = target.read_memory_block32(cur_addr, size // 4)
+                    chunk = struct.pack(f"<{len(words)}I", *words)
+                else:
+                    chunk = bytes(target.read_memory_block8(cur_addr, size))
+                if len(chunk) != size:
+                    raise RuntimeError('Incomplete framebuffer read')
                 data.extend(chunk)
+            return data
+
+        data = _PersistentProbePool.execute_with_session(
+            p.get('probe_id'), p.get('target_override'), p.get('frequency'), None, _do_fb
+        )
         return {**p, 'data': data.hex(), 'pixel_format': fmt}
     if name == 'native_svd_assert':
         from svd_manager import SvdManager
@@ -3946,17 +3992,17 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
     elif name == "read_memory":
         address = arguments["address"]
         if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
+            address = int(address.strip(), 0)
         count = int(arguments.get("count", 64))
         compact = bool(arguments.get("compact", False))
         return PyOCDController.read_memory(address, count, probe_id, target_override, frequency=arguments.get('frequency'), compact=compact)
     elif name == "write_memory":
         address = arguments["address"]
         if isinstance(address, str):
-            address = int(address, 16 if address.startswith("0x") else 10)
+            address = int(address.strip(), 0)
         value = arguments["value"]
         if isinstance(value, str):
-            value = int(value, 16 if value.startswith("0x") else 10)
+            value = int(value.strip(), 0)
         return PyOCDController.write_memory(address, value, probe_id, target_override, frequency=arguments.get('frequency'))
     elif name == "write_memory_byte":
         address = arguments["address"]
@@ -4310,12 +4356,50 @@ def main():
         logger.info(f"Configured parent process monitoring for PID: {parent_pid}")
         start_parent_watchdog(parent_pid)
 
+    from concurrent.futures import ThreadPoolExecutor
+    stdout_lock = threading.Lock()
+    executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-rpc")
+
+    def write_response(resp_obj: Dict[str, Any]) -> None:
+        line_out = json.dumps(resp_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with stdout_lock:
+            sys.stdout.write(line_out)
+            sys.stdout.flush()
+
+    def handle_tool_async(req_id_val, method_val, params_val):
+        try:
+            if method_val in ("tools/call", "call_tool"):
+                tool_name = params_val.get("name")
+                tool_args = params_val.get("arguments") or {}
+                try:
+                    res = wrap_tool_result(dispatch_tool(tool_name, tool_args))
+                except Exception as tool_error:
+                    logger.error(f"Tool '{tool_name}' failed: {tool_error}")
+                    res = wrap_tool_error(tool_error, tool_name)
+            elif method_val in DIRECT_TOOL_METHODS:
+                res = dispatch_tool(method_val, params_val)
+            else:
+                raise ValueError(f"Method not found: {method_val}")
+            write_response({"jsonrpc": "2.0", "result": res, "id": req_id_val})
+        except Exception as exc:
+            logger.error(f"Error handling method '{method_val}': {exc}\n{traceback.format_exc()}")
+            write_response({
+                "jsonrpc": "2.0",
+                "error": {
+                    "code": -32603,
+                    "message": str(exc),
+                    "data": traceback.format_exc()
+                },
+                "id": req_id_val
+            })
+
     while True:
         try:
             line = sys.stdin.readline()
             if not line:
-                # EOF: Parent process closed pipe, exit gracefully and immediately
-                logger.info("stdin closed (EOF), exiting daemon immediately.")
+                # EOF: Parent process closed pipe, release USB probe leases cleanly before exit
+                logger.info("stdin closed (EOF), releasing probes and exiting daemon.")
+                _PersistentProbePool.release_all()
                 os._exit(0)
 
             line = line.strip()
@@ -4325,13 +4409,11 @@ def main():
             try:
                 request = json.loads(line)
             except Exception as e:
-                response = {
+                write_response({
                     "jsonrpc": "2.0",
                     "error": {"code": -32700, "message": f"Parse error: {e}"},
                     "id": None
-                }
-                sys.stdout.write(json.dumps(response) + "\n")
-                sys.stdout.flush()
+                })
                 continue
 
             req_id = request.get("id")
@@ -4342,66 +4424,37 @@ def main():
             if req_id is None:
                 continue
 
-            # Handle JSON-RPC / MCP Methods
-            try:
-                if method in ("shutdown", "exit"):
-                    response = {"jsonrpc": "2.0", "result": "ok", "id": req_id}
-                    sys.stdout.write(json.dumps(response) + "\n")
-                    sys.stdout.flush()
-                    logger.info("Explicit shutdown requested via RPC. Exiting.")
-                    os._exit(0)
-                elif method == "initialize":
-                    # 回显客户端请求的协议版本，避免 SDK 因版本不在支持列表而拒绝连接
-                    requested = params.get("protocolVersion")
-                    result = {
+            # Lightweight protocol methods answer immediately on main thread (never blocked by slow flash/analysis)
+            if method in ("shutdown", "exit"):
+                _PersistentProbePool.release_all()
+                write_response({"jsonrpc": "2.0", "result": "ok", "id": req_id})
+                logger.info("Explicit shutdown requested via RPC. Exiting.")
+                os._exit(0)
+            elif method == "initialize":
+                requested = params.get("protocolVersion")
+                write_response({
+                    "jsonrpc": "2.0",
+                    "result": {
                         "protocolVersion": requested or MCP_DEFAULT_PROTOCOL_VERSION,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
-                    }
-                elif method == "ping":
-                    result = {}
-                elif method == "tools/list" or method == "list_tools":
-                    result = {"tools": MCP_TOOLS}
-                elif method == "tools/call" or method == "call_tool":
-                    tool_name = params.get("name")
-                    tool_args = params.get("arguments") or {}
-                    # MCP 要求返回 CallToolResult；工具级失败用 isError 上报
-                    try:
-                        result = wrap_tool_result(dispatch_tool(tool_name, tool_args))
-                    except Exception as tool_error:
-                        logger.error(f"Tool '{tool_name}' failed: {tool_error}")
-                        result = wrap_tool_error(tool_error, tool_name)
-                elif method in DIRECT_TOOL_METHODS:
-                    # 保留旧的“工具名即 method”调用方式，返回裸结果
-                    result = dispatch_tool(method, params)
-                else:
-                    raise ValueError(f"Method not found: {method}")
-
-                response = {
-                    "jsonrpc": "2.0",
-                    "result": result,
-                    "id": req_id
-                }
-            except Exception as e:
-                logger.error(f"Error handling method '{method}': {e}\n{traceback.format_exc()}")
-                response = {
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32603,
-                        "message": str(e),
-                        "data": traceback.format_exc()
                     },
-                    "id": req_id
-                }
-
-            sys.stdout.write(json.dumps(response) + "\n")
-            sys.stdout.flush()
+                    "id": req_id,
+                })
+            elif method == "ping":
+                write_response({"jsonrpc": "2.0", "result": {}, "id": req_id})
+            elif method == "tools/list" or method == "list_tools":
+                write_response({"jsonrpc": "2.0", "result": {"tools": MCP_TOOLS}, "id": req_id})
+            else:
+                executor.submit(handle_tool_async, req_id, method, params)
 
         except KeyboardInterrupt:
             break
         except Exception as e:
             logger.error(f"Top-level loop error: {e}")
 
+    _PersistentProbePool.release_all()
+    executor.shutdown(wait=False)
     logger.info("HIL Python Daemon terminated.")
     os._exit(0)
 

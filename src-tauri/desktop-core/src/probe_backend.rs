@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Configurable SWD Debug Probe Backend Mode (selectable in Advanced Settings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,20 +69,41 @@ pub struct ProbeSummary {
 struct PersistentArmHandle {
     iface: Box<dyn ArmProbeInterface>,
     speed_khz: u32,
+    last_used: Instant,
 }
+
+const PROBE_RS_IDLE_TTL: Duration = Duration::from_secs(15);
 
 pub struct DebugProbeManager {
     mode: AtomicU8,
     daemon: Arc<DaemonClient>,
-    probe_rs_handle: Mutex<Option<PersistentArmHandle>>,
+    probe_rs_handle: Arc<Mutex<Option<PersistentArmHandle>>>,
 }
 
 impl DebugProbeManager {
     pub fn new(daemon: Arc<DaemonClient>) -> Self {
+        let probe_rs_handle: Arc<Mutex<Option<PersistentArmHandle>>> = Arc::new(Mutex::new(None));
+        // Background idle-TTL reaper: releases USB probe handle after 15s inactivity
+        // so external MCP agents (Claude/Cursor/Antigravity) can claim the probe without contention.
+        let handle_ref = Arc::clone(&probe_rs_handle);
+        std::thread::Builder::new()
+            .name("probe-rs-idle-reaper".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(3));
+                if let Ok(mut guard) = handle_ref.lock() {
+                    if let Some(h) = guard.as_ref() {
+                        if h.last_used.elapsed() >= PROBE_RS_IDLE_TTL {
+                            *guard = None;
+                        }
+                    }
+                }
+            })
+            .ok();
+
         Self {
             mode: AtomicU8::new(DebugBackendMode::PyOcd as u8),
             daemon,
-            probe_rs_handle: Mutex::new(None),
+            probe_rs_handle,
         }
     }
 
@@ -182,9 +203,11 @@ impl DebugProbeManager {
                     *guard = Some(PersistentArmHandle {
                         iface: initialized,
                         speed_khz: swd_khz,
+                        last_used: Instant::now(),
                     });
                 }
                 let handle = guard.as_mut().unwrap();
+                handle.last_used = Instant::now();
                 let ap = FullyQualifiedApAddress::v1_with_default_dp(0);
                 let res = (|| -> Result<(), String> {
                     let mut mem = handle
@@ -299,10 +322,12 @@ impl DebugProbeManager {
             *guard = Some(PersistentArmHandle {
                 iface: initialized,
                 speed_khz: swd_khz,
+                last_used: Instant::now(),
             });
         }
 
         let handle = guard.as_mut().unwrap();
+        handle.last_used = Instant::now();
         let ap = FullyQualifiedApAddress::v1_with_default_dp(0);
         let read_result = (|| -> Result<Vec<u8>, String> {
             let mut mem = handle
