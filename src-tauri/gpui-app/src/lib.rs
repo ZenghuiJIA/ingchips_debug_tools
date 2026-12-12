@@ -131,15 +131,31 @@ mod tests {
             app.backend.debug_probe.set_mode(DebugBackendMode::ProbeRsHybrid);
             assert_eq!(app.backend.debug_probe.mode(), DebugBackendMode::ProbeRsHybrid);
             app.backend.debug_probe.set_mode(DebugBackendMode::PyOcd);
+
+            // Virtual Serial VCOM0 <-> VCOM1 loopback regression + JustFloat telemetry
+            let ports = app.backend.serial.list_ports();
+            assert!(ports.iter().any(|p| p.port_name == "VCOM0"));
+            assert!(ports.iter().any(|p| p.port_name == "VCOM1"));
+            app.backend.serial.open("VCOM0", 115200, false).unwrap();
+            app.backend.serial.open("VCOM1", 115200, false).unwrap();
+            app.backend.serial.send("VCOM0", b"PWM=750\r\n").unwrap();
+            app.backend.serial.send("VCOM1", b"vbat:3.32, temp:27.5\r\n").unwrap();
+            app.backend.serial.close_all();
+
+            // Open VOFA+ ControlPad & Custom Protocol tabs to verify rendering
+            app.terminal.update(cx, |term, cx| {
+                term.add_tab(crate::views::serial_terminal::RightDrawer::ControlPad, window, cx);
+                term.add_tab(crate::views::serial_terminal::RightDrawer::Protocol, window, cx);
+            });
             cx.notify();
         });
         cx.run_until_parked();
 
-        // Waveform plotter: step 50Hz simulation
+        // Waveform plotter: verify virtual serial telemetry channels arrived + step 50Hz simulation
         app_entity.update(cx, |app, cx| {
             app.select_tab(AppTab::Plotter, cx);
             app.plotter.update(cx, |plot, cx| {
-                assert_eq!(plot.channel_count(), 3);
+                assert!(plot.channel_count() >= 6); // 3 default + PWM/vbat/temp from VCOM loopback!
                 plot.step_simulation();
                 cx.notify();
             });

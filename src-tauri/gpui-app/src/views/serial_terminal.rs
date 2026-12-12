@@ -14,7 +14,10 @@ use gpui_component::{
 use hil_desktop_core::{
     checksum::{format_hex_bytes, ChecksumAlgo},
     modbus::{build_ascii_request, build_rtu_request, ModbusFunction},
-    serial::{encode_command, DeviceKind, LineEnding, PortInfo, SerialFraming},
+    serial::{
+        encode_command, encode_custom_protocol_frame, CustomProtoField, CustomProtoFieldKind,
+        DeviceKind, LineEnding, PortInfo, SerialFraming,
+    },
     BackendEvent, DesktopBackend,
 };
 use std::collections::VecDeque;
@@ -76,10 +79,48 @@ impl SessionTransport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightDrawer {
     None,
+    ControlPad,
+    Protocol,
     CommandGroup,
     Triggers,
     Modbus,
     IngFlash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlWidgetKind {
+    Switch,
+    Slider,
+    Number,
+    Button,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlWidget {
+    pub name: String,
+    pub kind: ControlWidgetKind,
+    pub template: String,
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub unit: String,
+}
+
+impl ControlWidget {
+    pub fn render_command(&self) -> String {
+        let val_str = match self.kind {
+            ControlWidgetKind::Switch => if self.value != 0.0 { "1".to_string() } else { "0".to_string() },
+            _ => {
+                if (self.value.fract()).abs() < 1e-6 {
+                    format!("{}", self.value as i64)
+                } else {
+                    format!("{:.2}", self.value)
+                }
+            }
+        };
+        self.template.replace("{{val}}", &val_str)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +165,19 @@ pub struct SerialSessionPane {
     line_ending: LineEnding,
     checksum_algo: ChecksumAlgo,
     drawer: RightDrawer,
+    last_drawer: RightDrawer,
+    control_widgets: Vec<ControlWidget>,
+    widget_auto_send: bool,
+    widget_tpl_input: Entity<InputState>,
+    proto_header: String,
+    proto_tail: String,
+    proto_checksum: ChecksumAlgo,
+    proto_auto_send: bool,
+    proto_fields: Vec<CustomProtoField>,
+    repeat_enabled: bool,
+    repeat_interval_idx: usize,
+    repeat_ticks: u32,
+    repeat_sent_count: usize,
     rx_bytes: Arc<AtomicUsize>,
     rx_dirty: Arc<AtomicBool>,
     tx_bytes: usize,
@@ -179,6 +233,7 @@ impl SerialSessionPane {
         let custom_baud_input = cx.new(|cx| InputState::new(window, cx).placeholder("自定义波特率"));
         let trig_kw_input = cx.new(|cx| InputState::new(window, cx).placeholder("匹配关键词 (如 OK)"));
         let trig_reply_input = cx.new(|cx| InputState::new(window, cx).placeholder("自动回复 (可选)"));
+        let widget_tpl_input = cx.new(|cx| InputState::new(window, cx).placeholder("模板 (如 SERVO={{val}})"));
         let custom_triggers: Arc<Mutex<Vec<CustomTriggerRule>>> = Arc::new(Mutex::new(Vec::new()));
         let ports = backend.serial.list_ports();
         let selected_port_idx = if ports.is_empty() {
@@ -308,7 +363,22 @@ impl SerialSessionPane {
                 cx.background_executor().timer(Duration::from_millis(60)).await;
                 let keep = this
                     .update(cx, |view, cx| {
-                        if view.rx_dirty.swap(false, Ordering::AcqRel) {
+                        let mut need_notify = view.rx_dirty.swap(false, Ordering::AcqRel);
+                        if view.repeat_enabled {
+                            let periods = [2u32, 5, 10, 20]; // 100ms, 250ms, 500ms, 1000ms
+                            let target_ticks = periods[view.repeat_interval_idx % periods.len()];
+                            view.repeat_ticks += 1;
+                            if view.repeat_ticks >= target_ticks {
+                                view.repeat_ticks = 0;
+                                let payload = view.cmd_input.read(cx).value().to_string();
+                                if !payload.trim().is_empty() {
+                                    view.repeat_sent_count += 1;
+                                    view.send_payload(&payload, cx);
+                                    need_notify = false;
+                                }
+                            }
+                        }
+                        if need_notify {
                             cx.notify();
                         }
                         true
@@ -348,6 +418,69 @@ impl SerialSessionPane {
             line_ending: LineEnding::Crlf,
             checksum_algo: ChecksumAlgo::None,
             drawer: default_drawer,
+            last_drawer: if default_drawer == RightDrawer::None {
+                RightDrawer::ControlPad
+            } else {
+                default_drawer
+            },
+            control_widgets: vec![
+                ControlWidget {
+                    name: "LED 指示灯".into(),
+                    kind: ControlWidgetKind::Switch,
+                    template: "LED={{val}}".into(),
+                    value: 1.0,
+                    min: 0.0,
+                    max: 1.0,
+                    step: 1.0,
+                    unit: String::new(),
+                },
+                ControlWidget {
+                    name: "PWM 占空比".into(),
+                    kind: ControlWidgetKind::Slider,
+                    template: "PWM={{val}}".into(),
+                    value: 350.0,
+                    min: 0.0,
+                    max: 1000.0,
+                    step: 50.0,
+                    unit: "‰".into(),
+                },
+                ControlWidget {
+                    name: "PID Kp 增益".into(),
+                    kind: ControlWidgetKind::Number,
+                    template: "KP={{val}}".into(),
+                    value: 25.0,
+                    min: 0.0,
+                    max: 200.0,
+                    step: 5.0,
+                    unit: String::new(),
+                },
+                ControlWidget {
+                    name: "电机急停".into(),
+                    kind: ControlWidgetKind::Button,
+                    template: "MOTOR=STOP".into(),
+                    value: 0.0,
+                    min: 0.0,
+                    max: 1.0,
+                    step: 1.0,
+                    unit: String::new(),
+                },
+            ],
+            widget_auto_send: true,
+            widget_tpl_input,
+            proto_header: "AA 55".into(),
+            proto_tail: "0D 0A".into(),
+            proto_checksum: ChecksumAlgo::Sum8,
+            proto_auto_send: false,
+            proto_fields: vec![
+                CustomProtoField { name: "CMD".into(), kind: CustomProtoFieldKind::U8, value: 1.0 },
+                CustomProtoField { name: "PWM".into(), kind: CustomProtoFieldKind::U16Le, value: 350.0 },
+                CustomProtoField { name: "LED".into(), kind: CustomProtoFieldKind::Bool, value: 1.0 },
+                CustomProtoField { name: "TARGET".into(), kind: CustomProtoFieldKind::I16Le, value: 1200.0 },
+            ],
+            repeat_enabled: false,
+            repeat_interval_idx: 2,
+            repeat_ticks: 0,
+            repeat_sent_count: 0,
             rx_bytes,
             rx_dirty,
             tx_bytes: 0,
@@ -733,6 +866,410 @@ impl SerialSessionPane {
         cx.notify();
     }
 
+    fn toggle_drawer(&mut self, target: RightDrawer, cx: &mut Context<Self>) {
+        if self.drawer == target {
+            self.drawer = RightDrawer::None;
+        } else {
+            self.drawer = target;
+            if target != RightDrawer::None {
+                self.last_drawer = target;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_drawer_collapse(&mut self, cx: &mut Context<Self>) {
+        if self.drawer == RightDrawer::None {
+            self.drawer = if self.last_drawer == RightDrawer::None {
+                RightDrawer::ControlPad
+            } else {
+                self.last_drawer
+            };
+        } else {
+            self.last_drawer = self.drawer;
+            self.drawer = RightDrawer::None;
+        }
+        cx.notify();
+    }
+
+    fn send_protocol_frame(&mut self, cx: &mut Context<Self>) {
+        match encode_custom_protocol_frame(
+            &self.proto_header,
+            &self.proto_fields,
+            self.proto_checksum,
+            &self.proto_tail,
+        ) {
+            Ok(frame) => {
+                let hex = format_hex_bytes(&frame);
+                let prev_eol = self.line_ending;
+                let prev_ck = self.checksum_algo;
+                self.line_ending = LineEnding::Hex;
+                self.checksum_algo = ChecksumAlgo::None;
+                self.send_payload(&hex, cx);
+                self.line_ending = prev_eol;
+                self.checksum_algo = prev_ck;
+            }
+            Err(e) => {
+                self.backend.notify_error(format!("自定义协议帧编码失败: {}", e));
+            }
+        }
+    }
+
+    fn render_control_pad_drawer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let card_bg = theme.secondary;
+        let id_base = self.tab_id * 100;
+        let auto_send = self.widget_auto_send;
+        let emerald: Hsla = rgb(0x10b981).into();
+        let sky: Hsla = rgb(0x38bdf8).into();
+        v_flex()
+            .w(px(295.))
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .bg(card_bg)
+            .p_2p5()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().font_bold().text_color(emerald).child(loc_text(
+                        "VOFA+ 控件发指令面板",
+                        "VOFA+ 控件發指令面板",
+                        "VOFA+ Control Widgets",
+                    )))
+                    .child({
+                        let b = Button::new(("wgt-auto", id_base))
+                            .xsmall()
+                            .label(if auto_send { "修改即发:开" } else { "修改即发:关" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.widget_auto_send = !this.widget_auto_send;
+                                cx.notify();
+                            }));
+                        if auto_send { b.primary() } else { b.ghost() }
+                    }),
+            )
+            .child(
+                v_flex()
+                    .p_2()
+                    .gap_1p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(theme.background)
+                    .child(Input::new(&self.widget_tpl_input).xsmall())
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Button::new(("wgt-add-sw", id_base)).xsmall().label("+开关").on_click(cx.listener(|this, _, window, cx| {
+                                let tpl = this.widget_tpl_input.read(cx).value().trim().to_string();
+                                let tpl = if tpl.is_empty() { format!("SW{}={{{{val}}}}", this.control_widgets.len() + 1) } else { tpl };
+                                this.control_widgets.push(ControlWidget {
+                                    name: format!("开关 #{}", this.control_widgets.len() + 1),
+                                    kind: ControlWidgetKind::Switch,
+                                    template: tpl,
+                                    value: 0.0, min: 0.0, max: 1.0, step: 1.0, unit: String::new(),
+                                });
+                                this.widget_tpl_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            })))
+                            .child(Button::new(("wgt-add-sl", id_base)).xsmall().label("+滑块").on_click(cx.listener(|this, _, window, cx| {
+                                let tpl = this.widget_tpl_input.read(cx).value().trim().to_string();
+                                let tpl = if tpl.is_empty() { format!("VAL{}={{{{val}}}}", this.control_widgets.len() + 1) } else { tpl };
+                                this.control_widgets.push(ControlWidget {
+                                    name: format!("滑块 #{}", this.control_widgets.len() + 1),
+                                    kind: ControlWidgetKind::Slider,
+                                    template: tpl,
+                                    value: 50.0, min: 0.0, max: 100.0, step: 10.0, unit: "%".into(),
+                                });
+                                this.widget_tpl_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            })))
+                            .child(Button::new(("wgt-add-bt", id_base)).xsmall().label("+按钮").on_click(cx.listener(|this, _, window, cx| {
+                                let tpl = this.widget_tpl_input.read(cx).value().trim().to_string();
+                                let tpl = if tpl.is_empty() { "AT+PING".into() } else { tpl };
+                                this.control_widgets.push(ControlWidget {
+                                    name: format!("按钮 #{}", this.control_widgets.len() + 1),
+                                    kind: ControlWidgetKind::Button,
+                                    template: tpl,
+                                    value: 0.0, min: 0.0, max: 1.0, step: 1.0, unit: String::new(),
+                                });
+                                this.widget_tpl_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            }))),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("wgt-scroll", id_base))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .children(self.control_widgets.iter().enumerate().map(|(i, w)| {
+                                let cmd_preview = w.render_command();
+                                let pct = if (w.max - w.min).abs() > 1e-6 {
+                                    ((w.value - w.min) / (w.max - w.min)).clamp(0.0, 1.0) as f32
+                                } else {
+                                    0.0
+                                };
+                                v_flex()
+                                    .p_2()
+                                    .gap_1p5()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(theme.background)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(div().text_xs().font_semibold().child(w.name.clone()))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(div().font_family(theme.mono_font_family.clone()).text_size(px(10.)).text_color(sky).child(cmd_preview.clone()))
+                                                    .child(Button::new(("wgt-del", id_base + i)).xsmall().ghost().icon(IconName::Close).on_click(cx.listener(move |this, _, _, cx| {
+                                                        if i < this.control_widgets.len() {
+                                                            this.control_widgets.remove(i);
+                                                            cx.notify();
+                                                        }
+                                                    }))),
+                                            ),
+                                    )
+                                    .child(match w.kind {
+                                        ControlWidgetKind::Switch => {
+                                            let is_on = w.value != 0.0;
+                                            let b = Button::new(("wgt-sw", id_base + i))
+                                                .xsmall()
+                                                .label(if is_on { "ON (1) · 点击关闭" } else { "OFF (0) · 点击开启" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(w) = this.control_widgets.get_mut(i) {
+                                                        w.value = if w.value != 0.0 { 0.0 } else { 1.0 };
+                                                        let cmd = w.render_command();
+                                                        if this.widget_auto_send {
+                                                            this.send_payload(&cmd, cx);
+                                                            return;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }));
+                                            (if is_on { b.primary() } else { b }).into_any_element()
+                                        }
+                                        ControlWidgetKind::Button => Button::new(("wgt-btn", id_base + i))
+                                            .xsmall()
+                                            .primary()
+                                            .label(format!("立即发送: {}", cmd_preview))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(w) = this.control_widgets.get(i) {
+                                                    let cmd = w.render_command();
+                                                    this.send_payload(&cmd, cx);
+                                                }
+                                            }))
+                                            .into_any_element(),
+                                        ControlWidgetKind::Slider | ControlWidgetKind::Number => v_flex()
+                                            .gap_1()
+                                            .when(w.kind == ControlWidgetKind::Slider, |this| {
+                                                this.child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(6.))
+                                                        .rounded_full()
+                                                        .bg(border)
+                                                        .overflow_hidden()
+                                                        .child(div().h_full().w(relative(pct)).bg(emerald)),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .child(Button::new(("wgt-dec", id_base + i)).xsmall().label("-").on_click(cx.listener(move |this, _, _, cx| {
+                                                                if let Some(w) = this.control_widgets.get_mut(i) {
+                                                                    w.value = (w.value - w.step).max(w.min);
+                                                                    let cmd = w.render_command();
+                                                                    if this.widget_auto_send {
+                                                                        this.send_payload(&cmd, cx);
+                                                                        return;
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            })))
+                                                            .child(Button::new(("wgt-inc", id_base + i)).xsmall().label("+").on_click(cx.listener(move |this, _, _, cx| {
+                                                                if let Some(w) = this.control_widgets.get_mut(i) {
+                                                                    w.value = (w.value + w.step).min(w.max);
+                                                                    let cmd = w.render_command();
+                                                                    if this.widget_auto_send {
+                                                                        this.send_payload(&cmd, cx);
+                                                                        return;
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            }))),
+                                                    )
+                                                    .child(div().font_family(theme.mono_font_family.clone()).text_xs().font_bold().child(format!("{:.0}{}", w.value, w.unit)))
+                                                    .child(Button::new(("wgt-snd", id_base + i)).xsmall().ghost().label("发").on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(w) = this.control_widgets.get(i) {
+                                                            let cmd = w.render_command();
+                                                            this.send_payload(&cmd, cx);
+                                                        }
+                                                    }))),
+                                            )
+                                            .into_any_element(),
+                                    })
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_protocol_drawer(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let card_bg = theme.secondary;
+        let id_base = self.tab_id * 100;
+        let preview = encode_custom_protocol_frame(
+            &self.proto_header,
+            &self.proto_fields,
+            self.proto_checksum,
+            &self.proto_tail,
+        )
+        .map(|b| format_hex_bytes(&b))
+        .unwrap_or_else(|e| format!("ERR: {}", e));
+        let purple: Hsla = rgb(0xa855f7).into();
+        v_flex()
+            .w(px(295.))
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .bg(card_bg)
+            .p_2p5()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().font_bold().text_color(purple).child(loc_text(
+                        "自定义二进制协议帧",
+                        "自訂二進位協定幀",
+                        "Custom Binary Protocol",
+                    )))
+                    .child({
+                        let b = Button::new(("pr-auto", id_base))
+                            .xsmall()
+                            .label(if self.proto_auto_send { "联动发:开" } else { "联动发:关" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.proto_auto_send = !this.proto_auto_send;
+                                cx.notify();
+                            }));
+                        if self.proto_auto_send { b.primary() } else { b.ghost() }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(Tag::secondary().xsmall().child(format!("头: {}", self.proto_header)))
+                    .child(
+                        Button::new(("pr-ck", id_base))
+                            .xsmall()
+                            .label(format!("校验: {}", self.proto_checksum.label()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.proto_checksum = match this.proto_checksum {
+                                    ChecksumAlgo::None => ChecksumAlgo::Sum8,
+                                    ChecksumAlgo::Sum8 => ChecksumAlgo::Xor8,
+                                    ChecksumAlgo::Xor8 => ChecksumAlgo::Crc16Modbus,
+                                    _ => ChecksumAlgo::None,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("pr-tl", id_base))
+                            .xsmall()
+                            .ghost()
+                            .label(if self.proto_tail.is_empty() { "尾: 无" } else { "尾: 0D 0A" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.proto_tail = if this.proto_tail.is_empty() { "0D 0A".into() } else { String::new() };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(("pr-fields-scroll", id_base))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .children(self.proto_fields.iter().enumerate().map(|(i, f)| {
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(theme.background)
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(div().text_xs().font_semibold().child(format!("{} ({})", f.name, f.kind.label())))
+                                            .child(div().font_family(theme.mono_font_family.clone()).text_size(px(10.5)).text_color(purple).child(format!("{:.0}", f.value))),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(Button::new(("prf-dec", id_base + i)).xsmall().label("-").on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(fld) = this.proto_fields.get_mut(i) {
+                                                    let step = match fld.kind { CustomProtoFieldKind::Bool => 1.0, CustomProtoFieldKind::U8 => 1.0, _ => 50.0 };
+                                                    fld.value = if fld.kind == CustomProtoFieldKind::Bool { 0.0 } else { fld.value - step };
+                                                }
+                                                if this.proto_auto_send { this.send_protocol_frame(cx); } else { cx.notify(); }
+                                            })))
+                                            .child(Button::new(("prf-inc", id_base + i)).xsmall().label("+").on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(fld) = this.proto_fields.get_mut(i) {
+                                                    let step = match fld.kind { CustomProtoFieldKind::Bool => 1.0, CustomProtoFieldKind::U8 => 1.0, _ => 50.0 };
+                                                    fld.value = if fld.kind == CustomProtoFieldKind::Bool { 1.0 } else { fld.value + step };
+                                                }
+                                                if this.proto_auto_send { this.send_protocol_frame(cx); } else { cx.notify(); }
+                                            }))),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(theme.background)
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(px(10.5))
+                    .text_color(rgb(0x10b981))
+                    .child(format!("HEX: {}", preview)),
+            )
+            .child(
+                Button::new(("pr-send", id_base))
+                    .small()
+                    .primary()
+                    .label("发送自定义协议帧")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_protocol_frame(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -742,6 +1279,8 @@ impl SerialSessionPane {
 
         match self.drawer {
             RightDrawer::None => div().into_any_element(),
+            RightDrawer::ControlPad => self.render_control_pad_drawer(cx),
+            RightDrawer::Protocol => self.render_protocol_drawer(cx),
             RightDrawer::CommandGroup => {
                 let preset_count = self.custom_presets.len();
                 v_flex()
@@ -1457,30 +1996,38 @@ impl Render for SerialSessionPane {
                             .gap_1()
                             .items_center()
                             .child({
+                                let b = Button::new(("drw-ctl", id_base)).xsmall().label("控件").on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_drawer(RightDrawer::ControlPad, cx);
+                                }));
+                                if self.drawer == RightDrawer::ControlPad { b.primary() } else { b.ghost() }
+                            })
+                            .child({
+                                let b = Button::new(("drw-pro", id_base)).xsmall().label("协议").on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_drawer(RightDrawer::Protocol, cx);
+                                }));
+                                if self.drawer == RightDrawer::Protocol { b.primary() } else { b.ghost() }
+                            })
+                            .child({
                                 let b = Button::new(("drw-cmd", id_base)).xsmall().label("命令组").on_click(cx.listener(|this, _, _, cx| {
-                                    this.drawer = if this.drawer == RightDrawer::CommandGroup { RightDrawer::None } else { RightDrawer::CommandGroup };
-                                    cx.notify();
+                                    this.toggle_drawer(RightDrawer::CommandGroup, cx);
                                 }));
                                 if self.drawer == RightDrawer::CommandGroup { b.primary() } else { b.ghost() }
                             })
                             .child({
                                 let b = Button::new(("drw-trg", id_base)).xsmall().label("触发器").on_click(cx.listener(|this, _, _, cx| {
-                                    this.drawer = if this.drawer == RightDrawer::Triggers { RightDrawer::None } else { RightDrawer::Triggers };
-                                    cx.notify();
+                                    this.toggle_drawer(RightDrawer::Triggers, cx);
                                 }));
                                 if self.drawer == RightDrawer::Triggers { b.primary() } else { b.ghost() }
                             })
                             .child({
                                 let b = Button::new(("drw-mb", id_base)).xsmall().label("Modbus").on_click(cx.listener(|this, _, _, cx| {
-                                    this.drawer = if this.drawer == RightDrawer::Modbus { RightDrawer::None } else { RightDrawer::Modbus };
-                                    cx.notify();
+                                    this.toggle_drawer(RightDrawer::Modbus, cx);
                                 }));
                                 if self.drawer == RightDrawer::Modbus { b.primary() } else { b.ghost() }
                             })
                             .child({
                                 let b = Button::new(("drw-ing", id_base)).xsmall().label("ING烧录").on_click(cx.listener(|this, _, _, cx| {
-                                    this.drawer = if this.drawer == RightDrawer::IngFlash { RightDrawer::None } else { RightDrawer::IngFlash };
-                                    cx.notify();
+                                    this.toggle_drawer(RightDrawer::IngFlash, cx);
                                 }));
                                 if self.drawer == RightDrawer::IngFlash { b.primary() } else { b.ghost() }
                             }),
@@ -1807,6 +2354,38 @@ impl Render for SerialSessionPane {
                                                         cx.notify();
                                                     })),
                                             )
+                                            .child({
+                                                let ms_labels = ["100ms", "250ms", "500ms", "1s"];
+                                                let ms = ms_labels[self.repeat_interval_idx % ms_labels.len()];
+                                                h_flex()
+                                                    .gap_0p5()
+                                                    .items_center()
+                                                    .child({
+                                                        let b = Button::new(("rep-tog", id_base))
+                                                            .xsmall()
+                                                            .label(if self.repeat_enabled {
+                                                                format!("定时({})", self.repeat_sent_count)
+                                                            } else {
+                                                                "定时发".into()
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.repeat_enabled = !this.repeat_enabled;
+                                                                this.repeat_ticks = 0;
+                                                                cx.notify();
+                                                            }));
+                                                        if self.repeat_enabled { b.primary() } else { b.ghost() }
+                                                    })
+                                                    .child(
+                                                        Button::new(("rep-ms", id_base))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label(ms)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.repeat_interval_idx = (this.repeat_interval_idx + 1) % 4;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                            })
                                             .child(
                                                 Button::new(("send", id_base))
                                                     .xsmall()
@@ -1849,6 +2428,31 @@ impl Render for SerialSessionPane {
                                                     .child(format!("{} 条日志", self.logs.lock().unwrap().len())),
                                             ),
                                     ),
+                            ),
+                    )
+                    // Collapsible Drawer Edge Handle (◀ expand / ▶ collapse)
+                    .child(
+                        div()
+                            .id(("drw-collapse-handle", id_base))
+                            .w(px(16.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .border_l_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .hover(|s| s.bg(theme.primary.opacity(0.18)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_drawer_collapse(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_bold()
+                                    .text_color(if self.drawer == RightDrawer::None { theme.primary } else { muted_fg })
+                                    .child(if self.drawer == RightDrawer::None { "◀" } else { "▶" }),
                             ),
                     )
                     .child(self.render_drawer(cx)),
