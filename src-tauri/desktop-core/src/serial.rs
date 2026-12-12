@@ -625,19 +625,40 @@ impl SerialService {
     }
 
     fn simulate_virtual_mcu_reply(data: &[u8]) -> Vec<u8> {
+        if data == [0x03] {
+            return b"^C\r\n\x1b[1;32mroot@ingchips\x1b[0m:\x1b[1;34m~\x1b[0m# ".to_vec();
+        }
+        if data == [0x09] {
+            return b"\r\n\x1b[36mhelp  ls  ansi  AT+VER  AT+STAT?  clear\x1b[0m\r\n\x1b[1;32mroot@ingchips\x1b[0m:\x1b[1;34m~\x1b[0m# ".to_vec();
+        }
+        if data == [0x0C] {
+            return b"\x1b[2J\x1b[1;32mroot@ingchips\x1b[0m:\x1b[1;34m~\x1b[0m# ".to_vec();
+        }
+        if data == b"\r" || data == b"\n" {
+            return b"\r\n\x1b[1;32mroot@ingchips\x1b[0m:\x1b[1;34m~\x1b[0m# ".to_vec();
+        }
         if data.len() >= 2 && data[0] == 0xAA && data[1] == 0x55 {
-            return format!("[VMCU ACK] Custom Frame OK ({} B)\r\n", data.len()).into_bytes();
+            return format!("\x1b[1;32m[VMCU ACK]\x1b[0m Custom Frame OK ({} B)\r\n", data.len()).into_bytes();
         }
         let s = String::from_utf8_lossy(data);
         let trimmed = s.trim();
         let reply = if trimmed.eq_ignore_ascii_case("AT") {
-            "OK\r\n".to_string()
+            "\x1b[32mOK\x1b[0m\r\n".to_string()
         } else if trimmed.eq_ignore_ascii_case("AT+VER") {
-            "ING9188xx-HIL-Sim v1.3.12 | READY\r\n".to_string()
+            "\x1b[1;36mING9188xx-HIL-Sim v1.3.12\x1b[0m | \x1b[1;32mREADY\x1b[0m\r\n".to_string()
         } else if trimmed.eq_ignore_ascii_case("AT+STAT?") {
             "vbat:3.31, temp:26.4, pwm:350\r\n".to_string()
+        } else if trimmed.eq_ignore_ascii_case("ls") {
+            "\x1b[1;34mbin/\x1b[0m  \x1b[1;34mdev/\x1b[0m  \x1b[1;32mfirmware.elf*\x1b[0m  \x1b[33mconfig.json\x1b[0m\r\n\x1b[1;32mroot@ingchips\x1b[0m:\x1b[1;34m~\x1b[0m# ".to_string()
+        } else if trimmed.eq_ignore_ascii_case("ansi") {
+            "\x1b[31mRED\x1b[0m \x1b[32mGREEN\x1b[0m \x1b[33mYELLOW\x1b[0m \x1b[34mBLUE\x1b[0m \x1b[35mMAGENTA\x1b[0m \x1b[36mCYAN\x1b[0m \x1b[1;37mBOLD\x1b[0m\r\n".to_string()
+        } else if trimmed.eq_ignore_ascii_case("help") {
+            "\x1b[1;36m[INGChips Shell]\x1b[0m Commands: \x1b[32mls\x1b[0m, \x1b[32mansi\x1b[0m, \x1b[32mAT+VER\x1b[0m, \x1b[32mAT+STAT?\x1b[0m, \x1b[33mCtrl+C\x1b[0m\r\n".to_string()
         } else if trimmed.starts_with("PWM=") || trimmed.starts_with("KP=") || trimmed.starts_with("LED=") || trimmed.starts_with("MOTOR=") {
-            format!("[VMCU] Applied {} | OK\r\n", trimmed)
+            format!("\x1b[32m[VMCU]\x1b[0m Applied \x1b[1;33m{}\x1b[0m | OK\r\n", trimmed)
+        } else if data.len() == 1 {
+            // Single keystroke echo in TTY mode
+            return data.to_vec();
         } else {
             format!("[VMCU ECHO] {}\r\n", trimmed)
         };

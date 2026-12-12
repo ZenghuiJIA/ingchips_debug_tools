@@ -342,20 +342,7 @@ impl MainApp {
                                         h_flex()
                                             .gap_1p5()
                                             .items_center()
-                                            .child(div().text_sm().font_bold().child(tr(self.locale, "app_title")))
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(theme.accent)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .text_color(emerald)
-                                                    .text_size(px(10.))
-                                                    .font_semibold()
-                                                    .child("GPUI NATIVE"),
-                                            ),
+                                            .child(div().text_sm().font_bold().child(tr(self.locale, "app_title"))),
                                     )
                                     .child(
                                         h_flex()
@@ -416,20 +403,6 @@ impl MainApp {
                                 this.child(div().text_size(px(10.)).text_color(cyan).child(format!("({})", note)))
                             }),
                     ),
-            )
-            // Center: Hardware Safety Notice Pill
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_full()
-                    .bg(theme.background)
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(emerald))
-                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(tr(self.locale, "pin_notice"))),
             )
             // Right: Active Connections + Theme + Locale + Settings
             .child(
@@ -617,7 +590,6 @@ impl MainApp {
                     .child("•")
                     .child("MCP stdio RPC 2.0"),
             )
-            .child(div().child(tr(self.locale, "footer_truth")))
     }
 
     fn render_active_workspace(&self) -> gpui::AnyElement {

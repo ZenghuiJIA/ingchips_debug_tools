@@ -1,3 +1,4 @@
+pub mod ansi;
 pub mod firmware_tools;
 pub mod hil_and_ai;
 pub mod radix_calculator;

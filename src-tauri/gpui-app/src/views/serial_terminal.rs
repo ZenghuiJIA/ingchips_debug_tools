@@ -1,8 +1,9 @@
 use crate::i18n::{loc_text, tr, Locale};
+use crate::views::ansi::{parse_ansi_spans, TtyScreenBuffer};
 use gpui::{
-    div, prelude::*, px, relative, rgb, uniform_list, ClipboardItem, Context, Entity, Hsla,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ScrollStrategy, SharedString, Subscription,
-    UniformListScrollHandle, Window,
+    div, prelude::*, px, relative, rgb, uniform_list, ClipboardItem, Context, Entity, FocusHandle,
+    Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ScrollStrategy, SharedString,
+    Subscription, UniformListScrollHandle, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -159,6 +160,15 @@ pub struct SerialSessionPane {
     dtr: bool,
     rts: bool,
     hex_mode: bool,
+    tty_mode: bool,
+    local_echo: bool,
+    paused: bool,
+    frozen_logs: Vec<Arc<LogEntry>>,
+    auto_reconnect: bool,
+    reconnect_pending: Arc<AtomicBool>,
+    reconnect_ticks: u32,
+    tty_buffer: Arc<Mutex<TtyScreenBuffer>>,
+    tty_focus: FocusHandle,
     show_timestamp: bool,
     auto_scroll: bool,
     keep_input: bool,
@@ -259,8 +269,14 @@ impl SerialSessionPane {
         let rx_dirty = Arc::new(AtomicBool::new(false));
         let trigger_1_enabled = Arc::new(AtomicBool::new(true));
         let trigger_2_enabled = Arc::new(AtomicBool::new(true));
+        let tty_buffer = Arc::new(Mutex::new(TtyScreenBuffer::new(1000)));
+        let tty_focus = cx.focus_handle();
+        let reconnect_pending = Arc::new(AtomicBool::new(false));
 
         let logs_ref = Arc::clone(&logs);
+        let tty_ref = Arc::clone(&tty_buffer);
+        let reconn_ref = Arc::clone(&reconnect_pending);
+        let conn_ref = Arc::clone(&is_connected);
         let rx_bytes_ref = Arc::clone(&rx_bytes);
         let rx_dirty_ref = Arc::clone(&rx_dirty);
         let port_filter_ref = Arc::clone(&active_port_filter);
@@ -271,70 +287,85 @@ impl SerialSessionPane {
         let sim_port_tag = format!("SIM{}", tab_id);
 
         let sub_id = backend.events.subscribe(move |ev| {
-            if let BackendEvent::SerialRx(rx) = ev {
-                let target_port = port_filter_ref.lock().unwrap().clone();
-                let matches_port = rx.port.as_ref() == sim_port_tag
-                    || target_port.as_deref() == Some(rx.port.as_ref());
-                if !matches_port {
+            match ev {
+                BackendEvent::SerialDisconnected { port, reason } => {
+                    let target_port = port_filter_ref.lock().unwrap().clone();
+                    if target_port.as_deref() == Some(port.as_str()) {
+                        conn_ref.store(false, Ordering::Relaxed);
+                        if !reason.contains("用户主动断开") {
+                            reconn_ref.store(true, Ordering::Release);
+                        }
+                        rx_dirty_ref.store(true, Ordering::Release);
+                    }
                     return;
                 }
-                rx_bytes_ref.fetch_add(rx.data.len(), Ordering::Relaxed);
-                let text_owned = String::from_utf8_lossy(&rx.data).into_owned();
-                let mut q = logs_ref.lock().unwrap();
-                if q.len() >= MAX_LOG_LINES {
-                    q.pop_front();
-                }
-                q.push_back(Arc::new(LogEntry {
-                    direction: "RX",
-                    text: text_owned.clone().into(),
-                    raw: Arc::clone(&rx.data),
-                    timestamp_ms: rx.timestamp_ms,
-                }));
-                if trig1_ref.load(Ordering::Relaxed) && text_owned.contains("READY") {
+                BackendEvent::SerialRx(rx) => {
+                    let target_port = port_filter_ref.lock().unwrap().clone();
+                    let matches_port = rx.port.as_ref() == sim_port_tag
+                        || target_port.as_deref() == Some(rx.port.as_ref());
+                    if !matches_port {
+                        return;
+                    }
+                    rx_bytes_ref.fetch_add(rx.data.len(), Ordering::Relaxed);
+                    tty_ref.lock().unwrap().feed_bytes(&rx.data);
+                    let text_owned = String::from_utf8_lossy(&rx.data).into_owned();
+                    let mut q = logs_ref.lock().unwrap();
+                    if q.len() >= MAX_LOG_LINES {
+                        q.pop_front();
+                    }
                     q.push_back(Arc::new(LogEntry {
-                        direction: "SYS",
-                        text: "[Trigger #1] 命中 READY → 建议回复 AT+START".into(),
-                        raw: Arc::from(&[][..]),
+                        direction: "RX",
+                        text: text_owned.clone().into(),
+                        raw: Arc::clone(&rx.data),
                         timestamp_ms: rx.timestamp_ms,
                     }));
-                }
-                if trig2_ref.load(Ordering::Relaxed) && text_owned.contains("ERR:") {
-                    q.push_back(Arc::new(LogEntry {
-                        direction: "ERR",
-                        text: format!("[Trigger #2] 捕获异常帧: {}", text_owned.trim()).into(),
-                        raw: Arc::from(&[][..]),
-                        timestamp_ms: rx.timestamp_ms,
-                    }));
-                }
-                let matched_replies: Vec<(String, String)> = {
-                    let rules = custom_trigs_ref.lock().unwrap();
-                    rules
-                        .iter()
-                        .filter(|r| r.enabled && !r.keyword.is_empty() && text_owned.contains(&r.keyword))
-                        .map(|r| (r.keyword.clone(), r.reply.clone()))
-                        .collect()
-                };
-                for (kw, reply) in matched_replies {
-                    q.push_back(Arc::new(LogEntry {
-                        direction: "SYS",
-                        text: if reply.is_empty() {
-                            format!("[自定义触发] 命中关键词 \"{}\"", kw)
-                        } else {
-                            format!("[自定义触发] 命中 \"{}\" → 自动回复: {}", kw, reply)
-                        }
-                        .into(),
-                        raw: Arc::from(&[][..]),
-                        timestamp_ms: rx.timestamp_ms,
-                    }));
-                    if !reply.is_empty() {
-                        if let Some(ref p) = target_port {
-                            let mut bytes = reply.into_bytes();
-                            bytes.extend_from_slice(b"\r\n");
-                            let _ = backend_trig.serial.send(p, &bytes);
+                    if trig1_ref.load(Ordering::Relaxed) && text_owned.contains("READY") {
+                        q.push_back(Arc::new(LogEntry {
+                            direction: "SYS",
+                            text: "[Trigger #1] 命中 READY → 建议回复 AT+START".into(),
+                            raw: Arc::from(&[][..]),
+                            timestamp_ms: rx.timestamp_ms,
+                        }));
+                    }
+                    if trig2_ref.load(Ordering::Relaxed) && text_owned.contains("ERR:") {
+                        q.push_back(Arc::new(LogEntry {
+                            direction: "ERR",
+                            text: format!("[Trigger #2] 捕获异常帧: {}", text_owned.trim()).into(),
+                            raw: Arc::from(&[][..]),
+                            timestamp_ms: rx.timestamp_ms,
+                        }));
+                    }
+                    let matched_replies: Vec<(String, String)> = {
+                        let rules = custom_trigs_ref.lock().unwrap();
+                        rules
+                            .iter()
+                            .filter(|r| r.enabled && !r.keyword.is_empty() && text_owned.contains(&r.keyword))
+                            .map(|r| (r.keyword.clone(), r.reply.clone()))
+                            .collect()
+                    };
+                    for (kw, reply) in matched_replies {
+                        q.push_back(Arc::new(LogEntry {
+                            direction: "SYS",
+                            text: if reply.is_empty() {
+                                format!("[自定义触发] 命中关键词 \"{}\"", kw)
+                            } else {
+                                format!("[自定义触发] 命中 \"{}\" → 自动回复: {}", kw, reply)
+                            }
+                            .into(),
+                            raw: Arc::from(&[][..]),
+                            timestamp_ms: rx.timestamp_ms,
+                        }));
+                        if !reply.is_empty() {
+                            if let Some(ref p) = target_port {
+                                let mut bytes = reply.into_bytes();
+                                bytes.extend_from_slice(b"\r\n");
+                                let _ = backend_trig.serial.send(p, &bytes);
+                            }
                         }
                     }
+                    rx_dirty_ref.store(true, Ordering::Release);
                 }
-                rx_dirty_ref.store(true, Ordering::Release);
+                _ => {}
             }
         });
 
@@ -378,7 +409,29 @@ impl SerialSessionPane {
                                 }
                             }
                         }
-                        if need_notify {
+                        if view.auto_reconnect
+                            && view.transport == SessionTransport::Serial
+                            && !view.is_connected.load(Ordering::Relaxed)
+                            && view.reconnect_pending.load(Ordering::Acquire)
+                        {
+                            view.reconnect_ticks += 1;
+                            if view.reconnect_ticks >= 20 {
+                                view.reconnect_ticks = 0;
+                                let target_port = view.active_port_filter.lock().unwrap().clone();
+                                if let Some(tp) = target_port {
+                                    let refreshed = view.backend.serial.list_ports();
+                                    if let Some(pos) = refreshed.iter().position(|p| p.port_name == tp) {
+                                        view.ports = refreshed;
+                                        view.selected_port_idx = pos;
+                                        view.reconnect_pending.store(false, Ordering::Release);
+                                        view.toggle_connection(cx);
+                                        view.backend.notify_success(format!("串口 {} 已自动重连", tp));
+                                        need_notify = false;
+                                    }
+                                }
+                            }
+                        }
+                        if need_notify && !view.paused {
                             cx.notify();
                         }
                         true
@@ -412,6 +465,15 @@ impl SerialSessionPane {
             dtr: false,
             rts: false,
             hex_mode: false,
+            tty_mode: false,
+            local_echo: false,
+            paused: false,
+            frozen_logs: Vec::new(),
+            auto_reconnect: true,
+            reconnect_pending,
+            reconnect_ticks: 0,
+            tty_buffer,
+            tty_focus,
             show_timestamp: true,
             auto_scroll: true,
             keep_input: false,
@@ -626,10 +688,316 @@ impl SerialSessionPane {
         }
     }
 
+    pub fn send_raw_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.tx_bytes += bytes.len();
+        if self.local_echo {
+            self.tty_buffer.lock().unwrap().feed_bytes(bytes);
+        }
+        if self.is_connected.load(Ordering::Relaxed) {
+            if self.transport == SessionTransport::Serial {
+                if let Some(p) = self.ports.get(self.selected_port_idx).map(|p| p.port_name.clone()) {
+                    if let Err(e) = self.backend.serial.send(&p, bytes) {
+                        self.status_msg = Some(e);
+                    }
+                }
+            } else {
+                let net_tx = self.net_tx_sender.lock().unwrap().clone();
+                if let Some(tx) = net_tx {
+                    let _ = tx.send(bytes.to_vec());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_tty_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let ctrl = ev.keystroke.modifiers.control;
+        if ctrl {
+            match key {
+                "c" => {
+                    self.send_raw_bytes(&[0x03], cx);
+                    return;
+                }
+                "d" => {
+                    self.send_raw_bytes(&[0x04], cx);
+                    return;
+                }
+                "z" => {
+                    self.send_raw_bytes(&[0x1A], cx);
+                    return;
+                }
+                "l" => {
+                    self.tty_buffer.lock().unwrap().clear();
+                    self.send_raw_bytes(&[0x0C], cx);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        match key {
+            "enter" => self.send_raw_bytes(b"\r", cx),
+            "backspace" => self.send_raw_bytes(&[0x7F], cx),
+            "tab" => self.send_raw_bytes(&[0x09], cx),
+            "escape" => self.send_raw_bytes(&[0x1B], cx),
+            "up" => self.send_raw_bytes(b"\x1b[A", cx),
+            "down" => self.send_raw_bytes(b"\x1b[B", cx),
+            "right" => self.send_raw_bytes(b"\x1b[C", cx),
+            "left" => self.send_raw_bytes(b"\x1b[D", cx),
+            "space" => self.send_raw_bytes(b" ", cx),
+            _ => {
+                if let Some(ref ch) = ev.keystroke.key_char {
+                    if !ch.is_empty() {
+                        self.send_raw_bytes(ch.as_bytes(), cx);
+                    }
+                } else if key.len() == 1 {
+                    self.send_raw_bytes(key.as_bytes(), cx);
+                }
+            }
+        }
+    }
+
+    fn render_tty_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let mono_font = theme.mono_font_family.clone();
+        let id_base = self.tab_id * 100;
+        let tty_bg: Hsla = rgb(0x0b1120).into();
+        let tty_fg: Hsla = rgb(0xe2e8f0).into();
+        let tty_border: Hsla = rgb(0x1e293b).into();
+        let emerald: Hsla = rgb(0x22c55e).into();
+        let lines_snapshot: Vec<String> = self.tty_buffer.lock().unwrap().lines.clone();
+        let line_count = lines_snapshot.len();
+        let local_echo = self.local_echo;
+
+        v_flex()
+            .flex_1()
+            .size_full()
+            .bg(tty_bg)
+            .track_focus(&self.tty_focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.handle_tty_key_down(ev, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.tty_focus);
+                    cx.notify();
+                }),
+            )
+            // TTY quick status & control-key bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .justify_between()
+                    .bg(rgb(0x0f172a))
+                    .border_b_1()
+                    .border_color(tty_border)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(emerald))
+                            .child(div().text_size(px(10.5)).font_semibold().text_color(emerald).child("Linux TTY 实时交互终端 (点击此处直接键盘输入 · 支持 ANSI 彩色)"))
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Button::new(("tty-ctrlc", id_base)).xsmall().danger().label("Ctrl+C").on_click(cx.listener(|this, _, _, cx| {
+                                this.send_raw_bytes(&[0x03], cx);
+                            })))
+                            .child(Button::new(("tty-tab", id_base)).xsmall().label("Tab").on_click(cx.listener(|this, _, _, cx| {
+                                this.send_raw_bytes(&[0x09], cx);
+                            })))
+                            .child(Button::new(("tty-esc", id_base)).xsmall().ghost().label("Esc").on_click(cx.listener(|this, _, _, cx| {
+                                this.send_raw_bytes(&[0x1B], cx);
+                            })))
+                            .child(Button::new(("tty-up", id_base)).xsmall().ghost().label("↑").on_click(cx.listener(|this, _, _, cx| {
+                                this.send_raw_bytes(b"\x1b[A", cx);
+                            })))
+                            .child(Button::new(("tty-dn", id_base)).xsmall().ghost().label("↓").on_click(cx.listener(|this, _, _, cx| {
+                                this.send_raw_bytes(b"\x1b[B", cx);
+                            })))
+                            .child({
+                                let b = Button::new(("tty-echo", id_base)).xsmall().label(if local_echo { "回显:开" } else { "回显:关" }).on_click(cx.listener(|this, _, _, cx| {
+                                    this.local_echo = !this.local_echo;
+                                    cx.notify();
+                                }));
+                                if local_echo { b.primary() } else { b.ghost() }
+                            })
+                            .child(Button::new(("tty-clr", id_base)).xsmall().ghost().label("清屏").on_click(cx.listener(|this, _, _, cx| {
+                                this.tty_buffer.lock().unwrap().clear();
+                                cx.notify();
+                            }))),
+                    ),
+            )
+            // Scrollable ANSI Color Terminal Screen
+            .child(
+                div()
+                    .id(("tty-screen-scroll", id_base))
+                    .flex_1()
+                    .p_3()
+                    .overflow_y_scroll()
+                    .font_family(mono_font)
+                    .text_xs()
+                    .text_color(tty_fg)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .children(lines_snapshot.into_iter().enumerate().map(move |(idx, line)| {
+                                let is_last = idx + 1 == line_count;
+                                let spans = parse_ansi_spans(&line);
+                                h_flex()
+                                    .w_full()
+                                    .min_h(px(16.))
+                                    .items_center()
+                                    .flex_wrap()
+                                    .children(spans.into_iter().map(|sp| {
+                                        let mut el = div().child(sp.text);
+                                        if let Some(fg) = sp.fg {
+                                            el = el.text_color(fg);
+                                        }
+                                        if let Some(bg_c) = sp.bg {
+                                            el = el.bg(bg_c).px_0p5().rounded_xs();
+                                        }
+                                        if sp.bold {
+                                            el = el.font_bold();
+                                        }
+                                        el
+                                    }))
+                                    .when(is_last, |this| {
+                                        this.child(div().w(px(7.)).h(px(13.)).ml_0p5().bg(emerald.opacity(0.85)))
+                                    })
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_log_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let card_bg = theme.secondary;
+        let muted_fg = theme.muted_foreground;
+        let emerald: Hsla = rgb(0x10b981).into();
+        let mono_font = theme.mono_font_family.clone();
+        let hex_mode = self.hex_mode;
+        let show_timestamp = self.show_timestamp;
+
+        let filter_q = self.filter_input.read(cx).value().to_lowercase();
+        let logs_snapshot: Vec<Arc<LogEntry>> = if self.paused {
+            self.frozen_logs
+                .iter()
+                .filter(|e| filter_q.is_empty() || e.text.to_lowercase().contains(&filter_q))
+                .cloned()
+                .collect()
+        } else {
+            self.logs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| filter_q.is_empty() || e.text.to_lowercase().contains(&filter_q))
+                .cloned()
+                .collect()
+        };
+        let visible_count = logs_snapshot.len();
+        if self.auto_scroll && !self.paused && visible_count > 0 {
+            self.log_scroll_handle
+                .scroll_to_item(visible_count - 1, ScrollStrategy::Bottom);
+        }
+
+        uniform_list(
+            ("ser-log-list", self.tab_id),
+            visible_count,
+            move |range, _window, _cx| {
+                range
+                    .map(|line_no| {
+                        let entry = &logs_snapshot[line_no];
+                        let badge_color: Hsla = match entry.direction {
+                            "RX" => emerald,
+                            "TX" => rgb(0x38bdf8).into(),
+                            "ERR" => rgb(0xf43f5e).into(),
+                            _ => rgb(0xa1a1aa).into(),
+                        };
+                        let row = h_flex()
+                            .w_full()
+                            .px_2p5()
+                            .py_0p5()
+                            .gap_2()
+                            .items_center()
+                            .font_family(mono_font.clone())
+                            .hover(|s| s.bg(card_bg))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(34.))
+                                    .text_size(px(10.5))
+                                    .text_color(muted_fg)
+                                    .child(format!("{:04}", line_no + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(badge_color.opacity(0.18))
+                                    .text_color(badge_color)
+                                    .font_semibold()
+                                    .child(entry.direction),
+                            )
+                            .when(show_timestamp && entry.timestamp_ms > 0, |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(muted_fg)
+                                        .child(format!("[{}ms]", entry.timestamp_ms % 100_000)),
+                                )
+                            });
+                        if hex_mode && !entry.raw.is_empty() {
+                            row.child(div().flex_1().whitespace_nowrap().overflow_hidden().child(format_hex_bytes(&entry.raw)))
+                        } else {
+                            let spans = parse_ansi_spans(&entry.text);
+                            row.child(
+                                h_flex()
+                                    .flex_1()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .children(spans.into_iter().map(|sp| {
+                                        let mut el = div().child(sp.text);
+                                        if let Some(fg) = sp.fg {
+                                            el = el.text_color(fg);
+                                        }
+                                        if let Some(bg_c) = sp.bg {
+                                            el = el.bg(bg_c).px_0p5().rounded_xs();
+                                        }
+                                        if sp.bold {
+                                            el = el.font_bold();
+                                        }
+                                        el
+                                    })),
+                            )
+                        }
+                    })
+                    .collect()
+            },
+        )
+        .flex_1()
+        .size_full()
+        .track_scroll(self.log_scroll_handle.clone())
+        .into_any_element()
+    }
+
     pub fn inject_demo_rx(&mut self, cx: &mut Context<Self>) {
         let demo_bytes: Arc<[u8]> = Arc::from(
             format!(
-                "[INFO] [Tab#{}] ING9188xx Boot OK | Vbat=3.31V | roll:12.4, pitch:-3.2, yaw:0.8\r\n",
+                "\x1b[1;32m[INFO]\x1b[0m \x1b[36m[Tab#{}]\x1b[0m ING9188xx Boot OK | \x1b[33mVbat=3.31V\x1b[0m | roll:12.4, pitch:-3.2, yaw:0.8\r\n",
                 self.tab_id
             )
             .into_bytes()
@@ -1803,6 +2171,186 @@ impl SerialSessionPane {
             }
         }
     }
+    #[inline(never)]
+    fn render_bottom_send_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let card_bg = theme.secondary;
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let primary = theme.primary;
+        let accent = theme.accent;
+        let id_base = self.tab_id * 100;
+        let quick_capsules = ["AT", "AT+VER", "AT+STAT?", "help", "ls", "ansi"];
+        let ms_labels = ["100ms", "250ms", "500ms", "1s"];
+        let ms = ms_labels[self.repeat_interval_idx % ms_labels.len()];
+
+        v_flex()
+            .w_full()
+            .border_t_1()
+            .border_color(border)
+            .bg(card_bg)
+            .p_2()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_size(px(10.)).text_color(muted_fg).child("快捷:"))
+                    .children(quick_capsules.into_iter().enumerate().map(|(i, cap)| {
+                        let cap_s = cap.to_string();
+                        div()
+                            .id(("qcap", id_base + i))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border)
+                            .hover(move |s| s.border_color(primary).bg(accent))
+                            .text_size(px(10.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send_payload(&cap_s, cx);
+                            }))
+                            .child(cap)
+                    }))
+                    .when(!self.cmd_history.is_empty(), |this| {
+                        let last = self.cmd_history.last().cloned().unwrap_or_default();
+                        this.child(
+                            div()
+                                .id(("hist", id_base))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(accent)
+                                .border_1()
+                                .border_color(border)
+                                .text_size(px(10.))
+                                .text_color(primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let s = last.clone();
+                                    this.cmd_input.update(cx, |st, cx| {
+                                        st.set_value(s, window, cx);
+                                        st.focus(window, cx);
+                                    });
+                                }))
+                                .child("↺ 最近"),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&self.cmd_input).xsmall()))
+                    .child(
+                        Button::new(("eol", id_base))
+                            .xsmall()
+                            .label(self.line_ending.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.line_ending = match this.line_ending {
+                                    LineEnding::Crlf => LineEnding::Lf,
+                                    LineEnding::Lf => LineEnding::Cr,
+                                    LineEnding::Cr => LineEnding::Raw,
+                                    LineEnding::Raw => LineEnding::Hex,
+                                    LineEnding::Hex => LineEnding::Crlf,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("crc", id_base))
+                            .xsmall()
+                            .label(self.checksum_algo.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.checksum_algo = match this.checksum_algo {
+                                    ChecksumAlgo::None => ChecksumAlgo::Sum8,
+                                    ChecksumAlgo::Sum8 => ChecksumAlgo::Xor8,
+                                    ChecksumAlgo::Xor8 => ChecksumAlgo::Crc16Modbus,
+                                    ChecksumAlgo::Crc16Modbus => ChecksumAlgo::Crc16Ccitt,
+                                    ChecksumAlgo::Crc16Ccitt => ChecksumAlgo::Crc32,
+                                    ChecksumAlgo::Crc32 => ChecksumAlgo::None,
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child({
+                                let b = Button::new(("rep-tog", id_base))
+                                    .xsmall()
+                                    .label(if self.repeat_enabled {
+                                        format!("定时({})", self.repeat_sent_count)
+                                    } else {
+                                        "定时发".into()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.repeat_enabled = !this.repeat_enabled;
+                                        this.repeat_ticks = 0;
+                                        cx.notify();
+                                    }));
+                                if self.repeat_enabled { b.primary() } else { b.ghost() }
+                            })
+                            .child(
+                                Button::new(("rep-ms", id_base))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(ms)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.repeat_interval_idx = (this.repeat_interval_idx + 1) % 4;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new(("send", id_base))
+                            .xsmall()
+                            .primary()
+                            .label(tr(self.locale, "send"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let val = this.cmd_input.read(cx).value().to_string();
+                                if !val.trim().is_empty() {
+                                    this.send_payload(&val, cx);
+                                    if !this.keep_input {
+                                        this.cmd_input.update(cx, |st, cx| st.set_value("", window, cx));
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(Tag::secondary().xsmall().child(format!("RX: {} B", self.rx_bytes.load(Ordering::Relaxed))))
+                            .child(Tag::secondary().xsmall().child(format!("TX: {} B", self.tx_bytes)))
+                            .when_some(self.ports.get(self.selected_port_idx), |this, p| {
+                                let kind_str = match p.device_kind {
+                                    DeviceKind::Daplink => "DAPLink",
+                                    DeviceKind::JLink => "J-Link",
+                                    DeviceKind::Generic => "UART",
+                                };
+                                this.child(Tag::info().xsmall().child(kind_str))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(muted_fg)
+                            .child(format!("{} 条日志", self.logs.lock().unwrap().len())),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for SerialSessionPane {
@@ -1812,7 +2360,7 @@ impl Render for SerialSessionPane {
         let card_bg = theme.secondary;
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
-        let emerald: Hsla = rgb(0x10b981).into();
+        let primary = theme.primary;
         let id_base = self.tab_id * 100;
         let connected = self.is_connected.load(Ordering::Relaxed);
 
@@ -1827,25 +2375,6 @@ impl Render for SerialSessionPane {
             .map(|p| p.is_daplink)
             .unwrap_or(false);
         let current_baud = BAUD_RATES[self.baud_idx];
-
-        let filter_q = self.filter_input.read(cx).value().to_lowercase();
-        let logs_snapshot: Vec<Arc<LogEntry>> = self
-            .logs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| filter_q.is_empty() || e.text.to_lowercase().contains(&filter_q))
-            .cloned()
-            .collect();
-        let visible_count = logs_snapshot.len();
-        if self.auto_scroll && visible_count > 0 {
-            self.log_scroll_handle
-                .scroll_to_item(visible_count - 1, ScrollStrategy::Bottom);
-        }
-        let hex_mode = self.hex_mode;
-        let show_timestamp = self.show_timestamp;
-        let mono_font = theme.mono_font_family.clone();
-        let quick_capsules = ["AT", "AT+VER", "AT+STAT?", "help", "reboot", "AA 55 01"];
 
         v_flex()
             .size_full()
@@ -2050,13 +2579,54 @@ impl Render for SerialSessionPane {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().w(px(175.)).child(Input::new(&self.filter_input).xsmall()))
+                            .child(div().w(px(160.)).child(Input::new(&self.filter_input).xsmall()))
                             .child({
-                                let b = Button::new(("hex", id_base)).xsmall().label(if self.hex_mode { "HEX" } else { "TXT" }).on_click(cx.listener(|this, _, _, cx| {
-                                    this.hex_mode = !this.hex_mode;
-                                    cx.notify();
-                                }));
+                                let b = Button::new(("tty-tog", id_base))
+                                    .xsmall()
+                                    .label(if self.tty_mode { "TTY 终端" } else { "日志模式" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.tty_mode = !this.tty_mode;
+                                        if this.tty_mode {
+                                            window.focus(&this.tty_focus);
+                                        }
+                                        cx.notify();
+                                    }));
+                                if self.tty_mode { b.primary() } else { b }
+                            })
+                            .child({
+                                let b = Button::new(("hex", id_base))
+                                    .xsmall()
+                                    .label(if self.hex_mode { "HEX" } else { "ASCII" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.hex_mode = !this.hex_mode;
+                                        cx.notify();
+                                    }));
                                 if self.hex_mode { b.primary() } else { b }
+                            })
+                            .child({
+                                let b = Button::new(("pause", id_base))
+                                    .xsmall()
+                                    .label(if self.paused { "已冻结" } else { "冻结" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.paused = !this.paused;
+                                        if this.paused {
+                                            this.frozen_logs = this.logs.lock().unwrap().iter().cloned().collect();
+                                        } else {
+                                            this.frozen_logs.clear();
+                                        }
+                                        cx.notify();
+                                    }));
+                                if self.paused { b.danger() } else { b.ghost() }
+                            })
+                            .child({
+                                let b = Button::new(("reconn", id_base))
+                                    .xsmall()
+                                    .label(if self.auto_reconnect { "自动重连:开" } else { "自动重连:关" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.auto_reconnect = !this.auto_reconnect;
+                                        cx.notify();
+                                    }));
+                                if self.auto_reconnect { b.primary() } else { b.ghost() }
                             })
                             .child({
                                 let b = Button::new(("ts", id_base)).xsmall().label("时间戳").on_click(cx.listener(|this, _, _, cx| {
@@ -2084,6 +2654,37 @@ impl Render for SerialSessionPane {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .child(
+                                Button::new(("send-file", id_base))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("发文件")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |view, cx| {
+                                            let picked = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let p = rfd::FileDialog::new()
+                                                        .add_filter("Script / Binary", &["txt", "bin", "hex", "log", "at"])
+                                                        .pick_file()?;
+                                                    let data = std::fs::read(&p).ok()?;
+                                                    Some((p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string(), data))
+                                                })
+                                                .await;
+                                            if let Some((name, data)) = picked {
+                                                let _ = view.update(cx, |v, cx| {
+                                                    let len = data.len();
+                                                    v.send_raw_bytes(&data, cx);
+                                                    v.push_sys_log(format!("已通过当前通道发送文件 `{}` ({} B)", name, len));
+                                                    backend.notify_success(format!("已发送文件 {} ({} B)", name, len));
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
                             .child(
                                 Button::new(("copy", id_base))
                                     .xsmall()
@@ -2197,238 +2798,13 @@ impl Render for SerialSessionPane {
                                         ),
                                 )
                             })
-                            .child(
-                                uniform_list(
-                                    ("ser-log-list", self.tab_id),
-                                    visible_count,
-                                    move |range, _window, _cx| {
-                                        range
-                                            .map(|line_no| {
-                                                let entry = &logs_snapshot[line_no];
-                                                let badge_color: Hsla = match entry.direction {
-                                                    "RX" => emerald,
-                                                    "TX" => rgb(0x38bdf8).into(),
-                                                    "ERR" => rgb(0xf43f5e).into(),
-                                                    _ => rgb(0xa1a1aa).into(),
-                                                };
-                                                let body: SharedString = if hex_mode && !entry.raw.is_empty() {
-                                                    format_hex_bytes(&entry.raw).into()
-                                                } else {
-                                                    entry.text.clone()
-                                                };
-                                                h_flex()
-                                                    .w_full()
-                                                    .px_2p5()
-                                                    .py_0p5()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .font_family(mono_font.clone())
-                                                    .hover(|s| s.bg(card_bg))
-                                                    .text_xs()
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .w(px(34.))
-                                                            .text_size(px(10.5))
-                                                            .text_color(muted_fg)
-                                                            .child(format!("{:04}", line_no + 1)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .px_1p5()
-                                                            .rounded_sm()
-                                                            .bg(badge_color.opacity(0.18))
-                                                            .text_color(badge_color)
-                                                            .font_semibold()
-                                                            .child(entry.direction),
-                                                    )
-                                                    .when(show_timestamp && entry.timestamp_ms > 0, |this| {
-                                                        this.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_color(muted_fg)
-                                                                .child(format!("[{}ms]", entry.timestamp_ms % 100_000)),
-                                                        )
-                                                    })
-                                                    .child(div().flex_1().whitespace_nowrap().overflow_hidden().child(body))
-                                            })
-                                            .collect()
-                                    },
-                                )
-                                .flex_1()
-                                .size_full()
-                                .track_scroll(self.log_scroll_handle.clone()),
-                            )
+                            .child(if self.tty_mode {
+                                self.render_tty_view(cx)
+                            } else {
+                                self.render_log_view(cx)
+                            })
                             // Bottom Quick Capsules + Command Input + Counters
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .bg(card_bg)
-                                    .p_2()
-                                    .gap_1p5()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .child(div().text_size(px(10.)).text_color(muted_fg).child("快捷:"))
-                                            .children(quick_capsules.into_iter().enumerate().map(|(i, cap)| {
-                                                let cap_s = cap.to_string();
-                                                div()
-                                                    .id(("qcap", id_base + i))
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_full()
-                                                    .bg(bg)
-                                                    .border_1()
-                                                    .border_color(border)
-                                                    .hover(|s| s.border_color(theme.primary).bg(theme.accent))
-                                                    .text_size(px(10.))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.send_payload(&cap_s, cx);
-                                                    }))
-                                                    .child(cap)
-                                            }))
-                                            .when(!self.cmd_history.is_empty(), |this| {
-                                                let last = self.cmd_history.last().cloned().unwrap_or_default();
-                                                this.child(
-                                                    div()
-                                                        .id(("hist", id_base))
-                                                        .px_2()
-                                                        .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(theme.accent)
-                                                        .border_1()
-                                                        .border_color(border)
-                                                        .text_size(px(10.))
-                                                        .text_color(theme.primary)
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            let s = last.clone();
-                                                            this.cmd_input.update(cx, |st, cx| {
-                                                                st.set_value(s, window, cx);
-                                                                st.focus(window, cx);
-                                                            });
-                                                        }))
-                                                        .child("↺ 最近"),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(div().flex_1().child(Input::new(&self.cmd_input).xsmall()))
-                                            .child(
-                                                Button::new(("eol", id_base))
-                                                    .xsmall()
-                                                    .label(self.line_ending.label())
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.line_ending = match this.line_ending {
-                                                            LineEnding::Crlf => LineEnding::Lf,
-                                                            LineEnding::Lf => LineEnding::Cr,
-                                                            LineEnding::Cr => LineEnding::Raw,
-                                                            LineEnding::Raw => LineEnding::Hex,
-                                                            LineEnding::Hex => LineEnding::Crlf,
-                                                        };
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new(("crc", id_base))
-                                                    .xsmall()
-                                                    .label(self.checksum_algo.label())
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.checksum_algo = match this.checksum_algo {
-                                                            ChecksumAlgo::None => ChecksumAlgo::Sum8,
-                                                            ChecksumAlgo::Sum8 => ChecksumAlgo::Xor8,
-                                                            ChecksumAlgo::Xor8 => ChecksumAlgo::Crc16Modbus,
-                                                            ChecksumAlgo::Crc16Modbus => ChecksumAlgo::Crc16Ccitt,
-                                                            ChecksumAlgo::Crc16Ccitt => ChecksumAlgo::Crc32,
-                                                            ChecksumAlgo::Crc32 => ChecksumAlgo::None,
-                                                        };
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child({
-                                                let ms_labels = ["100ms", "250ms", "500ms", "1s"];
-                                                let ms = ms_labels[self.repeat_interval_idx % ms_labels.len()];
-                                                h_flex()
-                                                    .gap_0p5()
-                                                    .items_center()
-                                                    .child({
-                                                        let b = Button::new(("rep-tog", id_base))
-                                                            .xsmall()
-                                                            .label(if self.repeat_enabled {
-                                                                format!("定时({})", self.repeat_sent_count)
-                                                            } else {
-                                                                "定时发".into()
-                                                            })
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.repeat_enabled = !this.repeat_enabled;
-                                                                this.repeat_ticks = 0;
-                                                                cx.notify();
-                                                            }));
-                                                        if self.repeat_enabled { b.primary() } else { b.ghost() }
-                                                    })
-                                                    .child(
-                                                        Button::new(("rep-ms", id_base))
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label(ms)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.repeat_interval_idx = (this.repeat_interval_idx + 1) % 4;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                            })
-                                            .child(
-                                                Button::new(("send", id_base))
-                                                    .xsmall()
-                                                    .primary()
-                                                    .label(tr(self.locale, "send"))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        let val = this.cmd_input.read(cx).value().to_string();
-                                                        if !val.trim().is_empty() {
-                                                            this.send_payload(&val, cx);
-                                                            if !this.keep_input {
-                                                                this.cmd_input.update(cx, |st, cx| st.set_value("", window, cx));
-                                                            }
-                                                        }
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .items_center()
-                                                    .child(Tag::secondary().xsmall().child(format!("RX: {} B", self.rx_bytes.load(Ordering::Relaxed))))
-                                                    .child(Tag::secondary().xsmall().child(format!("TX: {} B", self.tx_bytes)))
-                                                    .when_some(self.ports.get(self.selected_port_idx), |this, p| {
-                                                        let kind_str = match p.device_kind {
-                                                            DeviceKind::Daplink => "DAPLink",
-                                                            DeviceKind::JLink => "J-Link",
-                                                            DeviceKind::Generic => "UART",
-                                                        };
-                                                        this.child(Tag::info().xsmall().child(kind_str))
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.))
-                                                    .text_color(muted_fg)
-                                                    .child(format!("{} 条日志", self.logs.lock().unwrap().len())),
-                                            ),
-                                    ),
-                            ),
+                            .child(self.render_bottom_send_bar(cx)),
                     )
                     // Collapsible Drawer Edge Handle (◀ expand / ▶ collapse)
                     .child(
@@ -2443,7 +2819,7 @@ impl Render for SerialSessionPane {
                             .border_l_1()
                             .border_color(border)
                             .bg(card_bg)
-                            .hover(|s| s.bg(theme.primary.opacity(0.18)))
+                            .hover(move |s| s.bg(primary.opacity(0.18)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_drawer_collapse(cx);
                             }))
@@ -2451,7 +2827,7 @@ impl Render for SerialSessionPane {
                                 div()
                                     .text_size(px(10.))
                                     .font_bold()
-                                    .text_color(if self.drawer == RightDrawer::None { theme.primary } else { muted_fg })
+                                    .text_color(if self.drawer == RightDrawer::None { primary } else { muted_fg })
                                     .child(if self.drawer == RightDrawer::None { "◀" } else { "▶" }),
                             ),
                     )
