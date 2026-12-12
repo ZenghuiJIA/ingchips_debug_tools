@@ -40,6 +40,15 @@ fn sgr_color(code: u8, bright: bool) -> Hsla {
     rgb(hex).into()
 }
 
+/// Strip all ANSI CSI escape sequences and return clean plain text for copy/export.
+pub fn strip_ansi(input: &str) -> String {
+    parse_ansi_spans(input)
+        .into_iter()
+        .map(|s| s.text)
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 /// Parse a single line containing ANSI CSI escape sequences into styled spans.
 /// Non-SGR CSI sequences (e.g. `\x1b[K`, `\x1b[2J`) are cleanly stripped.
 pub fn parse_ansi_spans(input: &str) -> Vec<AnsiSpan> {

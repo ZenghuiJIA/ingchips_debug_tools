@@ -694,14 +694,29 @@ impl Render for HilTestSequencerView {
                                     .items_center()
                                     .child(div().text_xs().font_bold().text_color(theme.muted_foreground).child("实时执行日志 (hil-runtime)"))
                                     .child(
-                                        Button::new("hil-log-clr")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("清空")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.exec_logs.clear();
-                                                cx.notify();
-                                            })),
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("hil-log-copy")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Copy)
+                                                    .label("复制")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(this.exec_logs.join("\n")));
+                                                        this.backend.notify_success("已复制 HIL 执行日志");
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("hil-log-clr")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("清空")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.exec_logs.clear();
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(

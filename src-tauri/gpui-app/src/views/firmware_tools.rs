@@ -1,5 +1,5 @@
 use crate::i18n::loc_text;
-use gpui::{div, prelude::*, px, rgb, Context, Entity, Hsla, Window};
+use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Entity, Hsla, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -314,6 +314,10 @@ impl Render for BleRfHciConsoleView {
                         cx.notify();
                     })))
                     .child(div().flex_1())
+                    .child(Button::new("ble-copy").xsmall().ghost().icon(IconName::Copy).label("复制日志").on_click(cx.listener(|this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(this.logs.join("\n")));
+                        this.backend.notify_success("已复制 BLE HCI 日志");
+                    })))
                     .child(Button::new("ble-clr").xsmall().ghost().label("清空").on_click(cx.listener(|this, _, _, cx| {
                         this.logs.clear();
                         this.hci_frames.clear();

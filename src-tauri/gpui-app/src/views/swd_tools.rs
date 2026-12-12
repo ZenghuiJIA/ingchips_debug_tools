@@ -819,7 +819,14 @@ impl Render for HardFaultInspectorView {
                         theme.border,
                         theme.muted_foreground,
                     ))
-                    .child(Button::new("hf-diag").small().danger().label("一键抓取并诊断").on_click(cx.listener(|this, _, _, cx| {
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("hf-copy").small().ghost().icon(IconName::Copy).label("复制报告").on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(this.report.clone()));
+                                this.backend.notify_success("已复制 HardFault 诊断报告");
+                            })))
+                            .child(Button::new("hf-diag").small().danger().label("一键抓取并诊断").on_click(cx.listener(|this, _, _, cx| {
                         match this.backend.daemon.call_tool("diagnose_hardfault", json!({})) {
                             Ok(v) => {
                                 this.report = serde_json::to_string_pretty(&v).unwrap_or_default();
@@ -832,6 +839,7 @@ impl Render for HardFaultInspectorView {
                         }
                         cx.notify();
                     }))),
+                    ),
             )
             .child(
                 h_flex()
@@ -1202,6 +1210,17 @@ impl Render for MemoryInspectorView {
                             }));
                         if has_snap { b.primary() } else { b }
                     })
+                    .child(Button::new("mem-copy-hex").xsmall().ghost().icon(IconName::Copy).label("复制 Hex").on_click(cx.listener(|this, _, _, cx| {
+                        let mut out = String::new();
+                        for (row, chunk) in this.sample_bytes.chunks(16).enumerate() {
+                            let addr = this.base_addr.wrapping_add((row * 16) as u32);
+                            let hex: String = chunk.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
+                            let asc: String = chunk.iter().map(|&b| if (32..=126).contains(&b) { b as char } else { '.' }).collect();
+                            out.push_str(&format!("0x{:08X}: {:<47} |{}|\n", addr, hex, asc));
+                        }
+                        cx.write_to_clipboard(ClipboardItem::new_string(out));
+                        this.backend.notify_success("已复制 16 字节对齐 Hex/ASCII 内存视图");
+                    })))
                     .child(Button::new("mem-export-bin").xsmall().ghost().label("导出 .bin").on_click(cx.listener(|this, _, _, cx| {
                         let data = this.sample_bytes.clone();
                         let fname = format!("mem_0x{:08X}.bin", this.base_addr);

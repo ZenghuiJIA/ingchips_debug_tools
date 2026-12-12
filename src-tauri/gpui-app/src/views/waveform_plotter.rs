@@ -1,6 +1,7 @@
 use crate::i18n::Locale;
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, rgb, size, Bounds, Context, Hsla, PathBuilder, Window,
+    canvas, div, fill, point, prelude::*, px, rgb, size, Bounds, ClipboardItem, Context, Hsla,
+    PathBuilder, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -407,7 +408,7 @@ impl Render for WaveformPlotterView {
                                                 .await;
                                             if let Some((p, res)) = saved {
                                                 match res {
-                                                    Ok(()) => backend.notify_success(format!("波形已导出至 {}", p.display())),
+                                                    Ok(()) => backend.notify_success(format!("波形 CSV 已导出至 {}", p.display())),
                                                     Err(e) => backend.notify_error(format!("导出 CSV 失败: {}", e)),
                                                 }
                                             }
@@ -416,10 +417,124 @@ impl Render for WaveformPlotterView {
                                     })),
                             )
                             .child(
+                                Button::new("wave-export-json")
+                                    .small()
+                                    .ghost()
+                                    .label("导出 JSON")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let chs = this.channels.lock().unwrap().clone();
+                                        let payload = serde_json::json!({
+                                            "sample_rate_hz": 50.0,
+                                            "channels": chs.iter().map(|c| {
+                                                let vals: Vec<f64> = c.values.iter().copied().collect();
+                                                let stats = measure_waveform(&vals);
+                                                serde_json::json!({
+                                                    "name": c.name,
+                                                    "count": vals.len(),
+                                                    "vpp": stats.as_ref().map(|s| s.max - s.min),
+                                                    "rms": stats.as_ref().map(|s| s.rms),
+                                                    "mean": stats.as_ref().map(|s| s.mean),
+                                                    "values": vals,
+                                                })
+                                            }).collect::<Vec<_>>()
+                                        });
+                                        let json_str = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |_view, cx| {
+                                            let saved = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let p = rfd::FileDialog::new()
+                                                        .add_filter("JSON Waveform", &["json"])
+                                                        .set_file_name("waveform_capture.json")
+                                                        .save_file()?;
+                                                    Some((p.clone(), std::fs::write(&p, json_str)))
+                                                })
+                                                .await;
+                                            if let Some((p, res)) = saved {
+                                                match res {
+                                                    Ok(()) => backend.notify_success(format!("波形 JSON 已导出至 {}", p.display())),
+                                                    Err(e) => backend.notify_error(format!("导出 JSON 失败: {}", e)),
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("wave-export-fft")
+                                    .small()
+                                    .ghost()
+                                    .label("导出 FFT")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let chs = this.channels.lock().unwrap().clone();
+                                        let target_vals: Vec<f64> = chs
+                                            .get(this.selected_dsp_ch)
+                                            .or_else(|| chs.first())
+                                            .map(|c| c.values.iter().copied().collect())
+                                            .unwrap_or_default();
+                                        let Some(fft) = compute_fft(&target_vals, 50.0) else {
+                                            this.backend.notify_warn("采样点不足，暂无 FFT 频谱可导出");
+                                            return;
+                                        };
+                                        let mut csv = String::from("freq_hz,magnitude\n");
+                                        for (f, m) in &fft.bins {
+                                            csv.push_str(&format!("{:.4},{:.6}\n", f, m));
+                                        }
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |_view, cx| {
+                                            let saved = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let p = rfd::FileDialog::new()
+                                                        .add_filter("FFT Spectrum CSV", &["csv"])
+                                                        .set_file_name("fft_spectrum.csv")
+                                                        .save_file()?;
+                                                    Some((p.clone(), std::fs::write(&p, csv)))
+                                                })
+                                                .await;
+                                            if let Some((p, res)) = saved {
+                                                match res {
+                                                    Ok(()) => backend.notify_success(format!("FFT 频谱已导出至 {}", p.display())),
+                                                    Err(e) => backend.notify_error(format!("导出 FFT 失败: {}", e)),
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("wave-copy-kpi")
+                                    .small()
+                                    .ghost()
+                                    .label("复制摘要")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let chs = this.channels.lock().unwrap().clone();
+                                        let mut md = String::from("| Channel | Samples | Min | Max | Mean | Vpp | RMS |\n|---|---|---|---|---|---|---|\n");
+                                        for c in &chs {
+                                            let vals: Vec<f64> = c.values.iter().copied().collect();
+                                            if let Some(s) = measure_waveform(&vals) {
+                                                md.push_str(&format!(
+                                                    "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {:.3} |\n",
+                                                    c.name, vals.len(), s.min, s.max, s.mean, s.max - s.min, s.rms
+                                                ));
+                                            }
+                                        }
+                                        if let Some(c) = chs.get(this.selected_dsp_ch).or_else(|| chs.first()) {
+                                            let vals: Vec<f64> = c.values.iter().copied().collect();
+                                            if let Some(f) = compute_fft(&vals, 50.0) {
+                                                md.push_str(&format!("\nFFT Peak ({}): {:.2} Hz (Mag {:.3})\n", c.name, f.peak_frequency_hz, f.peak_magnitude));
+                                            }
+                                        }
+                                        cx.write_to_clipboard(ClipboardItem::new_string(md));
+                                        this.backend.notify_success("已复制全通道 DSP/FFT 指标摘要 (Markdown)");
+                                    })),
+                            )
+                            .child(
                                 Button::new("wave-clear")
                                     .small()
                                     .ghost()
-                                    .label("清空波形")
+                                    .label("清空")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         for ch in this.channels.lock().unwrap().iter_mut() {
                                             ch.values.clear();
@@ -432,8 +547,7 @@ impl Render for WaveformPlotterView {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Tag::secondary().small().child(format!("DSP: {}", primary_name)))
-                            .child(Tag::info().small().child("GPU Canvas 60FPS")),
+                            .child(Tag::secondary().small().child(format!("DSP: {}", primary_name))),
                     ),
             )
             // 4 KPI Metric Cards

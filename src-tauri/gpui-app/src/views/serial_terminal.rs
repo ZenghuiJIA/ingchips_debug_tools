@@ -1,5 +1,5 @@
 use crate::i18n::{loc_text, tr, Locale};
-use crate::views::ansi::{parse_ansi_spans, TtyScreenBuffer};
+use crate::views::ansi::{parse_ansi_spans, strip_ansi, TtyScreenBuffer};
 use gpui::{
     div, prelude::*, px, relative, rgb, uniform_list, ClipboardItem, Context, Entity, FocusHandle,
     Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ScrollStrategy, SharedString,
@@ -832,6 +832,19 @@ impl SerialSessionPane {
                                 }));
                                 if local_echo { b.primary() } else { b.ghost() }
                             })
+                            .child(Button::new(("tty-copy", id_base)).xsmall().ghost().icon(IconName::Copy).label("复制屏幕").on_click(cx.listener(|this, _, _, cx| {
+                                let text: String = this
+                                    .tty_buffer
+                                    .lock()
+                                    .unwrap()
+                                    .lines
+                                    .iter()
+                                    .map(|l| strip_ansi(l))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                this.backend.notify_success("已复制 TTY 终端屏幕纯文本");
+                            })))
                             .child(Button::new(("tty-clr", id_base)).xsmall().ghost().label("清屏").on_click(cx.listener(|this, _, _, cx| {
                                 this.tty_buffer.lock().unwrap().clear();
                                 cx.notify();
@@ -912,6 +925,7 @@ impl SerialSessionPane {
                 .scroll_to_item(visible_count - 1, ScrollStrategy::Bottom);
         }
 
+        let backend_copy = self.backend.clone();
         uniform_list(
             ("ser-log-list", self.tab_id),
             visible_count,
@@ -925,14 +939,26 @@ impl SerialSessionPane {
                             "ERR" => rgb(0xf43f5e).into(),
                             _ => rgb(0xa1a1aa).into(),
                         };
+                        let copy_text = if hex_mode && !entry.raw.is_empty() {
+                            format_hex_bytes(&entry.raw)
+                        } else {
+                            strip_ansi(&entry.text)
+                        };
+                        let backend_row = backend_copy.clone();
                         let row = h_flex()
+                            .id(("ser-log-row", line_no))
                             .w_full()
                             .px_2p5()
                             .py_0p5()
                             .gap_2()
                             .items_center()
+                            .cursor_pointer()
                             .font_family(mono_font.clone())
                             .hover(|s| s.bg(card_bg))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                backend_row.notify_info("已复制选中日志行到剪贴板");
+                            })
                             .text_xs()
                             .child(
                                 div()
@@ -992,6 +1018,67 @@ impl SerialSessionPane {
         .size_full()
         .track_scroll(self.log_scroll_handle.clone())
         .into_any_element()
+    }
+
+    #[inline(never)]
+    fn export_logs_with_format(&self, fmt: &'static str, cx: &mut Context<Self>) {
+        let entries: Vec<Arc<LogEntry>> = self.logs.lock().unwrap().iter().cloned().collect();
+        let backend = self.backend.clone();
+        let tab_id = self.tab_id;
+        cx.spawn(async move |_this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    match fmt {
+                        "csv" => {
+                            let mut csv = String::from("index,direction,timestamp_ms,ascii,hex\n");
+                            for (i, e) in entries.iter().enumerate() {
+                                let clean = strip_ansi(e.text.trim_end()).replace('"', "\"\"");
+                                let hex = if e.raw.is_empty() { String::new() } else { format_hex_bytes(&e.raw) };
+                                csv.push_str(&format!("{},{},{},\"{}\",\"{}\"\n", i + 1, e.direction, e.timestamp_ms, clean, hex));
+                            }
+                            let p = rfd::FileDialog::new()
+                                .add_filter("CSV Table", &["csv"])
+                                .set_file_name(&format!("serial_session_{}.csv", tab_id))
+                                .save_file()?;
+                            Some((p.clone(), std::fs::write(&p, csv)))
+                        }
+                        "bin" => {
+                            let mut raw = Vec::new();
+                            for e in &entries {
+                                if e.direction == "RX" && !e.raw.is_empty() {
+                                    raw.extend_from_slice(&e.raw);
+                                }
+                            }
+                            let p = rfd::FileDialog::new()
+                                .add_filter("Raw Binary Stream", &["bin"])
+                                .set_file_name(&format!("serial_rx_{}.bin", tab_id))
+                                .save_file()?;
+                            Some((p.clone(), std::fs::write(&p, raw)))
+                        }
+                        _ => {
+                            let joined: String = entries
+                                .iter()
+                                .map(|e| format!("[{}][{}ms] {}", e.direction, e.timestamp_ms, strip_ansi(e.text.trim_end())))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let p = rfd::FileDialog::new()
+                                .add_filter("Log Text", &["txt", "log"])
+                                .set_file_name(&format!("serial_session_{}.txt", tab_id))
+                                .save_file()?;
+                            Some((p.clone(), std::fs::write(&p, joined)))
+                        }
+                    }
+                })
+                .await;
+            if let Some((path, res)) = saved {
+                match res {
+                    Ok(()) => backend.notify_success(format!("日志已导出 ({}) → {}", fmt.to_uppercase(), path.display())),
+                    Err(e) => backend.notify_error(format!("导出失败: {}", e)),
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn inject_demo_rx(&mut self, cx: &mut Context<Self>) {
@@ -2690,57 +2777,41 @@ impl Render for SerialSessionPane {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::Copy)
-                                    .label("复制")
+                                    .label("复制全部")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let joined: String = this
                                             .logs
                                             .lock()
                                             .unwrap()
                                             .iter()
-                                            .map(|e| format!("[{}] {}", e.direction, e.text.trim_end()))
+                                            .map(|e| format!("[{}] {}", e.direction, strip_ansi(e.text.trim_end())))
                                             .collect::<Vec<_>>()
                                             .join("\n");
                                         cx.write_to_clipboard(ClipboardItem::new_string(joined));
-                                        this.backend.notify_success("已复制当前会话日志到剪贴板");
+                                        this.backend.notify_success("已复制当前会话全部日志到剪贴板 (点击单行可复制单条)");
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                Button::new(("export-log", id_base))
+                                Button::new(("export-txt", id_base))
                                     .xsmall()
                                     .ghost()
-                                    .label("导出 .txt")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let joined: String = this
-                                            .logs
-                                            .lock()
-                                            .unwrap()
-                                            .iter()
-                                            .map(|e| format!("[{}][{}ms] {}", e.direction, e.timestamp_ms, e.text.trim_end()))
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                        let backend = this.backend.clone();
-                                        let default_name = format!("serial_session_{}.txt", this.tab_id);
-                                        cx.spawn(async move |_this, cx| {
-                                            let saved = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    let path = rfd::FileDialog::new()
-                                                        .add_filter("Log Text", &["txt", "log"])
-                                                        .set_file_name(&default_name)
-                                                        .save_file()?;
-                                                    Some((path.clone(), std::fs::write(&path, joined)))
-                                                })
-                                                .await;
-                                            if let Some((path, res)) = saved {
-                                                match res {
-                                                    Ok(()) => backend.notify_success(format!("日志已导出至 {}", path.display())),
-                                                    Err(e) => backend.notify_error(format!("导出失败: {}", e)),
-                                                }
-                                            }
-                                        })
-                                        .detach();
-                                    })),
+                                    .label("TXT")
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("txt", cx))),
+                            )
+                            .child(
+                                Button::new(("export-csv", id_base))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("CSV")
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("csv", cx))),
+                            )
+                            .child(
+                                Button::new(("export-bin", id_base))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("BIN")
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("bin", cx))),
                             )
                             .child(
                                 Button::new(("demo", id_base))
