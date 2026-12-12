@@ -590,7 +590,7 @@ impl MainApp {
                     .items_center()
                     .child(os_arch)
                     .child("•")
-                    .child("AI-HIL v1.3.12 (GPUI)")
+                    .child("AI-HIL v1.4.0 (GPUI)")
                     .child("•")
                     .child(format!("SWD: {}", self.backend.debug_probe.mode().short_badge()))
                     .child("•")
@@ -988,9 +988,9 @@ impl MainApp {
                                                     .overflow_hidden()
                                                     .gap_0p5()
                                                     .child(div().w_full().text_xs().font_bold().child(loc_text(
-                                                        "关于与版本更新 (v1.3.12 · Native GPUI)",
-                                                        "關於與版本更新 (v1.3.12 · Native GPUI)",
-                                                        "About & Updates (v1.3.12 · Native GPUI)",
+                                                        "关于与版本更新 (v1.4.0 · Native GPUI)",
+                                                        "關於與版本更新 (v1.4.0 · Native GPUI)",
+                                                        "About & Updates (v1.4.0 · Native GPUI)",
                                                     )))
                                                     .child(div().w_full().truncate().text_size(px(10.5)).text_color(theme.muted_foreground).child(
                                                         self.update_status
@@ -1030,14 +1030,14 @@ impl MainApp {
                                                                                     let body = String::from_utf8_lossy(&o.stdout);
                                                                                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
                                                                                         if let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) {
-                                                                                            if tag == "v1.3.12" || tag == "1.3.12" {
+                                                                                            if tag == "v1.4.0" || tag == "1.4.0" {
                                                                                                 return Ok(format!("当前已是最新版本 ({})", tag));
                                                                                             } else {
-                                                                                                return Ok(format!("发现新版本: {} (当前 v1.3.12)", tag));
+                                                                                                return Ok(format!("发现新版本: {} (当前 v1.4.0)", tag));
                                                                                             }
                                                                                         }
                                                                                     }
-                                                                                    Ok("当前版本 v1.3.12 (未发布更新标签)".into())
+                                                                                    Ok("当前版本 v1.4.0 (未发布更新标签)".into())
                                                                                 }
                                                                                 _ => Err("无法连接 GitHub API，请检查网络或手动访问仓库 Release".into()),
                                                                             }

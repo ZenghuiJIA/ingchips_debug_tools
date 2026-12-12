@@ -27,7 +27,7 @@ def resolve_version() -> str:
         if not arg.startswith("-") and arg.strip():
             v = arg.strip()
             return v if v.startswith("v") else f"v{v}"
-    return "v1.3.12"
+    return "v1.4.0"
 
 
 def run(cmd: list[str], cwd: Path):

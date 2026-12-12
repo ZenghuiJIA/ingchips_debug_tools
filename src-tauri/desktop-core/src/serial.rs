@@ -660,7 +660,7 @@ impl SerialService {
         let reply = if trimmed.eq_ignore_ascii_case("AT") {
             "\x1b[32mOK\x1b[0m\r\n".to_string()
         } else if trimmed.eq_ignore_ascii_case("AT+VER") {
-            "\x1b[1;36mING9188xx-HIL-Sim v1.3.12\x1b[0m | \x1b[1;32mREADY\x1b[0m\r\n".to_string()
+            "\x1b[1;36mING9188xx-HIL-Sim v1.4.0\x1b[0m | \x1b[1;32mREADY\x1b[0m\r\n".to_string()
         } else if trimmed.eq_ignore_ascii_case("AT+STAT?") {
             "vbat:3.31, temp:26.4, pwm:350\r\n".to_string()
         } else if trimmed.eq_ignore_ascii_case("ls") {
