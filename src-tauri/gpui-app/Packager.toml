@@ -1,0 +1,24 @@
+name = "ai-hil-debugger-gpui"
+product-name = "AI-HIL Debugger"
+identifier = "com.aihil.debugger"
+version = "1.3.12"
+description = "Lightweight Native Rust GPUI Embedded HIL Debugger"
+authors = ["zenghuiJIA <zenghui.JIA@ingchips.com>"]
+out-dir = "../../release/installers"
+binaries-dir = "../target/release"
+formats = ["default"]
+
+binaries = [
+  { path = "ai-hil-debugger-gpui", main = true }
+]
+
+icons = [
+  "../icons/icon.ico",
+  "../icons/128x128.png",
+  "../icons/32x32.png"
+]
+
+resources = [
+  { src = "../../packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack", target = "packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack" },
+  { src = "../../LICENSE", target = "LICENSE" }
+]

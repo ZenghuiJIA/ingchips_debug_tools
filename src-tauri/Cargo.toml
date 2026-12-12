@@ -47,7 +47,7 @@ sha2 = "0.10"
 base64 = "0.22"
 
 [workspace]
-members = ["debug-core", "runtime"]
+members = ["debug-core", "runtime", "desktop-core", "gpui-app"]
 
 [profile.release]
 codegen-units = 1

@@ -1,0 +1,234 @@
+use gpui::{div, prelude::*, px, rgb, Context, Entity, Window};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    tag::Tag,
+    v_flex, ActiveTheme as _, Sizable as _, StyledExt as _,
+};
+use hil_desktop_core::checksum::{
+    checksum8, crc16_ccitt, crc16_modbus, crc32_ieee, parse_hex_bytes, xor8,
+};
+
+pub struct RadixCalculatorView {
+    pub value: u32,
+    hex_payload_input: Entity<InputState>,
+    crc_summary: String,
+}
+
+impl RadixCalculatorView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let hex_payload_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入 HEX 字节流计算校验 (如 01 03 00 00 00 02)"));
+        let mut this = Self {
+            value: 0x2000_4FB0,
+            hex_payload_input,
+            crc_summary: String::new(),
+        };
+        this.recompute_crc("01 03 00 00 00 02");
+        this
+    }
+
+    pub fn toggle_bit(&mut self, bit: u32) {
+        if bit < 32 {
+            self.value ^= 1u32 << bit;
+        }
+    }
+
+    pub fn recompute_crc(&mut self, input: &str) {
+        match parse_hex_bytes(input) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let s8 = checksum8(&bytes);
+                let x8 = xor8(&bytes);
+                let m16 = crc16_modbus(&bytes);
+                let c16 = crc16_ccitt(&bytes);
+                let c32 = crc32_ieee(&bytes);
+                self.crc_summary = format!(
+                    "Bytes={} | SUM8=0x{:02X} | XOR8=0x{:02X} | CRC16-Modbus=0x{:04X} | CRC16-CCITT=0x{:04X} | CRC32=0x{:08X}",
+                    bytes.len(), s8, x8, m16, c16, c32
+                );
+            }
+            Ok(_) => self.crc_summary = "请输入至少 1 字节 HEX 数据".into(),
+            Err(e) => self.crc_summary = format!("解析错误: {}", e),
+        }
+    }
+}
+
+impl Render for RadixCalculatorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let card_bg = theme.secondary;
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let accent = theme.primary;
+
+        let f32_val = f32::from_bits(self.value);
+        let signed = self.value as i32;
+
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .p_4()
+            .gap_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child("嵌入式程序员进制转换 & 实时校验计算器 (32-bit)"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("calc-shl").xsmall().label("<< 1").on_click(cx.listener(|this, _, _, cx| {
+                                this.value = this.value.wrapping_shl(1);
+                                cx.notify();
+                            })))
+                            .child(Button::new("calc-shr").xsmall().label(">> 1").on_click(cx.listener(|this, _, _, cx| {
+                                this.value = this.value.wrapping_shr(1);
+                                cx.notify();
+                            })))
+                            .child(Button::new("calc-not").xsmall().label("NOT (~)").on_click(cx.listener(|this, _, _, cx| {
+                                this.value = !this.value;
+                                cx.notify();
+                            })))
+                            .child(Button::new("calc-swap").xsmall().label("Swap Endian").on_click(cx.listener(|this, _, _, cx| {
+                                this.value = this.value.swap_bytes();
+                                cx.notify();
+                            })))
+                            .child(Button::new("calc-clr").xsmall().danger().label("CLR").on_click(cx.listener(|this, _, _, cx| {
+                                this.value = 0;
+                                cx.notify();
+                            }))),
+                    ),
+            )
+            // Synchronized representations
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(radix_card("HEX", format!("0x{:08X}", self.value), rgb(0x10b981).into(), card_bg, border, muted_fg))
+                    .child(radix_card("DEC (u32 / i32)", format!("{} / {}", self.value, signed), rgb(0x38bdf8).into(), card_bg, border, muted_fg))
+                    .child(radix_card("OCT", format!("0o{:o}", self.value), rgb(0xf59e0b).into(), card_bg, border, muted_fg))
+                    .child(radix_card("IEEE-754 Float32", format!("{:.6e}", f32_val), rgb(0xa855f7).into(), card_bg, border, muted_fg)),
+            )
+            // 32-bit Interactive Bit Toggle Grid (2 rows of 16 bits)
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(muted_fg)
+                            .child("32-Bit 寄存器位操作矩阵（点击任意位实时翻转）"),
+                    )
+                    .child(self.render_bit_row(31, 16, accent, border, cx))
+                    .child(self.render_bit_row(15, 0, accent, border, cx)),
+            )
+            // Checksum Calculator Card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(accent)
+                            .child("原生 Rust 查表校验计算 (hil-debug-core::checksum)"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.hex_payload_input).small()))
+                            .child(
+                                Button::new("calc-crc-btn")
+                                    .small()
+                                    .primary()
+                                    .label("计算 CRC / SUM / XOR")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let txt = this.hex_payload_input.read(cx).value().to_string();
+                                        let target = if txt.trim().is_empty() { "01 03 00 00 00 02" } else { txt.as_str() };
+                                        this.recompute_crc(target);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(Tag::secondary().small().child(self.crc_summary.clone())),
+            )
+    }
+}
+
+impl RadixCalculatorView {
+    fn render_bit_row(
+        &self,
+        high: u32,
+        low: u32,
+        accent: gpui::Hsla,
+        border: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex().gap_1().children((low..=high).rev().map(|bit| {
+            let is_set = ((self.value >> bit) & 1) == 1;
+            v_flex()
+                .items_center()
+                .gap_0p5()
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{}", bit)))
+                .child(
+                    div()
+                        .id(("bit-btn", bit as usize))
+                        .w(px(32.))
+                        .h(px(28.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if is_set { accent } else { border })
+                        .bg(if is_set { accent.opacity(0.22) } else { cx.theme().background })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(if is_set { accent } else { cx.theme().muted_foreground })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_bit(bit);
+                            cx.notify();
+                        }))
+                        .child(if is_set { "1" } else { "0" }),
+                )
+        }))
+    }
+}
+
+fn radix_card(
+    title: &'static str,
+    val: String,
+    accent: gpui::Hsla,
+    card_bg: gpui::Hsla,
+    border: gpui::Hsla,
+    muted_fg: gpui::Hsla,
+) -> impl IntoElement {
+    v_flex()
+        .flex_1()
+        .p_3()
+        .gap_1()
+        .rounded_lg()
+        .border_1()
+        .border_color(border)
+        .bg(card_bg)
+        .child(div().text_xs().text_color(muted_fg).child(title))
+        .child(div().text_sm().font_semibold().text_color(accent).child(val))
+}

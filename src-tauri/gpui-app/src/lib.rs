@@ -1,0 +1,140 @@
+pub mod app;
+pub mod i18n;
+pub mod tabs;
+pub mod theme;
+pub mod views;
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        app::MainApp,
+        i18n::Locale,
+        tabs::AppTab,
+        theme::ThemePreset,
+    };
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+    use hil_desktop_core::DesktopBackend;
+
+    #[gpui::test]
+    fn gpui_main_app_renders_all_15_tabs_9_themes_and_3_locales(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = DesktopBackend::new();
+        let (app_entity, cx) = cx.add_window_view(|window, cx| {
+            MainApp::new(backend.clone(), window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+
+        // 1. Verify initial render
+        cx.run_until_parked();
+        app_entity.read_with(cx, |app, _| {
+            assert_eq!(app.current_tab, AppTab::Terminal);
+            assert_eq!(app.theme_preset, ThemePreset::DarkSlate);
+            assert_eq!(app.locale, Locale::ZhCn);
+            assert!(app.rss_mb > 0.0);
+        });
+
+        // 2. Switch and render all 15 tabs without panic
+        for tab in AppTab::ALL {
+            app_entity.update(cx, |app, cx| {
+                app.select_tab(tab, cx);
+            });
+            cx.run_until_parked();
+            app_entity.read_with(cx, |app, _| {
+                assert_eq!(app.current_tab, tab);
+            });
+        }
+
+        // 3. Switch and render all 9 Dark/Light theme presets
+        for preset in ThemePreset::ALL {
+            app_entity.update_in(cx, |app, window, cx| {
+                app.set_theme(preset, window, cx);
+            });
+            cx.run_until_parked();
+            app_entity.read_with(cx, |app, _| {
+                assert_eq!(app.theme_preset, preset);
+            });
+        }
+
+        // 4. Switch all 3 locales
+        for locale in [Locale::ZhCn, Locale::ZhTw, Locale::En] {
+            app_entity.update(cx, |app, cx| {
+                app.set_locale(locale, cx);
+            });
+            cx.run_until_parked();
+            app_entity.read_with(cx, |app, _| {
+                assert_eq!(app.locale, locale);
+            });
+        }
+
+        // 5. Test Settings modal & Quick Nav modal overlays
+        app_entity.update(cx, |app, cx| {
+            app.show_settings = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app_entity.update(cx, |app, cx| {
+            app.show_settings = false;
+            app.show_quick_nav = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn gpui_interactive_serial_waveform_and_calculator_logic(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = DesktopBackend::new();
+        let (root_entity, cx) = cx.add_window_view(|window, cx| {
+            let main = cx.new(|cx| MainApp::new(backend.clone(), window, cx));
+            Root::new(main, window, cx)
+        });
+        let _ = root_entity;
+        cx.run_until_parked();
+
+        // Direct interactive tests on MainApp
+        let (app_entity, cx) = cx.add_window_view(|window, cx| {
+            MainApp::new(backend.clone(), window, cx)
+        });
+
+        // Serial terminal: inject demo RX & send command
+        app_entity.update(cx, |app, cx| {
+            app.terminal.update(cx, |term, cx| {
+                let before = term.log_count();
+                term.inject_demo_rx(cx);
+                term.send_payload("AT+VER", cx);
+                assert!(term.log_count() >= before + 2);
+            });
+        });
+
+        // Waveform plotter: step 50Hz simulation
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Plotter, cx);
+            app.plotter.update(cx, |plot, cx| {
+                assert_eq!(plot.channel_count(), 3);
+                plot.step_simulation();
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // Radix calculator: toggle bits & verify CRC
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Calculator, cx);
+            app.calculator.update(cx, |calc, cx| {
+                let orig = calc.value;
+                calc.toggle_bit(0);
+                assert_eq!(calc.value, orig ^ 1);
+                calc.recompute_crc("01 03 00 00 00 02");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    }
+}
