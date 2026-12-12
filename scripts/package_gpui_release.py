@@ -137,8 +137,25 @@ def main():
     print(f"[OK] Portable directory: {portable_dir}")
     print(f"[OK] Portable archive  : {archive_path}")
 
-    formats = "nsis,wix" if IS_WINDOWS else "deb,appimage"
-    run(["cargo", "packager", "--release", "--formats", formats], cwd=GPUI_DIR)
+    if IS_WINDOWS:
+        run(["cargo", "packager", "--release", "--formats", "nsis,wix"], cwd=GPUI_DIR)
+    else:
+        # 1. Build .deb first
+        run(["cargo", "packager", "--release", "--formats", "deb"], cwd=GPUI_DIR)
+        # 2. Build .AppImage; newer appimagetool enforces 0755 on AppRun (cargo-packager caches it as 0744)
+        cache_apprun = Path.home() / ".cache" / ".cargo-packager" / "AppImage" / "AppRun-x86_64"
+        if cache_apprun.is_file():
+            cache_apprun.chmod(0o755)
+        try:
+            run(["cargo", "packager", "--release", "--formats", "appimage"], cwd=GPUI_DIR)
+        except subprocess.CalledProcessError:
+            if cache_apprun.is_file():
+                cache_apprun.chmod(0o755)
+            appdir_apprun = RELEASE_DIR / "installers" / ".cargo-packager" / "appimage" / "ai-hil-debugger-gpui.AppDir" / "AppRun"
+            if appdir_apprun.is_file():
+                appdir_apprun.chmod(0o755)
+            print("[FIX] Fixed AppRun permissions (0755), retrying AppImage packaging...")
+            run(["cargo", "packager", "--release", "--formats", "appimage"], cwd=GPUI_DIR)
     print(f"[OK] Installers output : {RELEASE_DIR / 'installers'}")
 
 
