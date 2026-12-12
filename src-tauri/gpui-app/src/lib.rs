@@ -174,5 +174,22 @@ mod tests {
             });
         });
         cx.run_until_parked();
+
+        // SWD Flasher recent firmware + Memory Inspector Live Watch -> Waveform end-to-end
+        app_entity.update_in(cx, |app, window, cx| {
+            app.select_tab(AppTab::Flasher, cx);
+            app.flasher.update(cx, |f, cx| {
+                f.load_firmware_path("demo/app_v150.bin".into(), window, cx);
+            });
+            app.select_tab(AppTab::Memory, cx);
+            app.memory.update(cx, |m, cx| {
+                m.push_demo_live_watch_to_waveform(cx);
+            });
+            app.select_tab(AppTab::Plotter, cx);
+            app.plotter.update(cx, |plot, _cx| {
+                assert!(plot.channel_count() >= 8); // includes SWD:g_motor_rpm & SWD:g_vbat_mv!
+            });
+        });
+        cx.run_until_parked();
     }
 }

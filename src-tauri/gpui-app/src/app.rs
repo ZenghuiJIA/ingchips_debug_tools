@@ -10,8 +10,9 @@ use crate::{
     },
 };
 use gpui::{
-    div, img, prelude::*, px, relative, rgb, Context, Entity, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Subscription, Window,
+    div, img, prelude::*, px, relative, rgb, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Subscription,
+    Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -19,7 +20,9 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
-use hil_desktop_core::{AppConfig, BackendEvent, DebugBackendMode, DesktopBackend, ToastLevel};
+use hil_desktop_core::{
+    AppConfig, BackendEvent, DebugBackendMode, DesktopBackend, ToastLevel, WorkspaceProfile,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,6 +46,7 @@ pub struct MainApp {
     settings_w: f32,
     settings_h: f32,
     is_resizing_settings: bool,
+    saved_win_size: (f32, f32),
     pub rss_mb: f64,
     pub trim_notice: Option<String>,
     update_status: Option<String>,
@@ -193,6 +197,7 @@ impl MainApp {
             settings_w: 720.0,
             settings_h: 640.0,
             is_resizing_settings: false,
+            saved_win_size: (cfg.window_width, cfg.window_height),
             rss_mb: metrics.total_rss_mb,
             trim_notice: None,
             update_status: None,
@@ -224,12 +229,11 @@ impl MainApp {
         if cfg!(test) {
             return;
         }
-        let cfg = AppConfig {
-            theme_id: self.theme_preset.as_id().into(),
-            locale_id: self.locale.as_id().into(),
-            font_size_px: self.font_size_px,
-            debug_backend: self.backend.debug_probe.mode(),
-        };
+        let mut cfg = AppConfig::load();
+        cfg.theme_id = self.theme_preset.as_id().into();
+        cfg.locale_id = self.locale.as_id().into();
+        cfg.font_size_px = self.font_size_px;
+        cfg.debug_backend = self.backend.debug_probe.mode();
         let _ = cfg.save();
     }
 
@@ -291,6 +295,8 @@ impl MainApp {
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         if ctrl && ks.key.eq_ignore_ascii_case("k") {
             self.open_quick_nav(window, cx);
+        } else if ctrl && ks.key.eq_ignore_ascii_case("f") && self.current_tab == AppTab::Terminal {
+            self.terminal.update(cx, |v, cx| v.focus_active_search(window, cx));
         } else if ctrl && ks.key.len() == 1 {
             if let Some(digit) = ks.key.chars().next().and_then(|c| c.to_digit(10)) {
                 if (1..=9).contains(&digit) {
@@ -1060,7 +1066,7 @@ impl MainApp {
                                                                 .detach();
                                                             })),
                                                     )
-                                                    .child(
+                                                     .child(
                                                         Button::new("settings-copy-repo")
                                                             .xsmall()
                                                             .ghost()
@@ -1070,6 +1076,108 @@ impl MainApp {
                                                                     "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases".into(),
                                                                 ));
                                                                 this.backend.notify_info("已复制 GitHub Release 地址");
+                                                            })),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            // 6. Portable Workspace Profile (.hilproj.json) Import / Export
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.background)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .gap_0p5()
+                                                    .child(div().w_full().text_xs().font_bold().child("板级工程档案 (.hilproj.json)"))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .truncate()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("一键导出/导入串口参数、历史指令、高亮规则、最近固件与 Live Watch 变量"),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new("settings-export-proj")
+                                                            .xsmall()
+                                                            .primary()
+                                                            .label("导出工程")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                let cfg = AppConfig::load();
+                                                                let prof = WorkspaceProfile::from_config(&cfg, "AI-HIL-Board", "ing9188xx");
+                                                                let backend = this.backend.clone();
+                                                                cx.spawn(async move |_view, cx| {
+                                                                    let res = cx
+                                                                        .background_executor()
+                                                                        .spawn(async move {
+                                                                            let p = rfd::FileDialog::new()
+                                                                                .add_filter("HIL Workspace Profile", &["json"])
+                                                                                .set_file_name("board.hilproj.json")
+                                                                                .save_file()?;
+                                                                            Some((p.clone(), prof.save_to_path(&p)))
+                                                                        })
+                                                                        .await;
+                                                                    if let Some((p, r)) = res {
+                                                                        match r {
+                                                                            Ok(()) => backend.notify_success(format!("工程档案已导出: {}", p.display())),
+                                                                            Err(e) => backend.notify_error(e),
+                                                                        }
+                                                                    }
+                                                                })
+                                                                .detach();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("settings-import-proj")
+                                                            .xsmall()
+                                                            .label("导入工程")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                let backend = this.backend.clone();
+                                                                cx.spawn(async move |_view, cx| {
+                                                                    let res = cx
+                                                                        .background_executor()
+                                                                        .spawn(async move {
+                                                                            let p = rfd::FileDialog::new()
+                                                                                .add_filter("HIL Workspace Profile", &["json"])
+                                                                                .pick_file()?;
+                                                                            let prof = WorkspaceProfile::load_from_path(&p);
+                                                                            Some((p, prof))
+                                                                        })
+                                                                        .await;
+                                                                    if let Some((p, r)) = res {
+                                                                        match r {
+                                                                            Ok(prof) => {
+                                                                                let mut cfg = AppConfig::load();
+                                                                                prof.apply_to_config(&mut cfg);
+                                                                                let _ = cfg.save();
+                                                                                backend.notify_success(format!(
+                                                                                    "已导入工程 `{}` ({}) — 新建会话与烧录器即刻生效",
+                                                                                    prof.project_name,
+                                                                                    p.file_name().and_then(|s| s.to_str()).unwrap_or("profile")
+                                                                                ));
+                                                                            }
+                                                                            Err(e) => backend.notify_error(e),
+                                                                        }
+                                                                    }
+                                                                })
+                                                                .detach();
                                                             })),
                                                     ),
                                             ),
@@ -1402,16 +1510,66 @@ impl MainApp {
             }))
             .into_any_element()
     }
+    fn handle_dropped_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths.paths() {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let path_str = path.display().to_string();
+            if path_str.to_lowercase().ends_with(".hilproj.json") {
+                match WorkspaceProfile::load_from_path(path) {
+                    Ok(prof) => {
+                        let mut cfg = AppConfig::load();
+                        prof.apply_to_config(&mut cfg);
+                        let _ = cfg.save();
+                        self.backend.notify_success(format!("已拖放导入工程档案 `{}`", prof.project_name));
+                    }
+                    Err(e) => self.backend.notify_error(e),
+                }
+            } else if ext == "bin" || ext == "hex" {
+                self.flasher.update(cx, |f, cx| f.load_firmware_path(path_str.clone(), window, cx));
+                self.select_tab(AppTab::Flasher, cx);
+            } else if ext == "elf" || ext == "axf" || ext == "out" {
+                self.flasher.update(cx, |f, cx| f.load_firmware_path(path_str.clone(), window, cx));
+                self.memory.update(cx, |m, cx| m.load_elf_file_path(path, cx));
+                self.select_tab(AppTab::Memory, cx);
+            } else {
+                self.backend.notify_info(format!(
+                    "已拖入文件: {} (支持自动路由 .bin/.hex/.elf/.axf/.hilproj.json)",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                ));
+            }
+        }
+    }
 }
 
 impl Render for MainApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let vp = window.viewport_size();
+        if !cfg!(test) {
+            let vw = f32::from(vp.width);
+            let vh = f32::from(vp.height);
+            if vw >= 960.0
+                && vh >= 640.0
+                && ((self.saved_win_size.0 - vw).abs() > 24.0
+                    || (self.saved_win_size.1 - vh).abs() > 24.0)
+            {
+                self.saved_win_size = (vw, vh);
+                let mut cfg = AppConfig::load();
+                cfg.window_width = vw;
+                cfg.window_height = vh;
+                let _ = cfg.save();
+            }
+        }
         div()
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_drop(cx.listener(Self::handle_dropped_files))
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(self.font_size_px as f32))

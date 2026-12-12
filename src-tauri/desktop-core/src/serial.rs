@@ -3,11 +3,13 @@ use crate::event_bus::{BackendEvent, EventBus, SerialRxEvent, WaveformPoint, Wav
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortType};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -64,6 +66,205 @@ impl SerialFraming {
             Self::E81 => Self::O81,
             Self::O81 => Self::N82,
             Self::N82 => Self::N81,
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        match s.trim().to_uppercase().as_str() {
+            "8E1" | "E81" => Self::E81,
+            "8O1" | "O81" => Self::O81,
+            "8N2" | "N82" => Self::N82,
+            _ => Self::N81,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialDataBits {
+    Five,
+    Six,
+    Seven,
+    Eight,
+}
+
+impl SerialDataBits {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Five => "5 bit",
+            Self::Six => "6 bit",
+            Self::Seven => "7 bit",
+            Self::Eight => "8 bit",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Five => 5,
+            Self::Six => 6,
+            Self::Seven => 7,
+            Self::Eight => 8,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            5 => Self::Five,
+            6 => Self::Six,
+            7 => Self::Seven,
+            _ => Self::Eight,
+        }
+    }
+
+    pub fn to_serialport(self) -> serialport::DataBits {
+        match self {
+            Self::Five => serialport::DataBits::Five,
+            Self::Six => serialport::DataBits::Six,
+            Self::Seven => serialport::DataBits::Seven,
+            Self::Eight => serialport::DataBits::Eight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialFlowControl {
+    None,
+    Hardware,
+    Software,
+}
+
+impl SerialFlowControl {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Hardware => "RTS/CTS",
+            Self::Software => "XON/XOFF",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        match s.trim().to_uppercase().as_str() {
+            "RTS/CTS" | "HARDWARE" | "HW" => Self::Hardware,
+            "XON/XOFF" | "SOFTWARE" | "SW" => Self::Software,
+            _ => Self::None,
+        }
+    }
+
+    pub fn to_serialport(self) -> serialport::FlowControl {
+        match self {
+            Self::None => serialport::FlowControl::None,
+            Self::Hardware => serialport::FlowControl::Hardware,
+            Self::Software => serialport::FlowControl::Software,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerialOpenOptions {
+    pub baud_rate: u32,
+    pub data_bits: SerialDataBits,
+    pub framing: SerialFraming,
+    pub flow_control: SerialFlowControl,
+    pub is_daplink: bool,
+}
+
+impl Default for SerialOpenOptions {
+    fn default() -> Self {
+        Self {
+            baud_rate: 115200,
+            data_bits: SerialDataBits::Eight,
+            framing: SerialFraming::N81,
+            flow_control: SerialFlowControl::None,
+            is_daplink: false,
+        }
+    }
+}
+
+/// Real-time crash-safe buffered serial logger for long soak/burn-in testing.
+pub struct AutoLogger {
+    writer: Option<BufWriter<File>>,
+    path: Option<PathBuf>,
+    bytes_written: u64,
+    pending_since_flush: usize,
+    last_flush: Instant,
+}
+
+impl Default for AutoLogger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AutoLogger {
+    pub fn new() -> Self {
+        Self {
+            writer: None,
+            path: None,
+            bytes_written: 0,
+            pending_since_flush: 0,
+            last_flush: Instant::now(),
+        }
+    }
+
+    pub fn start(&mut self, path: PathBuf) -> Result<(), String> {
+        self.stop();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建日志目录失败: {}", e))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("打开实时日志文件失败: {}", e))?;
+        self.writer = Some(BufWriter::with_capacity(8192, file));
+        self.path = Some(path);
+        self.bytes_written = 0;
+        self.pending_since_flush = 0;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut w) = self.writer.take() {
+            let _ = w.flush();
+        }
+        self.path = None;
+        self.pending_since_flush = 0;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    pub fn write_entry(&mut self, ts_label: &str, dir: &str, text: &str) {
+        let Some(w) = self.writer.as_mut() else {
+            return;
+        };
+        let line = format!("[{}] [{}] {}\n", ts_label, dir, text);
+        let bytes = line.as_bytes();
+        if w.write_all(bytes).is_ok() {
+            self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+            self.pending_since_flush = self.pending_since_flush.saturating_add(bytes.len());
+            if self.pending_since_flush >= 4096 || self.last_flush.elapsed() >= Duration::from_millis(500) {
+                let _ = w.flush();
+                self.pending_since_flush = 0;
+                self.last_flush = Instant::now();
+            }
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+            self.pending_since_flush = 0;
+            self.last_flush = Instant::now();
         }
     }
 }
@@ -395,7 +596,14 @@ impl SerialService {
     }
 
     pub fn open(&self, port_name: &str, baud_rate: u32, is_daplink: bool) -> Result<(), String> {
-        self.open_with_framing(port_name, baud_rate, SerialFraming::N81, is_daplink)
+        self.open_with_options(
+            port_name,
+            SerialOpenOptions {
+                baud_rate,
+                is_daplink,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn open_with_framing(
@@ -405,6 +613,25 @@ impl SerialService {
         framing: SerialFraming,
         is_daplink: bool,
     ) -> Result<(), String> {
+        self.open_with_options(
+            port_name,
+            SerialOpenOptions {
+                baud_rate,
+                framing,
+                is_daplink,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn open_with_options(
+        &self,
+        port_name: &str,
+        opts: SerialOpenOptions,
+    ) -> Result<(), String> {
+        let baud_rate = opts.baud_rate;
+        let framing = opts.framing;
+        let is_daplink = opts.is_daplink;
         self.close(port_name);
 
         // Built-in Virtual Loopback Pair (VCOM0 <-> VCOM1)
@@ -436,9 +663,10 @@ impl SerialService {
             SerialFraming::N82 => (serialport::Parity::None, serialport::StopBits::Two),
         };
         let port = serialport::new(port_name, baud_rate)
-            .data_bits(serialport::DataBits::Eight)
+            .data_bits(opts.data_bits.to_serialport())
             .parity(parity)
             .stop_bits(stop_bits)
+            .flow_control(opts.flow_control.to_serialport())
             .timeout(Duration::from_millis(30))
             .open()
             .map_err(|e| format!("无法打开串口 {}: {}", port_name, e))?;
@@ -823,5 +1051,43 @@ mod tests {
             assert_eq!(log[2], ("VCOM0".into(), "ACK_FROM_B\r\n".into()));
         }
         mgr.close_all();
+    }
+
+    #[test]
+    fn serial_options_and_auto_logger_work_reliably() {
+        assert_eq!(SerialDataBits::from_u8(7), SerialDataBits::Seven);
+        assert_eq!(SerialFlowControl::from_label("RTS/CTS"), SerialFlowControl::Hardware);
+        assert_eq!(SerialFlowControl::from_label("XON/XOFF"), SerialFlowControl::Software);
+        assert_eq!(SerialFraming::from_label("8E1"), SerialFraming::E81);
+
+        let bus = EventBus::new();
+        let mgr = SerialService::new(bus);
+        mgr.open_with_options(
+            "VCOM0",
+            SerialOpenOptions {
+                baud_rate: 921600,
+                data_bits: SerialDataBits::Seven,
+                framing: SerialFraming::E81,
+                flow_control: SerialFlowControl::Hardware,
+                is_daplink: false,
+            },
+        )
+        .unwrap();
+        mgr.close_all();
+
+        let log_path = std::env::temp_dir().join("test_ai_hil_autolog.log");
+        let _ = std::fs::remove_file(&log_path);
+        let mut logger = AutoLogger::new();
+        logger.start(log_path.clone()).unwrap();
+        assert!(logger.is_active());
+        logger.write_entry("12:00:00.000", "RX", "BOOT OK");
+        logger.write_entry("12:00:00.100", "TX", "AT+VER");
+        logger.stop();
+        assert!(!logger.is_active());
+        assert!(logger.bytes_written() > 20);
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+        assert!(content.contains("[RX] BOOT OK"));
+        assert!(content.contains("[TX] AT+VER"));
     }
 }

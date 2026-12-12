@@ -1,9 +1,10 @@
 use crate::i18n::{loc_text, tr, Locale};
 use crate::views::ansi::{parse_ansi_spans, strip_ansi, TtyScreenBuffer};
 use gpui::{
-    div, prelude::*, px, relative, rgb, uniform_list, ClipboardItem, Context, Entity, FocusHandle,
-    Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ScrollStrategy, SharedString,
-    Subscription, UniformListScrollHandle, Window,
+    canvas, div, point, prelude::*, px, relative, rgb, uniform_list, ClipboardItem, Context,
+    Entity, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, ScrollStrategy, SharedString, Subscription,
+    UniformListScrollHandle, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -20,14 +21,50 @@ use hil_desktop_core::{
         encode_command, encode_custom_protocol_frame, CustomProtoField, CustomProtoFieldKind,
         DeviceKind, LineEnding, PortInfo, SerialFraming,
     },
-    BackendEvent, DesktopBackend,
+    AppConfig, AutoLogger, BackendEvent, DesktopBackend, PersistedHighlightRule, SerialDataBits,
+    SerialFlowControl, SerialOpenOptions,
 };
+use regex::Regex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_LOG_LINES: usize = 2000;
+const MINI_WAVE_COLORS: [u32; 4] = [0x10b981, 0x06b6d4, 0xf59e0b, 0xf43f5e];
+const MINI_WAVE_POINTS: usize = 160;
+
+/// Match a log text line against either plain substring or Regex filter.
+fn match_log_filter(text: &str, query: &str, use_regex: bool, compiled: Option<&Regex>) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if use_regex {
+        compiled.map_or(false, |re| re.is_match(text))
+    } else {
+        text.to_lowercase().contains(&query.to_lowercase())
+    }
+}
+
+/// Return the first matching highlight color for a serial log line.
+fn match_highlight_color(text: &str, rules: &[PersistedHighlightRule]) -> Option<Hsla> {
+    for r in rules {
+        if !r.enabled || r.keyword.trim().is_empty() {
+            continue;
+        }
+        let matched = if r.is_regex {
+            Regex::new(&format!("(?i){}", r.keyword))
+                .map(|re| re.is_match(text))
+                .unwrap_or(false)
+        } else {
+            text.to_lowercase().contains(&r.keyword.to_lowercase())
+        };
+        if matched {
+            return Some(rgb(r.color_hex).into());
+        }
+    }
+    None
+}
 const BAUD_PRESETS: [(&str, u32); 13] = [
     ("1200", 1_200),
     ("2400", 2_400),
@@ -195,8 +232,23 @@ pub struct SerialSessionPane {
     custom_baud_input: Entity<InputState>,
     framing: SerialFraming,
     framing_select: Entity<SelectState<Vec<String>>>,
+    data_bits: SerialDataBits,
+    data_bits_select: Entity<SelectState<Vec<String>>>,
+    flow_control: SerialFlowControl,
+    flow_select: Entity<SelectState<Vec<String>>>,
     eol_select: Entity<SelectState<Vec<String>>>,
     crc_select: Entity<SelectState<Vec<String>>>,
+    auto_logger: Arc<Mutex<AutoLogger>>,
+    regex_filter: bool,
+    search_match_idx: usize,
+    highlight_rules: Vec<PersistedHighlightRule>,
+    show_mini_wave: bool,
+    mini_wave: Arc<Mutex<Vec<(String, Hsla, VecDeque<f64>)>>>,
+    drawer_width_px: f32,
+    drawer_resizing: bool,
+    drawer_resize_start_x: f32,
+    drawer_resize_start_w: f32,
+    history_cursor: Option<usize>,
     is_connected: Arc<AtomicBool>,
     dtr: bool,
     rts: bool,
@@ -305,15 +357,56 @@ impl SerialSessionPane {
                 cx,
             )
         });
+        let app_cfg = AppConfig::load();
+        let init_baud_idx = BAUD_PRESETS
+            .iter()
+            .position(|(_, b)| *b == app_cfg.serial_default_baud)
+            .unwrap_or(4);
+        let init_framing = SerialFraming::from_label(&app_cfg.serial_default_framing);
+        let init_framing_idx = match init_framing {
+            SerialFraming::N81 => 0,
+            SerialFraming::E81 => 1,
+            SerialFraming::O81 => 2,
+            SerialFraming::N82 => 3,
+        };
+        let init_data_bits = SerialDataBits::from_u8(app_cfg.serial_default_data_bits);
+        let init_data_bits_idx = match init_data_bits {
+            SerialDataBits::Eight => 0,
+            SerialDataBits::Seven => 1,
+            SerialDataBits::Six => 2,
+            SerialDataBits::Five => 3,
+        };
+        let init_flow = SerialFlowControl::from_label(&app_cfg.serial_default_flow_control);
+        let init_flow_idx = match init_flow {
+            SerialFlowControl::None => 0,
+            SerialFlowControl::Hardware => 1,
+            SerialFlowControl::Software => 2,
+        };
         let mut baud_items: Vec<String> = BAUD_PRESETS.iter().map(|(lbl, _)| (*lbl).to_string()).collect();
         baud_items.push("自定义...".into());
         let baud_select = cx.new(|cx| {
-            SelectState::new(baud_items, Some(IndexPath::default().row(4)), window, cx) // default 115200
+            SelectState::new(baud_items, Some(IndexPath::default().row(init_baud_idx)), window, cx)
         });
         let framing_select = cx.new(|cx| {
             SelectState::new(
                 vec!["8N1".into(), "8E1".into(), "8O1".into(), "8N2".into()],
-                Some(IndexPath::default().row(0)),
+                Some(IndexPath::default().row(init_framing_idx)),
+                window,
+                cx,
+            )
+        });
+        let data_bits_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["8 bit".into(), "7 bit".into(), "6 bit".into(), "5 bit".into()],
+                Some(IndexPath::default().row(init_data_bits_idx)),
+                window,
+                cx,
+            )
+        });
+        let flow_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["None".into(), "RTS/CTS".into(), "XON/XOFF".into()],
+                Some(IndexPath::default().row(init_flow_idx)),
                 window,
                 cx,
             )
@@ -367,10 +460,32 @@ impl SerialSessionPane {
         let trig2_ref = Arc::clone(&trigger_2_enabled);
         let custom_trigs_ref = Arc::clone(&custom_triggers);
         let backend_trig = backend.clone();
+        let auto_logger = Arc::new(Mutex::new(AutoLogger::new()));
+        let auto_logger_ref = Arc::clone(&auto_logger);
+        let mini_wave: Arc<Mutex<Vec<(String, Hsla, VecDeque<f64>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mini_wave_ref = Arc::clone(&mini_wave);
         let sim_port_tag = format!("SIM{}", tab_id);
 
         let sub_id = backend.events.subscribe(move |ev| {
             match ev {
+                BackendEvent::WaveformPoints(wp) => {
+                    let mut mw = mini_wave_ref.lock().unwrap();
+                    for pt in &wp.points {
+                        if let Some((_, _, q)) = mw.iter_mut().find(|(n, _, _)| n == &pt.channel) {
+                            if q.len() >= MINI_WAVE_POINTS {
+                                q.pop_front();
+                            }
+                            q.push_back(pt.value);
+                        } else if mw.len() < 4 {
+                            let col: Hsla = rgb(MINI_WAVE_COLORS[mw.len() % MINI_WAVE_COLORS.len()]).into();
+                            let mut q = VecDeque::with_capacity(MINI_WAVE_POINTS);
+                            q.push_back(pt.value);
+                            mw.push((pt.channel.clone(), col, q));
+                        }
+                    }
+                    rx_dirty_ref.store(true, Ordering::Release);
+                    return;
+                }
                 BackendEvent::SerialDisconnected { port, reason } => {
                     let target_port = port_filter_ref.lock().unwrap().clone();
                     if target_port.as_deref() == Some(port.as_str()) {
@@ -414,6 +529,16 @@ impl SerialSessionPane {
                         raw: stored_raw,
                         timestamp_ms: rx.timestamp_ms,
                     }));
+                    {
+                        let mut logger = auto_logger_ref.lock().unwrap();
+                        if logger.is_active() {
+                            logger.write_entry(
+                                &format!("{}ms", rx.timestamp_ms % 100_000),
+                                "RX",
+                                text_owned.trim_end(),
+                            );
+                        }
+                    }
                     if trig1_ref.load(Ordering::Relaxed) && text_owned.contains("READY") {
                         q.push_back(Arc::new(LogEntry {
                             direction: "SYS",
@@ -586,12 +711,37 @@ impl SerialSessionPane {
         });
         let framing_sub = cx.subscribe_in(&framing_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
             if let SelectEvent::Confirm(Some(chosen)) = ev {
-                this.framing = match chosen.as_str() {
-                    "8E1" => SerialFraming::E81,
-                    "8O1" => SerialFraming::O81,
-                    "8N2" => SerialFraming::N82,
-                    _ => SerialFraming::N81,
+                this.framing = SerialFraming::from_label(chosen);
+                this.persist_serial_prefs();
+                if this.is_connected.load(Ordering::Relaxed) && this.transport == SessionTransport::Serial {
+                    this.disconnect_if_open();
+                    this.toggle_connection(cx);
+                    return;
+                }
+                cx.notify();
+            }
+        });
+        let data_bits_sub = cx.subscribe_in(&data_bits_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.data_bits = match chosen.as_str() {
+                    "7 bit" => SerialDataBits::Seven,
+                    "6 bit" => SerialDataBits::Six,
+                    "5 bit" => SerialDataBits::Five,
+                    _ => SerialDataBits::Eight,
                 };
+                this.persist_serial_prefs();
+                if this.is_connected.load(Ordering::Relaxed) && this.transport == SessionTransport::Serial {
+                    this.disconnect_if_open();
+                    this.toggle_connection(cx);
+                    return;
+                }
+                cx.notify();
+            }
+        });
+        let flow_sub = cx.subscribe_in(&flow_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.flow_control = SerialFlowControl::from_label(chosen);
+                this.persist_serial_prefs();
                 if this.is_connected.load(Ordering::Relaxed) && this.transport == SessionTransport::Serial {
                     this.disconnect_if_open();
                     this.toggle_connection(cx);
@@ -638,14 +788,29 @@ impl SerialSessionPane {
             selected_port_idx,
             active_port_filter,
             port_select,
-            baud_idx: 4, // 115200
+            baud_idx: init_baud_idx,
             baud_custom_mode: false,
             baud_select,
             custom_baud_input,
-            framing: SerialFraming::N81,
+            framing: init_framing,
             framing_select,
+            data_bits: init_data_bits,
+            data_bits_select,
+            flow_control: init_flow,
+            flow_select,
             eol_select,
             crc_select,
+            auto_logger,
+            regex_filter: false,
+            search_match_idx: 0,
+            highlight_rules: app_cfg.highlight_rules.clone(),
+            show_mini_wave: false,
+            mini_wave,
+            drawer_width_px: 270.0,
+            drawer_resizing: false,
+            drawer_resize_start_x: 0.0,
+            drawer_resize_start_w: 270.0,
+            history_cursor: None,
             is_connected,
             dtr: false,
             rts: false,
@@ -735,7 +900,7 @@ impl SerialSessionPane {
             log_scroll_handle: UniformListScrollHandle::new(),
             cmd_input,
             filter_input,
-            cmd_history: Vec::new(),
+            cmd_history: app_cfg.cmd_history.clone(),
             custom_presets: vec![
                 ("查询固件版本".into(), "AT+VER".into(), "ASCII"),
                 ("系统运行状态".into(), "AT+STAT?".into(), "ASCII"),
@@ -757,8 +922,264 @@ impl SerialSessionPane {
             modbus_preview,
             status_msg: None,
             sub_id,
-            _subscriptions: vec![cmd_sub, port_sub, baud_sub, custom_baud_sub, framing_sub, eol_sub, crc_sub],
+            _subscriptions: vec![
+                cmd_sub,
+                port_sub,
+                baud_sub,
+                custom_baud_sub,
+                framing_sub,
+                data_bits_sub,
+                flow_sub,
+                eol_sub,
+                crc_sub,
+            ],
         }
+    }
+
+    fn persist_serial_prefs(&self) {
+        let mut cfg = AppConfig::load();
+        cfg.serial_default_baud = BAUD_PRESETS[self.baud_idx % BAUD_PRESETS.len()].1;
+        cfg.serial_default_framing = self.framing.label().into();
+        cfg.serial_default_data_bits = self.data_bits.as_u8();
+        cfg.serial_default_flow_control = self.flow_control.label().into();
+        cfg.cmd_history = self.cmd_history.clone();
+        let _ = cfg.save();
+    }
+
+    pub fn focus_filter_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input.update(cx, |inp, cx| inp.focus(window, cx));
+        cx.notify();
+    }
+
+    fn step_cmd_history(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cmd_history.is_empty() {
+            return;
+        }
+        let len = self.cmd_history.len();
+        let next = match (self.history_cursor, up) {
+            (None, true) => Some(0),
+            (None, false) => None,
+            (Some(i), true) => Some((i + 1).min(len - 1)),
+            (Some(0), false) => None,
+            (Some(i), false) => Some(i - 1),
+        };
+        self.history_cursor = next;
+        let val = next
+            .and_then(|idx| self.cmd_history.get(idx).cloned())
+            .unwrap_or_default();
+        self.cmd_input.update(cx, |st, cx| {
+            st.set_value(val, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn toggle_auto_log(&mut self, cx: &mut Context<Self>) {
+        let stopped_info: Option<(u64, String)> = {
+            let mut logger = self.auto_logger.lock().unwrap();
+            if logger.is_active() {
+                let bytes = logger.bytes_written();
+                let path = logger
+                    .path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                logger.stop();
+                Some((bytes, path))
+            } else {
+                None
+            }
+        };
+        if let Some((bytes, path)) = stopped_info {
+            self.push_sys_log(format!("实时日志存盘已停止 ({} B) → {}", bytes, path));
+            self.backend
+                .notify_info(format!("实时日志存盘已停止 ({} B)", bytes));
+            cx.notify();
+            return;
+        }
+        let logger_arc = Arc::clone(&self.auto_logger);
+        let backend = self.backend.clone();
+        let tab_id = self.tab_id;
+        cx.spawn(async move |view, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .add_filter("Serial Log", &["log", "txt"])
+                        .set_file_name(format!("serial_session_{}.log", tab_id))
+                        .save_file()
+                })
+                .await;
+            if let Some(path) = picked {
+                let res = logger_arc.lock().unwrap().start(path.clone());
+                let _ = view.update(cx, |v, cx| {
+                    match res {
+                        Ok(()) => {
+                            v.push_sys_log(format!("已开启实时日志自动落盘 → {}", path.display()));
+                            backend.notify_success(format!("实时存盘已启动: {}", path.display()));
+                        }
+                        Err(e) => {
+                            v.push_sys_log(e.clone());
+                            backend.notify_error(e);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    #[inline(never)]
+    fn render_mini_waveform_dock(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let card_bg = theme.secondary;
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let traces: Vec<(String, Hsla, Vec<f64>)> = self
+            .mini_wave
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, c, q)| (n.clone(), *c, q.iter().copied().collect()))
+            .collect();
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for (_, _, vals) in &traces {
+            for &v in vals {
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+        }
+        if !lo.is_finite() || (hi - lo).abs() < 1e-6 {
+            lo = -10.0;
+            hi = 10.0;
+        }
+        let pad = (hi - lo) * 0.12;
+        let y_min = lo - pad;
+        let y_max = hi + pad;
+        let legend = traces
+            .iter()
+            .map(|(n, c, v)| (*c, format!("{}={:+.2}", n, v.last().copied().unwrap_or(0.0))))
+            .collect::<Vec<_>>();
+        let grid_color = border.opacity(0.45);
+
+        v_flex()
+            .w_full()
+            .h(px(138.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(border)
+            .bg(card_bg)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border.opacity(0.6))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_size(px(10.5)).font_bold().text_color(theme.primary).child("同屏实时曲线 (串口遥测联动)"))
+                            .children(legend.into_iter().map(|(col, label)| {
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(10.))
+                                    .text_color(col)
+                                    .child(label)
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("mw-clr", self.tab_id))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("清曲线")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mini_wave.lock().unwrap().clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(("mw-hide", self.tab_id))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("收起")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_mini_wave = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            move |_b, _w, _cx| {},
+                            move |bounds, _, window, _cx| {
+                                let w = bounds.size.width;
+                                let h = bounds.size.height;
+                                if w <= px(10.) || h <= px(10.) {
+                                    return;
+                                }
+                                for i in 1..4 {
+                                    let y = bounds.origin.y + h * (i as f32 / 4.0);
+                                    let mut pb = PathBuilder::stroke(px(1.0));
+                                    pb.move_to(point(bounds.origin.x, y));
+                                    pb.line_to(point(bounds.origin.x + w, y));
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, grid_color);
+                                    }
+                                }
+                                let span = (y_max - y_min).max(1e-6);
+                                for (_, col, vals) in &traces {
+                                    if vals.len() < 2 {
+                                        continue;
+                                    }
+                                    let mut pb = PathBuilder::stroke(px(1.8));
+                                    let count = vals.len();
+                                    for (i, &val) in vals.iter().enumerate() {
+                                        let nx = i as f32 / (count - 1).max(1) as f32;
+                                        let ny = ((val - y_min) / span).clamp(0.0, 1.0) as f32;
+                                        let pt = point(
+                                            bounds.origin.x + w * nx,
+                                            bounds.origin.y + h * (1.0 - ny),
+                                        );
+                                        if i == 0 { pb.move_to(pt); } else { pb.line_to(pt); }
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, *col);
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .when(self.mini_wave.lock().unwrap().is_empty(), |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("等待串口 CSV / KV / JSON / JustFloat 遥测数据，或点击「仿真日志」立即预览曲线"),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 
     pub fn tab_label(&self) -> String {
@@ -830,11 +1251,14 @@ impl SerialSessionPane {
 
     pub fn send_payload(&mut self, text: &str, cx: &mut Context<Self>) {
         let trimmed = text.trim();
-        if !trimmed.is_empty() && self.cmd_history.last().map(|s| s.as_str()) != Some(trimmed) {
-            self.cmd_history.push(trimmed.to_string());
-            if self.cmd_history.len() > 16 {
-                self.cmd_history.remove(0);
+        if !trimmed.is_empty() {
+            self.cmd_history.retain(|s| s != trimmed);
+            self.cmd_history.insert(0, trimmed.to_string());
+            if self.cmd_history.len() > 60 {
+                self.cmd_history.truncate(60);
             }
+            self.history_cursor = None;
+            self.persist_serial_prefs();
         }
         match encode_command(text, self.line_ending, self.checksum_algo) {
             Ok(bytes) => {
@@ -873,6 +1297,12 @@ impl SerialSessionPane {
                     raw: Arc::from(bytes.into_boxed_slice()),
                     timestamp_ms: 0,
                 }));
+                {
+                    let mut logger = self.auto_logger.lock().unwrap();
+                    if logger.is_active() {
+                        logger.write_entry("TX", "TX", text.trim_end());
+                    }
+                }
                 cx.notify();
             }
             Err(e) => {
@@ -1089,6 +1519,7 @@ impl SerialSessionPane {
             .into_any_element()
     }
 
+    #[inline(never)]
     fn render_log_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let card_bg = theme.secondary;
@@ -1098,11 +1529,17 @@ impl SerialSessionPane {
         let hex_mode = self.hex_mode;
         let show_timestamp = self.show_timestamp;
 
-        let filter_q = self.filter_input.read(cx).value().to_lowercase();
+        let filter_raw = self.filter_input.read(cx).value().to_string();
+        let compiled_re = if self.regex_filter && !filter_raw.is_empty() {
+            Regex::new(&format!("(?i){}", filter_raw)).ok()
+        } else {
+            None
+        };
+        let use_regex = self.regex_filter;
         let logs_snapshot: Vec<Arc<LogEntry>> = if self.paused {
             self.frozen_logs
                 .iter()
-                .filter(|e| filter_q.is_empty() || e.text.to_lowercase().contains(&filter_q))
+                .filter(|e| match_log_filter(&e.text, &filter_raw, use_regex, compiled_re.as_ref()))
                 .cloned()
                 .collect()
         } else {
@@ -1110,17 +1547,23 @@ impl SerialSessionPane {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|e| filter_q.is_empty() || e.text.to_lowercase().contains(&filter_q))
+                .filter(|e| match_log_filter(&e.text, &filter_raw, use_regex, compiled_re.as_ref()))
                 .cloned()
                 .collect()
         };
         let visible_count = logs_snapshot.len();
-        if self.auto_scroll && !self.paused && visible_count > 0 {
+        if self.auto_scroll && !self.paused && visible_count > 0 && filter_raw.is_empty() {
             self.log_scroll_handle
                 .scroll_to_item(visible_count - 1, ScrollStrategy::Bottom);
         }
 
         let backend_copy = self.backend.clone();
+        let hl_rules = self.highlight_rules.clone();
+        let active_match_idx = if !filter_raw.is_empty() && visible_count > 0 {
+            Some(self.search_match_idx % visible_count)
+        } else {
+            None
+        };
         uniform_list(
             ("ser-log-list", self.tab_id),
             visible_count,
@@ -1134,6 +1577,8 @@ impl SerialSessionPane {
                             "ERR" => rgb(0xf43f5e).into(),
                             _ => rgb(0xa1a1aa).into(),
                         };
+                        let hl_color = match_highlight_color(&entry.text, &hl_rules);
+                        let is_search_focus = active_match_idx == Some(line_no);
                         let copy_text = if hex_mode && !entry.raw.is_empty() {
                             format_hex_bytes(&entry.raw)
                         } else {
@@ -1149,6 +1594,18 @@ impl SerialSessionPane {
                             .items_center()
                             .cursor_pointer()
                             .font_family(mono_font.clone())
+                            .when(is_search_focus, |this| {
+                                this.bg(Hsla::from(rgb(0xf59e0b)).opacity(0.18))
+                            })
+                            .when(!is_search_focus, |this| {
+                                if let Some(hc) = hl_color {
+                                    this.bg(hc.opacity(0.08))
+                                        .border_l_2()
+                                        .border_color(hc)
+                                } else {
+                                    this
+                                }
+                            })
                             .hover(|s| s.bg(card_bg))
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
@@ -1194,6 +1651,8 @@ impl SerialSessionPane {
                                         let mut el = div().child(sp.text);
                                         if let Some(fg) = sp.fg {
                                             el = el.text_color(fg);
+                                        } else if let Some(hc) = hl_color {
+                                            el = el.text_color(hc);
                                         }
                                         if let Some(bg_c) = sp.bg {
                                             el = el.bg(bg_c).px_0p5().rounded_xs();
@@ -1333,11 +1792,25 @@ impl SerialSessionPane {
             None
         };
         let baud = custom_baud.unwrap_or(BAUD_PRESETS[self.baud_idx % BAUD_PRESETS.len()].1);
-        match self.backend.serial.open_with_framing(&port.port_name, baud, self.framing, port.is_daplink) {
+        let opts = SerialOpenOptions {
+            baud_rate: baud,
+            data_bits: self.data_bits,
+            framing: self.framing,
+            flow_control: self.flow_control,
+            is_daplink: port.is_daplink,
+        };
+        match self.backend.serial.open_with_options(&port.port_name, opts) {
             Ok(()) => {
                 *self.active_port_filter.lock().unwrap() = Some(port.port_name.clone());
                 self.is_connected.store(true, Ordering::Relaxed);
-                self.push_sys_log(format!("已连接 {} @ {} bps ({})", port.port_name, baud, self.framing.label()));
+                self.push_sys_log(format!(
+                    "已连接 {} @ {} bps ({} / {} / 流控:{})",
+                    port.port_name,
+                    baud,
+                    self.framing.label(),
+                    self.data_bits.label(),
+                    self.flow_control.label()
+                ));
             }
             Err(e) => {
                 self.status_msg = Some(e.clone());
@@ -1921,6 +2394,7 @@ impl SerialSessionPane {
             .into_any_element()
     }
 
+    #[inline(never)]
     fn render_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -2534,7 +3008,18 @@ impl SerialSessionPane {
                 h_flex()
                     .gap_1p5()
                     .items_center()
-                    .child(div().flex_1().child(Input::new(&self.cmd_input).xsmall()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "up" {
+                                    this.step_cmd_history(true, window, cx);
+                                } else if ev.keystroke.key == "down" {
+                                    this.step_cmd_history(false, window, cx);
+                                }
+                            }))
+                            .child(Input::new(&self.cmd_input).xsmall()),
+                    )
                     .child(div().w(px(76.)).child(Select::new(&self.eol_select).xsmall()))
                     .child(div().w(px(108.)).child(Select::new(&self.crc_select).xsmall()))
                     .child(
@@ -2611,6 +3096,422 @@ impl SerialSessionPane {
             )
             .into_any_element()
     }
+    #[inline(never)]
+    fn render_top_conn_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let card_bg = theme.secondary;
+        let border = theme.border;
+        let id_base = self.tab_id * 100;
+        let connected = self.is_connected.load(Ordering::Relaxed);
+        let current_is_dap = self
+            .ports
+            .get(self.selected_port_idx)
+            .map(|p| p.is_daplink)
+            .unwrap_or(false);
+
+        h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .bg(card_bg)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .when(self.transport == SessionTransport::Serial, |this| {
+                        this.child(div().w(px(195.)).child(Select::new(&self.port_select).xsmall()))
+                            .child(
+                                Button::new(("port-ref", id_base))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Redo2)
+                                    .on_click(cx.listener(|this, _, window, cx| this.refresh_ports(window, cx))),
+                            )
+                            .child(div().w(px(126.)).child(Select::new(&self.baud_select).xsmall()))
+                            .when(self.baud_custom_mode, |this| {
+                                this.child(div().w(px(96.)).child(Input::new(&self.custom_baud_input).xsmall()))
+                            })
+                            .child(div().w(px(68.)).child(Select::new(&self.framing_select).xsmall()))
+                            .child(div().w(px(68.)).child(Select::new(&self.data_bits_select).xsmall()))
+                            .child(div().w(px(90.)).child(Select::new(&self.flow_select).xsmall()))
+                    })
+                    .when(self.transport != SessionTransport::Serial, |this| {
+                        this.child(
+                            Button::new(("net-mode", id_base))
+                                .xsmall()
+                                .label(format!("协议: {}", self.transport.label()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.disconnect_if_open();
+                                    this.transport = this.transport.next_net();
+                                    let ep = this.transport.default_endpoint();
+                                    this.net_addr_input.update(cx, |inp, cx| inp.set_value(ep, window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().w(px(170.)).child(Input::new(&self.net_addr_input).xsmall()))
+                    })
+                    .child(if connected {
+                        Button::new(("ser-tog", id_base))
+                            .xsmall()
+                            .danger()
+                            .label(if self.transport == SessionTransport::Serial {
+                                tr(self.locale, "disconnect")
+                            } else {
+                                "断开"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_connection(cx)))
+                    } else {
+                        Button::new(("ser-tog", id_base))
+                            .xsmall()
+                            .primary()
+                            .label(if self.transport == SessionTransport::Serial {
+                                tr(self.locale, "connect")
+                            } else {
+                                "连接 / 监听"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_connection(cx)))
+                    })
+                    .child(div().w(px(1.)).h(px(16.)).bg(border))
+                    .child({
+                        let b = Button::new(("dtr", id_base))
+                            .xsmall()
+                            .label(if self.dtr { "DTR:1" } else { "DTR:0" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dtr = !this.dtr;
+                                if let Some(p) = this.ports.get(this.selected_port_idx) {
+                                    let _ = this.backend.serial.set_dtr(&p.port_name, this.dtr);
+                                }
+                                cx.notify();
+                            }));
+                        if self.dtr { b.primary() } else { b }
+                    })
+                    .child({
+                        let b = Button::new(("rts", id_base))
+                            .xsmall()
+                            .label(if self.rts { "RTS:1" } else { "RTS:0" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rts = !this.rts;
+                                if let Some(p) = this.ports.get(this.selected_port_idx) {
+                                    let _ = this.backend.serial.set_rts(&p.port_name, this.rts);
+                                }
+                                cx.notify();
+                            }));
+                        if self.rts { b.primary() } else { b }
+                    })
+                    .child(
+                        Button::new(("rst", id_base))
+                            .xsmall()
+                            .disabled(!current_is_dap)
+                            .label("复位")
+                            .on_click(cx.listener(|this, _, _, cx| this.trigger_reset(false, cx))),
+                    )
+                    .child(
+                        Button::new(("boot", id_base))
+                            .xsmall()
+                            .disabled(!current_is_dap)
+                            .label("BOOT")
+                            .on_click(cx.listener(|this, _, _, cx| this.trigger_reset(true, cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child({
+                        let b = Button::new(("drw-ctl", id_base)).xsmall().label("控件").on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_drawer(RightDrawer::ControlPad, cx);
+                        }));
+                        if self.drawer == RightDrawer::ControlPad { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("drw-pro", id_base)).xsmall().label("协议").on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_drawer(RightDrawer::Protocol, cx);
+                        }));
+                        if self.drawer == RightDrawer::Protocol { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("drw-cmd", id_base)).xsmall().label("命令组").on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_drawer(RightDrawer::CommandGroup, cx);
+                        }));
+                        if self.drawer == RightDrawer::CommandGroup { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("drw-trg", id_base)).xsmall().label("触发器").on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_drawer(RightDrawer::Triggers, cx);
+                        }));
+                        if self.drawer == RightDrawer::Triggers { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("drw-mb", id_base)).xsmall().label("Modbus").on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_drawer(RightDrawer::Modbus, cx);
+                        }));
+                        if self.drawer == RightDrawer::Modbus { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("drw-ing", id_base)).xsmall().label("ING烧录").on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_drawer(RightDrawer::IngFlash, cx);
+                        }));
+                        if self.drawer == RightDrawer::IngFlash { b.primary() } else { b.ghost() }
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_filter_display_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let id_base = self.tab_id * 100;
+
+        h_flex()
+            .w_full()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().w(px(160.)).child(Input::new(&self.filter_input).xsmall()))
+                    .child({
+                        let b = Button::new(("re-flt", id_base))
+                            .xsmall()
+                            .label(if self.regex_filter { "正则:开" } else { "正则" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.regex_filter = !this.regex_filter;
+                                this.search_match_idx = 0;
+                                cx.notify();
+                            }));
+                        if self.regex_filter { b.primary() } else { b.ghost() }
+                    })
+                    .when(!self.filter_input.read(cx).value().is_empty(), |this| {
+                        this.child(
+                            Button::new(("flt-prev", id_base))
+                                .xsmall()
+                                .ghost()
+                                .label("▲")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_match_idx = this.search_match_idx.saturating_sub(1);
+                                    this.log_scroll_handle.scroll_to_item(this.search_match_idx, ScrollStrategy::Center);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(("flt-next", id_base))
+                                .xsmall()
+                                .ghost()
+                                .label("▼")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.search_match_idx = this.search_match_idx.saturating_add(1);
+                                    this.log_scroll_handle.scroll_to_item(this.search_match_idx, ScrollStrategy::Center);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child({
+                        let logging = self.auto_logger.lock().unwrap().is_active();
+                        let kb = self.auto_logger.lock().unwrap().bytes_written() / 1024;
+                        let b = Button::new(("autolog", id_base))
+                            .xsmall()
+                            .label(if logging {
+                                format!("● 存盘({}KB)", kb)
+                            } else {
+                                "实时存盘".into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_log(cx)));
+                        if logging { b.danger() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("miniwave", id_base))
+                            .xsmall()
+                            .label(if self.show_mini_wave { "同屏曲线:开" } else { "同屏曲线" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_mini_wave = !this.show_mini_wave;
+                                cx.notify();
+                            }));
+                        if self.show_mini_wave { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("tty-tog", id_base))
+                            .xsmall()
+                            .label(if self.tty_mode { "TTY 终端" } else { "日志模式" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.tty_mode = !this.tty_mode;
+                                if this.tty_mode {
+                                    window.focus(&this.tty_focus);
+                                }
+                                cx.notify();
+                            }));
+                        if self.tty_mode { b.primary() } else { b }
+                    })
+                    .child({
+                        let b = Button::new(("hex", id_base))
+                            .xsmall()
+                            .label(if self.hex_mode { "HEX" } else { "ASCII" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hex_mode = !this.hex_mode;
+                                cx.notify();
+                            }));
+                        if self.hex_mode { b.primary() } else { b }
+                    })
+                    .child({
+                        let b = Button::new(("pause", id_base))
+                            .xsmall()
+                            .label(if self.paused { "已冻结" } else { "冻结" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paused = !this.paused;
+                                if this.paused {
+                                    this.frozen_logs = this.logs.lock().unwrap().iter().cloned().collect();
+                                } else {
+                                    this.frozen_logs.clear();
+                                }
+                                cx.notify();
+                            }));
+                        if self.paused { b.danger() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("reconn", id_base))
+                            .xsmall()
+                            .label(if self.auto_reconnect { "自动重连:开" } else { "自动重连:关" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.auto_reconnect = !this.auto_reconnect;
+                                cx.notify();
+                            }));
+                        if self.auto_reconnect { b.primary() } else { b.ghost() }
+                    })
+                    .child({
+                        let b = Button::new(("ts", id_base)).xsmall().label("时间戳").on_click(cx.listener(|this, _, _, cx| {
+                            this.show_timestamp = !this.show_timestamp;
+                            cx.notify();
+                        }));
+                        if self.show_timestamp { b.primary() } else { b }
+                    })
+                    .child({
+                        let b = Button::new(("scr", id_base)).xsmall().label("自动滚底").on_click(cx.listener(|this, _, _, cx| {
+                            this.auto_scroll = !this.auto_scroll;
+                            cx.notify();
+                        }));
+                        if self.auto_scroll { b.primary() } else { b }
+                    })
+                    .child({
+                        let b = Button::new(("keep", id_base)).xsmall().label("保留输入").on_click(cx.listener(|this, _, _, cx| {
+                            this.keep_input = !this.keep_input;
+                            cx.notify();
+                        }));
+                        if self.keep_input { b.primary() } else { b.ghost() }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new(("send-file", id_base))
+                            .xsmall()
+                            .ghost()
+                            .label("发文件")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let backend = this.backend.clone();
+                                cx.spawn(async move |view, cx| {
+                                    let picked = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let p = rfd::FileDialog::new()
+                                                .add_filter("Script / Binary", &["txt", "bin", "hex", "log", "at"])
+                                                .pick_file()?;
+                                            let data = std::fs::read(&p).ok()?;
+                                            Some((p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string(), data))
+                                        })
+                                        .await;
+                                    if let Some((name, data)) = picked {
+                                        let _ = view.update(cx, |v, cx| {
+                                            let len = data.len();
+                                            v.send_raw_bytes(&data, cx);
+                                            v.push_sys_log(format!("已通过当前通道发送文件 `{}` ({} B)", name, len));
+                                            backend.notify_success(format!("已发送文件 {} ({} B)", name, len));
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    )
+                    .child(
+                        Button::new(("copy", id_base))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .label("复制全部")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let joined: String = this
+                                    .logs
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|e| format!("[{}] {}", e.direction, strip_ansi(e.text.trim_end())))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                cx.write_to_clipboard(ClipboardItem::new_string(joined));
+                                this.backend.notify_success("已复制当前会话全部日志到剪贴板 (点击单行可复制单条)");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("export-txt", id_base))
+                            .xsmall()
+                            .ghost()
+                            .label("TXT")
+                            .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("txt", cx))),
+                    )
+                    .child(
+                        Button::new(("export-csv", id_base))
+                            .xsmall()
+                            .ghost()
+                            .label("CSV")
+                            .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("csv", cx))),
+                    )
+                    .child(
+                        Button::new(("export-bin", id_base))
+                            .xsmall()
+                            .ghost()
+                            .label("BIN")
+                            .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("bin", cx))),
+                    )
+                    .child(
+                        Button::new(("demo", id_base))
+                            .xsmall()
+                            .label("仿真日志")
+                            .on_click(cx.listener(|this, _, _, cx| this.inject_demo_rx(cx))),
+                    )
+                    .child(
+                        Button::new(("clr", id_base))
+                            .xsmall()
+                            .ghost()
+                            .label(tr(self.locale, "clear"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.logs.lock().unwrap().clear();
+                                this.rx_bytes.store(0, Ordering::Relaxed);
+                                this.tx_bytes = 0;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for SerialSessionPane {
@@ -2622,356 +3523,14 @@ impl Render for SerialSessionPane {
         let muted_fg = theme.muted_foreground;
         let primary = theme.primary;
         let id_base = self.tab_id * 100;
-        let connected = self.is_connected.load(Ordering::Relaxed);
-
-        let current_is_dap = self
-            .ports
-            .get(self.selected_port_idx)
-            .map(|p| p.is_daplink)
-            .unwrap_or(false);
 
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .bg(bg)
-            // Row 1: Connection, Pins & Drawers Toolbar
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_1p5()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .bg(card_bg)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_wrap()
-                            .when(self.transport == SessionTransport::Serial, |this| {
-                                this.child(div().w(px(195.)).child(Select::new(&self.port_select).xsmall()))
-                                    .child(
-                                        Button::new(("port-ref", id_base))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Redo2)
-                                            .on_click(cx.listener(|this, _, window, cx| this.refresh_ports(window, cx))),
-                                    )
-                                    .child(div().w(px(126.)).child(Select::new(&self.baud_select).xsmall()))
-                                    .when(self.baud_custom_mode, |this| {
-                                        this.child(div().w(px(96.)).child(Input::new(&self.custom_baud_input).xsmall()))
-                                    })
-                                    .child(div().w(px(68.)).child(Select::new(&self.framing_select).xsmall()))
-                            })
-                            .when(self.transport != SessionTransport::Serial, |this| {
-                                this.child(
-                                    Button::new(("net-mode", id_base))
-                                        .xsmall()
-                                        .label(format!("协议: {}", self.transport.label()))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.disconnect_if_open();
-                                            this.transport = this.transport.next_net();
-                                            let ep = this.transport.default_endpoint();
-                                            this.net_addr_input.update(cx, |inp, cx| inp.set_value(ep, window, cx));
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(div().w(px(170.)).child(Input::new(&self.net_addr_input).xsmall()))
-                            })
-                            .child(if connected {
-                                Button::new(("ser-tog", id_base))
-                                    .xsmall()
-                                    .danger()
-                                    .label(if self.transport == SessionTransport::Serial {
-                                        tr(self.locale, "disconnect")
-                                    } else {
-                                        "断开"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_connection(cx)))
-                            } else {
-                                Button::new(("ser-tog", id_base))
-                                    .xsmall()
-                                    .primary()
-                                    .label(if self.transport == SessionTransport::Serial {
-                                        tr(self.locale, "connect")
-                                    } else {
-                                        "连接 / 监听"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_connection(cx)))
-                            })
-                            .child(div().w(px(1.)).h(px(16.)).bg(border))
-                            .child({
-                                let b = Button::new(("dtr", id_base))
-                                    .xsmall()
-                                    .label(if self.dtr { "DTR:1" } else { "DTR:0" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dtr = !this.dtr;
-                                        if let Some(p) = this.ports.get(this.selected_port_idx) {
-                                            let _ = this.backend.serial.set_dtr(&p.port_name, this.dtr);
-                                        }
-                                        cx.notify();
-                                    }));
-                                if self.dtr { b.primary() } else { b }
-                            })
-                            .child({
-                                let b = Button::new(("rts", id_base))
-                                    .xsmall()
-                                    .label(if self.rts { "RTS:1" } else { "RTS:0" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rts = !this.rts;
-                                        if let Some(p) = this.ports.get(this.selected_port_idx) {
-                                            let _ = this.backend.serial.set_rts(&p.port_name, this.rts);
-                                        }
-                                        cx.notify();
-                                    }));
-                                if self.rts { b.primary() } else { b }
-                            })
-                            .child(
-                                Button::new(("rst", id_base))
-                                    .xsmall()
-                                    .disabled(!current_is_dap)
-                                    .label("复位")
-                                    .on_click(cx.listener(|this, _, _, cx| this.trigger_reset(false, cx))),
-                            )
-                            .child(
-                                Button::new(("boot", id_base))
-                                    .xsmall()
-                                    .disabled(!current_is_dap)
-                                    .label("BOOT")
-                                    .on_click(cx.listener(|this, _, _, cx| this.trigger_reset(true, cx))),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child({
-                                let b = Button::new(("drw-ctl", id_base)).xsmall().label("控件").on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_drawer(RightDrawer::ControlPad, cx);
-                                }));
-                                if self.drawer == RightDrawer::ControlPad { b.primary() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("drw-pro", id_base)).xsmall().label("协议").on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_drawer(RightDrawer::Protocol, cx);
-                                }));
-                                if self.drawer == RightDrawer::Protocol { b.primary() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("drw-cmd", id_base)).xsmall().label("命令组").on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_drawer(RightDrawer::CommandGroup, cx);
-                                }));
-                                if self.drawer == RightDrawer::CommandGroup { b.primary() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("drw-trg", id_base)).xsmall().label("触发器").on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_drawer(RightDrawer::Triggers, cx);
-                                }));
-                                if self.drawer == RightDrawer::Triggers { b.primary() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("drw-mb", id_base)).xsmall().label("Modbus").on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_drawer(RightDrawer::Modbus, cx);
-                                }));
-                                if self.drawer == RightDrawer::Modbus { b.primary() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("drw-ing", id_base)).xsmall().label("ING烧录").on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_drawer(RightDrawer::IngFlash, cx);
-                                }));
-                                if self.drawer == RightDrawer::IngFlash { b.primary() } else { b.ghost() }
-                            }),
-                    ),
-            )
-            // Row 2: Search Filter & Display Controls
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_2p5()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .bg(bg)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .child(div().w(px(160.)).child(Input::new(&self.filter_input).xsmall()))
-                            .child({
-                                let b = Button::new(("tty-tog", id_base))
-                                    .xsmall()
-                                    .label(if self.tty_mode { "TTY 终端" } else { "日志模式" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.tty_mode = !this.tty_mode;
-                                        if this.tty_mode {
-                                            window.focus(&this.tty_focus);
-                                        }
-                                        cx.notify();
-                                    }));
-                                if self.tty_mode { b.primary() } else { b }
-                            })
-                            .child({
-                                let b = Button::new(("hex", id_base))
-                                    .xsmall()
-                                    .label(if self.hex_mode { "HEX" } else { "ASCII" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.hex_mode = !this.hex_mode;
-                                        cx.notify();
-                                    }));
-                                if self.hex_mode { b.primary() } else { b }
-                            })
-                            .child({
-                                let b = Button::new(("pause", id_base))
-                                    .xsmall()
-                                    .label(if self.paused { "已冻结" } else { "冻结" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.paused = !this.paused;
-                                        if this.paused {
-                                            this.frozen_logs = this.logs.lock().unwrap().iter().cloned().collect();
-                                        } else {
-                                            this.frozen_logs.clear();
-                                        }
-                                        cx.notify();
-                                    }));
-                                if self.paused { b.danger() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("reconn", id_base))
-                                    .xsmall()
-                                    .label(if self.auto_reconnect { "自动重连:开" } else { "自动重连:关" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.auto_reconnect = !this.auto_reconnect;
-                                        cx.notify();
-                                    }));
-                                if self.auto_reconnect { b.primary() } else { b.ghost() }
-                            })
-                            .child({
-                                let b = Button::new(("ts", id_base)).xsmall().label("时间戳").on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_timestamp = !this.show_timestamp;
-                                    cx.notify();
-                                }));
-                                if self.show_timestamp { b.primary() } else { b }
-                            })
-                            .child({
-                                let b = Button::new(("scr", id_base)).xsmall().label("自动滚底").on_click(cx.listener(|this, _, _, cx| {
-                                    this.auto_scroll = !this.auto_scroll;
-                                    cx.notify();
-                                }));
-                                if self.auto_scroll { b.primary() } else { b }
-                            })
-                            .child({
-                                let b = Button::new(("keep", id_base)).xsmall().label("保留输入").on_click(cx.listener(|this, _, _, cx| {
-                                    this.keep_input = !this.keep_input;
-                                    cx.notify();
-                                }));
-                                if self.keep_input { b.primary() } else { b.ghost() }
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                Button::new(("send-file", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("发文件")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let backend = this.backend.clone();
-                                        cx.spawn(async move |view, cx| {
-                                            let picked = cx
-                                                .background_executor()
-                                                .spawn(async move {
-                                                    let p = rfd::FileDialog::new()
-                                                        .add_filter("Script / Binary", &["txt", "bin", "hex", "log", "at"])
-                                                        .pick_file()?;
-                                                    let data = std::fs::read(&p).ok()?;
-                                                    Some((p.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string(), data))
-                                                })
-                                                .await;
-                                            if let Some((name, data)) = picked {
-                                                let _ = view.update(cx, |v, cx| {
-                                                    let len = data.len();
-                                                    v.send_raw_bytes(&data, cx);
-                                                    v.push_sys_log(format!("已通过当前通道发送文件 `{}` ({} B)", name, len));
-                                                    backend.notify_success(format!("已发送文件 {} ({} B)", name, len));
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .detach();
-                                    })),
-                            )
-                            .child(
-                                Button::new(("copy", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Copy)
-                                    .label("复制全部")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let joined: String = this
-                                            .logs
-                                            .lock()
-                                            .unwrap()
-                                            .iter()
-                                            .map(|e| format!("[{}] {}", e.direction, strip_ansi(e.text.trim_end())))
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                        cx.write_to_clipboard(ClipboardItem::new_string(joined));
-                                        this.backend.notify_success("已复制当前会话全部日志到剪贴板 (点击单行可复制单条)");
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(("export-txt", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("TXT")
-                                    .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("txt", cx))),
-                            )
-                            .child(
-                                Button::new(("export-csv", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("CSV")
-                                    .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("csv", cx))),
-                            )
-                            .child(
-                                Button::new(("export-bin", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("BIN")
-                                    .on_click(cx.listener(|this, _, _, cx| this.export_logs_with_format("bin", cx))),
-                            )
-                            .child(
-                                Button::new(("demo", id_base))
-                                    .xsmall()
-                                    .label("仿真日志")
-                                    .on_click(cx.listener(|this, _, _, cx| this.inject_demo_rx(cx))),
-                            )
-                            .child(
-                                Button::new(("clr", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(tr(self.locale, "clear"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.logs.lock().unwrap().clear();
-                                        this.rx_bytes.store(0, Ordering::Relaxed);
-                                        this.tx_bytes = 0;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
+            .child(self.render_top_conn_toolbar(cx))
+            .child(self.render_filter_display_toolbar(cx))
             // Main body: Virtual-Scrolled Terminal Viewport + Right Drawer
             .child(
                 h_flex()
@@ -3013,10 +3572,13 @@ impl Render for SerialSessionPane {
                             } else {
                                 self.render_log_view(cx)
                             })
+                            .when(self.show_mini_wave, |this| {
+                                this.child(self.render_mini_waveform_dock(cx))
+                            })
                             // Bottom Quick Capsules + Command Input + Counters
                             .child(self.render_bottom_send_bar(cx)),
                     )
-                    // Collapsible Drawer Edge Handle (◀ expand / ▶ collapse)
+                    // Resizable + Collapsible Drawer Edge Handle (drag to resize, click to collapse/expand)
                     .child(
                         div()
                             .id(("drw-collapse-handle", id_base))
@@ -3030,8 +3592,26 @@ impl Render for SerialSessionPane {
                             .border_color(border)
                             .bg(card_bg)
                             .hover(move |s| s.bg(primary.opacity(0.18)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_drawer_collapse(cx);
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, _cx| {
+                                if this.drawer != RightDrawer::None {
+                                    this.drawer_resizing = true;
+                                    this.drawer_resize_start_x = f32::from(ev.position.x);
+                                    this.drawer_resize_start_w = this.drawer_width_px;
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                if this.drawer_resizing {
+                                    let dx = this.drawer_resize_start_x - f32::from(ev.position.x);
+                                    this.drawer_width_px = (this.drawer_resize_start_w + dx).clamp(220.0, 460.0);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                                let moved = (this.drawer_resize_start_x - f32::from(ev.position.x)).abs();
+                                this.drawer_resizing = false;
+                                if moved < 4.0 {
+                                    this.toggle_drawer_collapse(cx);
+                                }
                             }))
                             .child(
                                 div()
@@ -3041,7 +3621,16 @@ impl Render for SerialSessionPane {
                                     .child(if self.drawer == RightDrawer::None { "◀" } else { "▶" }),
                             ),
                     )
-                    .child(self.render_drawer(cx)),
+                    .when(self.drawer != RightDrawer::None, |this| {
+                        this.child(
+                            div()
+                                .w(px(self.drawer_width_px))
+                                .flex_shrink_0()
+                                .h_full()
+                                .overflow_hidden()
+                                .child(self.render_drawer(cx)),
+                        )
+                    }),
             )
     }
 }
@@ -3243,6 +3832,35 @@ impl SerialTerminalView {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id).or_else(|| self.tabs.first()) {
             tab.pane.update(cx, |p, cx| p.send_payload(text, cx));
         }
+    }
+
+    pub fn focus_active_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id).or_else(|| self.tabs.first()) {
+            tab.pane.update(cx, |p, cx| p.focus_filter_input(window, cx));
+        }
+    }
+}
+
+#[cfg(test)]
+mod serial_ux_tests {
+    use super::*;
+    use hil_desktop_core::config::default_highlight_rules;
+
+    #[test]
+    fn regex_and_plain_log_filters_match_accurately() {
+        let re = Regex::new("(?i)err|fault").unwrap();
+        assert!(match_log_filter("HardFault at 0x08001234", "err|fault", true, Some(&re)));
+        assert!(!match_log_filter("BOOT OK", "err|fault", true, Some(&re)));
+        assert!(match_log_filter("BLE Ready", "ready", false, None));
+    }
+
+    #[test]
+    fn keyword_highlight_rules_tint_error_warn_ok_lines() {
+        let rules = default_highlight_rules();
+        assert!(match_highlight_color("[SYS] HardFault detected", &rules).is_some());
+        assert!(match_highlight_color("WARN: voltage low", &rules).is_some());
+        assert!(match_highlight_color("BOOT READY", &rules).is_some());
+        assert!(match_highlight_color("plain telemetry 123", &rules).is_none());
     }
 }
 

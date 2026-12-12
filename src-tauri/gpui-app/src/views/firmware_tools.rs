@@ -1,5 +1,5 @@
 use crate::i18n::loc_text;
-use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Entity, Hsla, Subscription, Window};
+use gpui::{div, prelude::*, px, relative, rgb, ClipboardItem, Context, Entity, Hsla, Subscription, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -8,7 +8,7 @@ use gpui_component::{
     tag::Tag,
     v_flex, ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
-use hil_desktop_core::DesktopBackend;
+use hil_desktop_core::{AppConfig, DesktopBackend};
 use serde_json::json;
 
 // 1. BLE RF / HCI Console (Serial Binding + TX Power/Length/Payload + Real HCI H4 + PCAP Export)
@@ -355,6 +355,9 @@ pub struct PyocdFlasherView {
     pack_path: Option<String>,
     target_idx: usize,
     swd_clock_idx: usize,
+    verify_after_flash: bool,
+    flash_progress: Option<(f32, String)>,
+    recent_files: Vec<String>,
     target_select: Entity<SelectState<Vec<String>>>,
     clock_select: Entity<SelectState<Vec<String>>>,
     logs: Vec<String>,
@@ -363,8 +366,17 @@ pub struct PyocdFlasherView {
 
 impl PyocdFlasherView {
     pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cfg = AppConfig::load();
+        let recent_files = cfg.recent_firmware_files.clone();
+        let default_fw = recent_files.first().cloned().unwrap_or_default();
         let firmware_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("点击「选择固件」或粘贴固件路径 (.bin / .hex / .elf / .axf)...")
+            let inp = InputState::new(window, cx)
+                .placeholder("点击「选择固件」、拖入窗口或粘贴路径 (.bin / .hex / .elf / .axf)...");
+            if default_fw.is_empty() {
+                inp
+            } else {
+                inp.default_value(default_fw)
+            }
         });
         let target_items: Vec<String> = TARGET_MCUS.iter().map(|s| (*s).to_string()).collect();
         let target_select = cx.new(|cx| SelectState::new(target_items, Some(IndexPath::default().row(0)), window, cx));
@@ -396,10 +408,41 @@ impl PyocdFlasherView {
             pack_path: None,
             target_idx: 0,
             swd_clock_idx: 2,
+            verify_after_flash: true,
+            flash_progress: None,
+            recent_files,
             target_select,
             clock_select,
-            logs: vec!["[SWD] 支持 CMSIS-DAP / DAPLink / SEGGER J-Link，固件格式 .bin / .hex / .elf / .axf".into()],
+            logs: vec!["[SWD] 支持 CMSIS-DAP / DAPLink / SEGGER J-Link，支持烧录、擦除、校验、读出与文件拖放".into()],
             _subscriptions: vec![t_sub, c_sub],
+        }
+    }
+
+    pub fn load_firmware_path(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if path.trim().is_empty() {
+            return;
+        }
+        self.firmware_input.update(cx, |st, cx| st.set_value(path.clone(), window, cx));
+        self.record_recent_file(&path);
+        self.logs.push(format!("[FILE] 已载入固件: {}", path));
+        self.backend.notify_info(format!("已载入固件: {}", path));
+        cx.notify();
+    }
+
+    fn record_recent_file(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_files.retain(|p| p != trimmed);
+        self.recent_files.insert(0, trimmed.to_string());
+        if self.recent_files.len() > 8 {
+            self.recent_files.truncate(8);
+        }
+        if !cfg!(test) {
+            let mut cfg = AppConfig::load();
+            cfg.push_recent_firmware(trimmed);
+            let _ = cfg.save();
         }
     }
 }
@@ -521,6 +564,77 @@ impl Render for PyocdFlasherView {
                         let res = this.backend.daemon.call_tool("reset_target", json!({"halt": true}));
                         this.logs.push(format!("[RESET+HALT] {:?}", res));
                         cx.notify();
+                    })))
+                    .child(Button::new("swd-erase").small().danger().label("全片擦除").on_click(cx.listener(|this, _, _, cx| {
+                        let backend = this.backend.clone();
+                        let target = TARGET_MCUS[this.target_idx % TARGET_MCUS.len()].to_string();
+                        this.flash_progress = Some((0.35, format!("正在擦除目标 {} Flash...", target)));
+                        this.logs.push(format!("[ERASE] 请求全片擦除 (Target: {}) ...", target));
+                        cx.notify();
+                        cx.spawn(async move |view, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    backend.daemon.call_tool("erase_flash", json!({"target": target, "chip": true}))
+                                })
+                                .await;
+                            let _ = view.update(cx, |v, cx| {
+                                match res {
+                                    Ok(val) => {
+                                        v.flash_progress = Some((1.0, "全片擦除完成 (100%)".into()));
+                                        v.logs.push(format!("[ERASE OK] {}", val));
+                                        v.backend.notify_success("目标芯片 Flash 擦除完成");
+                                    }
+                                    Err(e) => {
+                                        v.flash_progress = None;
+                                        v.logs.push(format!("[ERASE ERR] {}", e));
+                                        v.backend.notify_error(format!("擦除失败: {}", e));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })))
+                    .child(Button::new("swd-readout").small().label("读出 Flash (.bin)").on_click(cx.listener(|this, _, _, cx| {
+                        let backend = this.backend.clone();
+                        this.flash_progress = Some((0.25, "正在通过 SWD 读出 4KB Flash 头部镜像...".into()));
+                        this.logs.push("[READOUT] 开始从 0x02000000 读出 4096 B Flash ...".into());
+                        cx.notify();
+                        cx.spawn(async move |view, cx| {
+                            let res: Result<String, String> = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let mem = backend.debug_probe.read_memory(0x0200_0000, 4096, 6000)?;
+                                    let save_p = rfd::FileDialog::new()
+                                        .add_filter("Flash Binary", &["bin"])
+                                        .set_file_name("flash_readout_0x02000000.bin")
+                                        .save_file();
+                                    if let Some(p) = save_p {
+                                        std::fs::write(&p, &mem.bytes).map_err(|e| e.to_string())?;
+                                        Ok(format!("已读出 {} B ({}) → {}", mem.bytes.len(), mem.backend_used, p.display()))
+                                    } else {
+                                        Ok(format!("已读出 {} B ({})，用户取消保存", mem.bytes.len(), mem.backend_used))
+                                    }
+                                })
+                                .await;
+                            let _ = view.update(cx, |v, cx| {
+                                match res {
+                                    Ok(msg) => {
+                                        v.flash_progress = Some((1.0, "Flash 读出完成".into()));
+                                        v.logs.push(format!("[READOUT OK] {}", msg));
+                                        v.backend.notify_success(msg);
+                                    }
+                                    Err(e) => {
+                                        v.flash_progress = None;
+                                        v.logs.push(format!("[READOUT ERR] {}", e));
+                                        v.backend.notify_error(format!("读出失败: {}", e));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }))),
             )
             .child(
@@ -565,6 +679,7 @@ impl Render for PyocdFlasherView {
                                                 let p_str = p.display().to_string();
                                                 let _ = view.update_in(cx, |v, window, cx| {
                                                     input.update(cx, |st, cx| st.set_value(p_str.clone(), window, cx));
+                                                    v.record_recent_file(&p_str);
                                                     v.logs.push(format!("[FILE] 已选择固件: {}", p_str));
                                                     backend.notify_info(format!("已选择固件: {}", p.file_name().and_then(|s| s.to_str()).unwrap_or("firmware")));
                                                     cx.notify();
@@ -574,6 +689,16 @@ impl Render for PyocdFlasherView {
                                         .detach();
                                     })),
                             )
+                            .child({
+                                let b = Button::new("swd-verify-tog")
+                                    .small()
+                                    .label(if self.verify_after_flash { "烧录后校验:开" } else { "烧录后校验:关" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.verify_after_flash = !this.verify_after_flash;
+                                        cx.notify();
+                                    }));
+                                if self.verify_after_flash { b.primary() } else { b.ghost() }
+                            })
                             .child(
                                 Button::new("swd-flash")
                                     .small()
@@ -587,23 +712,42 @@ impl Render for PyocdFlasherView {
                                             cx.notify();
                                             return;
                                         }
+                                        this.record_recent_file(&path);
+                                        let verify = this.verify_after_flash;
                                         let backend = this.backend.clone();
-                                        this.logs.push(format!("[FLASH] 正在通过 PyOCD 兼容模式烧录: {} ...", path));
+                                        this.flash_progress = Some((0.25, "阶段 1/2: 正在连接 SWD 探针并下载固件...".into()));
+                                        this.logs.push(format!("[FLASH] 正在通过 PyOCD 兼容模式烧录: {} (Verify={}) ...", path, verify));
                                         cx.notify();
                                         cx.spawn(async move |view, cx| {
                                             let path_c = path.clone();
                                             let backend_c = backend.clone();
-                                            let res = cx
+                                            let res: Result<String, String> = cx
                                                 .background_executor()
-                                                .spawn(async move { backend_c.debug_probe.flash_firmware(&path_c) })
+                                                .spawn(async move {
+                                                    let out = backend_c.debug_probe.flash_firmware(&path_c)?;
+                                                    if verify && path_c.to_lowercase().ends_with(".bin") {
+                                                        if let Ok(local_bytes) = std::fs::read(&path_c) {
+                                                            let check_len = local_bytes.len().min(256);
+                                                            if check_len > 0 {
+                                                                if let Ok(readback) = backend_c.debug_probe.read_memory(0x0200_0000, check_len, 3000) {
+                                                                    let ok = readback.bytes.iter().zip(local_bytes.iter()).all(|(a, b)| a == b);
+                                                                    return Ok(format!("{} | Verify(首{}B): {}", out, check_len, if ok { "PASS" } else { "MISMATCH" }));
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Ok(out.to_string())
+                                                })
                                                 .await;
                                             let _ = view.update(cx, |v, cx| {
                                                 match res {
                                                     Ok(val) => {
+                                                        v.flash_progress = Some((1.0, "烧录完成 (100%)".into()));
                                                         v.logs.push(format!("[FLASH OK] {}", val));
                                                         backend.notify_success("固件烧录完成！");
                                                     }
                                                     Err(e) => {
+                                                        v.flash_progress = None;
                                                         v.logs.push(format!("[FLASH ERR] {}", e));
                                                         backend.notify_error(format!("烧录失败: {}", e));
                                                     }
@@ -621,10 +765,60 @@ impl Render for PyocdFlasherView {
                                     .label("清空日志")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.logs.clear();
+                                        this.flash_progress = None;
                                         cx.notify();
                                     })),
                             ),
-                    ),
+                    )
+                    .when_some(self.flash_progress.clone(), |this, (pct, stage)| {
+                        let emerald: Hsla = rgb(0x10b981).into();
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .text_size(px(11.))
+                                        .child(div().text_color(emerald).font_semibold().child(stage))
+                                        .child(div().text_color(theme.muted_foreground).child(format!("{:.0}%", pct * 100.0))),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .bg(theme.background)
+                                        .overflow_hidden()
+                                        .child(div().h_full().w(relative(pct.clamp(0.05, 1.0))).bg(emerald).rounded_full()),
+                                ),
+                        )
+                    })
+                    .when(!self.recent_files.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .flex_wrap()
+                                .items_center()
+                                .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child("最近固件:"))
+                                .children(self.recent_files.iter().take(5).enumerate().map(|(idx, f)| {
+                                    let short = std::path::Path::new(f)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(f)
+                                        .to_string();
+                                    let full = f.clone();
+                                    Button::new(("swd-recent", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(short)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.load_firmware_path(full.clone(), window, cx);
+                                        }))
+                                })),
+                        )
+                    }),
             )
             .child(
                 div()

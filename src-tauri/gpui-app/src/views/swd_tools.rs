@@ -10,7 +10,12 @@ use gpui_component::{
     tag::Tag,
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
-use hil_desktop_core::DesktopBackend;
+use hil_desktop_core::{
+    checksum::parse_hex_bytes,
+    event_bus::{WaveformPoint, WaveformPointsEvent},
+    parse_elf_global_symbols, search_bytes_in_memory, AppConfig, BackendEvent, DesktopBackend,
+    ElfSymbolInfo, PersistedWatchVar, WatchVarType,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -914,6 +919,15 @@ impl Render for HardFaultInspectorView {
 // ============================================================================
 const STREAM_INTERVALS_MS: [u64; 4] = [20, 50, 100, 250];
 
+#[derive(Debug, Clone)]
+pub struct LiveWatchEntry {
+    pub name: String,
+    pub address: u32,
+    pub var_type: WatchVarType,
+    pub enabled: bool,
+    pub last_value: Option<f64>,
+}
+
 pub struct MemoryInspectorView {
     backend: DesktopBackend,
     base_addr: u32,
@@ -922,6 +936,18 @@ pub struct MemoryInspectorView {
     changed_mask: Vec<bool>,
     addr_input: Entity<InputState>,
     write_val_input: Entity<InputState>,
+    mem_search_input: Entity<InputState>,
+    mem_search_hex: bool,
+    search_hits: Vec<usize>,
+    show_live_watch: bool,
+    elf_symbols: Vec<ElfSymbolInfo>,
+    elf_sym_filter: Entity<InputState>,
+    watch_name_input: Entity<InputState>,
+    watch_addr_input: Entity<InputState>,
+    watch_type_idx: usize,
+    watch_entries: Vec<LiveWatchEntry>,
+    watch_streaming: bool,
+    watch_sim_tick: u64,
     is_streaming: bool,
     interval_idx: usize,
     last_elapsed_ms: Option<f32>,
@@ -931,9 +957,45 @@ pub struct MemoryInspectorView {
 
 impl MemoryInspectorView {
     pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cfg = AppConfig::load();
         let sample_bytes: Vec<u8> = (0u8..192).collect();
         let addr_input = cx.new(|cx| InputState::new(window, cx).placeholder("基址如 0x20000000"));
         let write_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("写入值如 0x12345678"));
+        let mem_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字节 (HEX 如 0A 0B 或 ASCII)..."));
+        let elf_sym_filter = cx.new(|cx| InputState::new(window, cx).placeholder("筛选 ELF 全局变量符号..."));
+        let watch_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("变量名 (如 g_rpm)"));
+        let watch_addr_input = cx.new(|cx| InputState::new(window, cx).placeholder("地址 (如 0x20000100)"));
+
+        let watch_entries: Vec<LiveWatchEntry> = if cfg.live_watch_vars.is_empty() {
+            vec![
+                LiveWatchEntry {
+                    name: "g_motor_rpm".into(),
+                    address: 0x2000_0100,
+                    var_type: WatchVarType::F32Le,
+                    enabled: true,
+                    last_value: None,
+                },
+                LiveWatchEntry {
+                    name: "g_vbat_mv".into(),
+                    address: 0x2000_0104,
+                    var_type: WatchVarType::U16Le,
+                    enabled: true,
+                    last_value: None,
+                },
+            ]
+        } else {
+            cfg.live_watch_vars
+                .iter()
+                .map(|v| LiveWatchEntry {
+                    name: v.name.clone(),
+                    address: v.address as u32,
+                    var_type: WatchVarType::from_key(&v.var_type),
+                    enabled: v.enabled,
+                    last_value: None,
+                })
+                .collect()
+        };
+
         let sub = cx.subscribe_in(&addr_input, window, |this, input, ev: &InputEvent, _window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 let raw = input.read(cx).value().to_string();
@@ -945,6 +1007,11 @@ impl MemoryInspectorView {
                 }
             }
         });
+        let search_sub = cx.subscribe_in(&mem_search_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Change) {
+                this.run_memory_search(cx);
+            }
+        });
         Self {
             backend,
             base_addr: 0x2000_0000,
@@ -953,12 +1020,435 @@ impl MemoryInspectorView {
             changed_mask: vec![false; 192],
             addr_input,
             write_val_input,
+            mem_search_input,
+            mem_search_hex: true,
+            search_hits: Vec::new(),
+            show_live_watch: false,
+            elf_symbols: Vec::new(),
+            elf_sym_filter,
+            watch_name_input,
+            watch_addr_input,
+            watch_type_idx: 4, // u32
+            watch_entries,
+            watch_streaming: false,
+            watch_sim_tick: 0,
             is_streaming: false,
             interval_idx: 1, // 50ms (20Hz)
             last_elapsed_ms: None,
             last_backend: "demo",
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, search_sub],
         }
+    }
+
+    pub fn load_elf_file_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match parse_elf_global_symbols(path) {
+            Ok(syms) => {
+                let count = syms.len();
+                self.elf_symbols = syms;
+                self.show_live_watch = true;
+                self.backend.notify_success(format!("已解析 {} 个 ELF 全局 RAM 变量符号", count));
+            }
+            Err(e) => {
+                self.backend.notify_error(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn persist_watch_vars(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let mut cfg = AppConfig::load();
+        cfg.live_watch_vars = self
+            .watch_entries
+            .iter()
+            .map(|w| PersistedWatchVar {
+                name: w.name.clone(),
+                address: w.address as u64,
+                var_type: w.var_type.config_key().into(),
+                channel_name: w.name.clone(),
+                enabled: w.enabled,
+            })
+            .collect();
+        let _ = cfg.save();
+    }
+
+    fn run_memory_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.mem_search_input.read(cx).value().trim().to_string();
+        if q.is_empty() {
+            self.search_hits.clear();
+            cx.notify();
+            return;
+        }
+        let pat = if self.mem_search_hex {
+            parse_hex_bytes(&q).unwrap_or_default()
+        } else {
+            q.into_bytes()
+        };
+        self.search_hits = search_bytes_in_memory(&self.sample_bytes, &pat);
+        cx.notify();
+    }
+
+    fn toggle_watch_stream(&mut self, cx: &mut Context<Self>) {
+        self.watch_streaming = !self.watch_streaming;
+        if !self.watch_streaming {
+            self.backend.debug_probe.release_native_probe();
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (active, targets, interval_ms, backend) = match this.update(cx, |v, _| {
+                    let targets: Vec<(usize, String, u32, WatchVarType)> = v
+                        .watch_entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, w)| w.enabled)
+                        .map(|(i, w)| (i, w.name.clone(), w.address, w.var_type))
+                        .collect();
+                    (
+                        v.watch_streaming,
+                        targets,
+                        STREAM_INTERVALS_MS[v.interval_idx],
+                        v.backend.clone(),
+                    )
+                }) {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
+                if !active || targets.is_empty() {
+                    break;
+                }
+                let results = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut decoded = Vec::new();
+                        let mut first_err: Option<String> = None;
+                        for (idx, name, addr, ty) in targets {
+                            match backend.debug_probe.read_memory(addr, ty.byte_len(), 2000) {
+                                Ok(r) => {
+                                    if let Some(val) = ty.decode(&r.bytes) {
+                                        decoded.push((idx, name, val));
+                                    }
+                                }
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        (decoded, first_err)
+                    })
+                    .await;
+                let keep = this
+                    .update(cx, |view, cx| {
+                        if !view.watch_streaming {
+                            return false;
+                        }
+                        let (decoded, err) = results;
+                        if decoded.is_empty() {
+                            if let Some(e) = err {
+                                view.watch_streaming = false;
+                                view.backend.notify_warn(format!("SWD Live Watch 已停止: {}", e));
+                                cx.notify();
+                                return false;
+                            }
+                        } else {
+                            let mut pts = Vec::with_capacity(decoded.len());
+                            for (idx, name, val) in decoded {
+                                if let Some(entry) = view.watch_entries.get_mut(idx) {
+                                    entry.last_value = Some(val);
+                                }
+                                pts.push(WaveformPoint {
+                                    channel: format!("SWD:{}", name),
+                                    value: val,
+                                    timestamp_ms: 0,
+                                });
+                            }
+                            view.backend.events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                                port: "swd-live-watch".into(),
+                                points: pts,
+                            }));
+                        }
+                        cx.notify();
+                        view.watch_streaming
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn push_demo_live_watch_to_waveform(&mut self, cx: &mut Context<Self>) {
+        self.emit_demo_watch_sample(cx);
+    }
+
+    fn emit_demo_watch_sample(&mut self, cx: &mut Context<Self>) {
+        self.watch_sim_tick += 1;
+        let t = self.watch_sim_tick as f64 * 0.25;
+        let mut pts = Vec::new();
+        for (i, w) in self.watch_entries.iter_mut().enumerate() {
+            if !w.enabled {
+                continue;
+            }
+            let val = match i % 3 {
+                0 => 1500.0 + (t * 1.4).sin() * 250.0,
+                1 => 3300.0 + (t * 0.8).cos() * 45.0,
+                _ => 25.0 + (t * 0.5).sin() * 4.5,
+            };
+            w.last_value = Some(val);
+            pts.push(WaveformPoint {
+                channel: format!("SWD:{}", w.name),
+                value: val,
+                timestamp_ms: self.watch_sim_tick * 50,
+            });
+        }
+        if !pts.is_empty() {
+            self.backend.events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                port: "swd-live-watch".into(),
+                points: pts,
+            }));
+            self.backend.notify_info("已向「实时波形」推送 1 帧 SWD Live Watch 变量采样");
+        }
+        cx.notify();
+    }
+
+    #[inline(never)]
+    fn render_live_watch_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let cyan: Hsla = rgb(0x06b6d4).into();
+        let emerald: Hsla = rgb(0x10b981).into();
+        let mono = theme.mono_font_family.clone();
+        let sym_q = self.elf_sym_filter.read(cx).value().to_lowercase();
+        let cur_ty = WatchVarType::ALL[self.watch_type_idx % WatchVarType::ALL.len()];
+
+        v_flex()
+            .w(px(340.))
+            .flex_shrink_0()
+            .h_full()
+            .p_3()
+            .gap_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(cyan.opacity(0.45))
+            .bg(theme.secondary)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().font_bold().text_color(cyan).child("SWD Live Watch → 实时波形"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("lw-load-elf")
+                                    .xsmall()
+                                    .label("载入 ELF")
+                                    .on_click(cx.listener(|_this, _, _, cx| {
+                                        cx.spawn(async move |view, cx| {
+                                            let picked = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    rfd::FileDialog::new()
+                                                        .add_filter("ELF / AXF", &["elf", "axf", "out"])
+                                                        .pick_file()
+                                                })
+                                                .await;
+                                            if let Some(p) = picked {
+                                                let _ = view.update(cx, |v, cx| v.load_elf_file_path(&p, cx));
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child({
+                                let b = Button::new("lw-stream")
+                                    .xsmall()
+                                    .label(if self.watch_streaming { "停止推送" } else { "高频推波形" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_watch_stream(cx)));
+                                if self.watch_streaming { b.danger() } else { b.primary() }
+                            }),
+                    ),
+            )
+            // Manual add variable row
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&self.watch_name_input).xsmall()))
+                    .child(div().w(px(95.)).child(Input::new(&self.watch_addr_input).xsmall()))
+                    .child(
+                        Button::new("lw-ty")
+                            .xsmall()
+                            .label(cur_ty.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.watch_type_idx = (this.watch_type_idx + 1) % WatchVarType::ALL.len();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("lw-add")
+                            .xsmall()
+                            .primary()
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let name = this.watch_name_input.read(cx).value().trim().to_string();
+                                let raw_addr = this.watch_addr_input.read(cx).value().trim().to_string();
+                                let clean = raw_addr.trim_start_matches("0x").trim_start_matches("0X");
+                                if let (false, Ok(addr)) = (name.is_empty(), u32::from_str_radix(clean, 16)) {
+                                    let ty = WatchVarType::ALL[this.watch_type_idx % WatchVarType::ALL.len()];
+                                    this.watch_entries.push(LiveWatchEntry {
+                                        name,
+                                        address: addr,
+                                        var_type: ty,
+                                        enabled: true,
+                                        last_value: None,
+                                    });
+                                    this.persist_watch_vars();
+                                    cx.notify();
+                                } else {
+                                    this.backend.notify_warn("请输入变量名与十六进制地址 (如 0x20000100)");
+                                }
+                            })),
+                    ),
+            )
+            // Active Watch list
+            .child(
+                div()
+                    .id("lw-vars-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .children(self.watch_entries.iter().enumerate().map(|(idx, w)| {
+                                h_flex()
+                                    .p_1p5()
+                                    .gap_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if w.enabled { emerald.opacity(0.45) } else { theme.border })
+                                    .bg(theme.background)
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(div().truncate().text_xs().font_semibold().child(w.name.clone()))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(10.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("0x{:08X} · {}", w.address, w.var_type.label())),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .font_bold()
+                                            .text_color(emerald)
+                                            .child(
+                                                w.last_value
+                                                    .map(|v| format!("{:.2}", v))
+                                                    .unwrap_or_else(|| "--".into()),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(("lw-del", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.watch_entries.len() {
+                                                    this.watch_entries.remove(idx);
+                                                    this.persist_watch_vars();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            })),
+                    ),
+            )
+            .child(
+                Button::new("lw-demo-push")
+                    .xsmall()
+                    .ghost()
+                    .label("推送 1 帧仿真变量到「实时波形」")
+                    .on_click(cx.listener(|this, _, _, cx| this.emit_demo_watch_sample(cx))),
+            )
+            // ELF Symbol picker (when ELF loaded)
+            .when(!self.elf_symbols.is_empty(), |this| {
+                this.child(div().border_t_1().border_color(theme.border).pt_1().child(Input::new(&self.elf_sym_filter).xsmall()))
+                    .child(
+                        div()
+                            .id("lw-elf-syms")
+                            .h(px(130.))
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .children(
+                                        self.elf_symbols
+                                            .iter()
+                                            .filter(|s| sym_q.is_empty() || s.name.to_lowercase().contains(&sym_q))
+                                            .take(40)
+                                            .enumerate()
+                                            .map(|(i, sym)| {
+                                                let s_clone = sym.clone();
+                                                h_flex()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .hover(|s| s.bg(theme.background))
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(mono.clone())
+                                                            .text_size(px(10.5))
+                                                            .child(format!("{} (0x{:08X})", sym.name, sym.address)),
+                                                    )
+                                                    .child(
+                                                        Button::new(("lw-sym-add", i))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("+Watch")
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.watch_entries.push(LiveWatchEntry {
+                                                                    name: s_clone.name.clone(),
+                                                                    address: s_clone.address as u32,
+                                                                    var_type: WatchVarType::from_size_hint(s_clone.size),
+                                                                    enabled: true,
+                                                                    last_value: None,
+                                                                });
+                                                                this.persist_watch_vars();
+                                                                this.backend.notify_success(format!("已加入 Live Watch: {}", s_clone.name));
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                            }),
+                                    ),
+                            ),
+                    )
+            })
     }
 
     fn recompute_diff(&mut self, new_bytes: &[u8]) {
@@ -1248,74 +1738,114 @@ impl Render for MemoryInspectorView {
                         })
                         .detach();
                     })))
-                    .child(Button::new("mem-copy").xsmall().ghost().icon(IconName::Copy).label("复制").on_click(cx.listener(|this, _, _, cx| {
-                        let dump: String = this.sample_bytes.chunks(16).enumerate().map(|(i, chunk)| {
-                            let addr = this.base_addr.wrapping_add((i as u32) * 16);
-                            let hex: String = chunk.iter().map(|b| format!("{:02X} ", b)).collect();
-                            format!("0x{:08X}: {}", addr, hex.trim_end())
-                        }).collect::<Vec<_>>().join("\n");
-                        cx.write_to_clipboard(ClipboardItem::new_string(dump));
-                        this.backend.notify_success("已复制 Hex Dump 到剪贴板");
-                    }))),
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+                    .child(div().w(px(165.)).child(Input::new(&self.mem_search_input).xsmall()))
+                    .child({
+                        let b = Button::new("mem-search-mode")
+                            .xsmall()
+                            .label(if self.mem_search_hex { "HEX搜" } else { "ASCII搜" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mem_search_hex = !this.mem_search_hex;
+                                this.run_memory_search(cx);
+                            }));
+                        if !self.search_hits.is_empty() { b.primary() } else { b.ghost() }
+                    })
+                    .when(!self.search_hits.is_empty(), |this| {
+                        this.child(Tag::info().xsmall().child(format!("命中 {} 处", self.search_hits.len())))
+                    })
+                    .child({
+                        let b = Button::new("mem-live-watch-tog")
+                            .xsmall()
+                            .label(if self.show_live_watch { "收起 Live Watch" } else { "ELF Live Watch → 波形" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_live_watch = !this.show_live_watch;
+                                cx.notify();
+                            }));
+                        if self.show_live_watch { b.primary() } else { b }
+                    }),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
-                    .p_3()
-                    .gap_1()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary)
-                    .font_family(mono.clone())
+                    .w_full()
+                    .gap_3()
                     .overflow_hidden()
                     .child(
-                        h_flex()
-                            .pb_1()
-                            .mb_1()
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .text_size(px(11.))
-                            .font_bold()
-                            .text_color(theme.muted_foreground)
-                            .child(div().w(px(110.)).child("Address"))
-                            .child(div().flex_1().child("00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"))
-                            .child(div().w(px(160.)).child("ASCII")),
-                    )
-                    .child(
-                        div()
-                            .id("mem-hex-scroll")
+                        v_flex()
                             .flex_1()
-                            .overflow_y_scroll()
+                            .min_w_0()
+                            .h_full()
+                            .p_3()
+                            .gap_1()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.secondary)
+                            .font_family(mono.clone())
+                            .overflow_hidden()
                             .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .children(self.sample_bytes.chunks(16).enumerate().map(|(i, chunk)| {
-                                        let addr = self.base_addr.wrapping_add((i as u32) * 16);
-                                        let row_changed = (0..chunk.len())
-                                            .any(|j| self.changed_mask.get(i * 16 + j).copied().unwrap_or(false));
-                                        let hex: String = chunk
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(j, b)| if j == 7 { format!("{:02X}  ", b) } else { format!("{:02X} ", b) })
-                                            .collect();
-                                        let ascii: String = chunk
-                                            .iter()
-                                            .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
-                                            .collect();
-                                        h_flex()
-                                            .px_1()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(if row_changed { amber.opacity(0.12) } else { theme.transparent })
-                                            .hover(|s| s.bg(theme.background))
-                                            .text_xs()
-                                            .child(div().w(px(110.)).font_semibold().text_color(emerald).child(format!("0x{:08X}", addr)))
-                                            .child(div().flex_1().text_color(if row_changed { amber } else { theme.foreground }).child(hex))
-                                            .child(div().w(px(160.)).text_color(cyan).child(ascii))
-                                    })),
+                                h_flex()
+                                    .pb_1()
+                                    .mb_1()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(11.))
+                                    .font_bold()
+                                    .text_color(theme.muted_foreground)
+                                    .child(div().w(px(110.)).child("Address"))
+                                    .child(div().flex_1().child("00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F"))
+                                    .child(div().w(px(160.)).child("ASCII")),
+                            )
+                            .child(
+                                div()
+                                    .id("mem-hex-scroll")
+                                    .flex_1()
+                                    .overflow_y_scroll()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .children(self.sample_bytes.chunks(16).enumerate().map(|(i, chunk)| {
+                                                let addr = self.base_addr.wrapping_add((i as u32) * 16);
+                                                let row_start = i * 16;
+                                                let row_end = row_start + chunk.len();
+                                                let row_changed = (0..chunk.len())
+                                                    .any(|j| self.changed_mask.get(row_start + j).copied().unwrap_or(false));
+                                                let row_hit = self
+                                                    .search_hits
+                                                    .iter()
+                                                    .any(|&off| off >= row_start && off < row_end);
+                                                let hex: String = chunk
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(j, b)| if j == 7 { format!("{:02X}  ", b) } else { format!("{:02X} ", b) })
+                                                    .collect();
+                                                let ascii: String = chunk
+                                                    .iter()
+                                                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                                                    .collect();
+                                                h_flex()
+                                                    .px_1()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(if row_hit {
+                                                        cyan.opacity(0.18)
+                                                    } else if row_changed {
+                                                        amber.opacity(0.12)
+                                                    } else {
+                                                        theme.transparent
+                                                    })
+                                                    .hover(|s| s.bg(theme.background))
+                                                    .text_xs()
+                                                    .child(div().w(px(110.)).font_semibold().text_color(emerald).child(format!("0x{:08X}", addr)))
+                                                    .child(div().flex_1().text_color(if row_hit { cyan } else if row_changed { amber } else { theme.foreground }).child(hex))
+                                                    .child(div().w(px(160.)).text_color(cyan).child(ascii))
+                                            })),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when(self.show_live_watch, |this| {
+                        this.child(self.render_live_watch_panel(cx))
+                    }),
             )
     }
 }

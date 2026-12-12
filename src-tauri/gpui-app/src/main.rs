@@ -6,7 +6,7 @@ use gpui::{
     TitlebarOptions, WindowBounds, WindowOptions,
 };
 use gpui_component::Root;
-use hil_desktop_core::DesktopBackend;
+use hil_desktop_core::{AppConfig, DesktopBackend};
 use std::borrow::Cow;
 
 static BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
@@ -35,7 +35,10 @@ fn main() {
         .run(move |cx| {
             gpui_component::init(cx);
 
-            let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+            let cfg = AppConfig::load();
+            let win_w = cfg.window_width.clamp(960.0, 2560.0);
+            let win_h = cfg.window_height.clamp(640.0, 1600.0);
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
