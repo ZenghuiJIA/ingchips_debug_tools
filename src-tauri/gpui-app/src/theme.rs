@@ -1,4 +1,4 @@
-use gpui::{rgb, App, Hsla, Window};
+use gpui::{px, rgb, App, Hsla, Window};
 use gpui_component::{Theme, ThemeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,34 @@ impl ThemePreset {
         let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::DarkSlate => "DarkSlate",
+            Self::DarkNavy => "DarkNavy",
+            Self::DarkForest => "DarkForest",
+            Self::DarkCrimson => "DarkCrimson",
+            Self::DarkPurple => "DarkPurple",
+            Self::LightWhite => "LightWhite",
+            Self::LightWarm => "LightWarm",
+            Self::LightIce => "LightIce",
+            Self::LightSakura => "LightSakura",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "DarkNavy" => Self::DarkNavy,
+            "DarkForest" => Self::DarkForest,
+            "DarkCrimson" => Self::DarkCrimson,
+            "DarkPurple" => Self::DarkPurple,
+            "LightWhite" => Self::LightWhite,
+            "LightWarm" => Self::LightWarm,
+            "LightIce" => Self::LightIce,
+            "LightSakura" => Self::LightSakura,
+            _ => Self::DarkSlate,
+        }
+    }
 }
 
 pub fn apply_theme_preset(preset: ThemePreset, window: Option<&mut Window>, cx: &mut App) {
@@ -207,4 +235,11 @@ pub fn apply_theme_preset(preset: ThemePreset, window: Option<&mut Window>, cx: 
     theme.colors.group_box_foreground = fg;
     theme.colors.ring = accent;
     theme.colors.input = border;
+}
+
+pub fn apply_font_size(size_px: u8, cx: &mut App) {
+    let clamped = size_px.clamp(11, 18) as f32;
+    let theme = Theme::global_mut(cx);
+    theme.font_size = px(clamped);
+    theme.mono_font_size = px((clamped - 1.0).max(10.0));
 }

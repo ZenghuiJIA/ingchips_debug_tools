@@ -438,12 +438,77 @@ def decode_hfsr(hfsr: int) -> Dict[str, Any]:
     }
 
 
+class _PersistentProbePool:
+    """Keeps an open PyOCD SWD session warm across consecutive memory reads (~2-5ms vs 500ms+)."""
+
+    _lock = threading.Lock()
+    _key: Optional[tuple] = None
+    _session: Any = None
+    _last_used: float = 0.0
+    _idle_ttl_sec: float = 15.0
+
+    @classmethod
+    def release_all(cls) -> None:
+        with cls._lock:
+            if cls._session is not None:
+                try:
+                    cls._session.close()
+                except Exception:
+                    pass
+                cls._session = None
+                cls._key = None
+
+    @classmethod
+    def execute_with_session(
+        cls,
+        probe_id: Optional[str],
+        target_override: Optional[str],
+        frequency: Optional[int],
+        pack_path: Optional[str],
+        fn,
+    ):
+        key = (probe_id, target_override, frequency, pack_path)
+        with cls._lock:
+            now = time.monotonic()
+            if cls._session is not None and (
+                cls._key != key or (now - cls._last_used) > cls._idle_ttl_sec
+            ):
+                try:
+                    cls._session.close()
+                except Exception:
+                    pass
+                cls._session = None
+                cls._key = None
+
+            for attempt in range(2):
+                try:
+                    if cls._session is None:
+                        sess = PyOCDController._create_session_raw(
+                            probe_id, target_override, frequency=frequency, pack=pack_path
+                        )
+                        sess.open()
+                        cls._session = sess
+                        cls._key = key
+                    cls._last_used = time.monotonic()
+                    return fn(cls._session.board.target)
+                except Exception:
+                    if cls._session is not None:
+                        try:
+                            cls._session.close()
+                        except Exception:
+                            pass
+                        cls._session = None
+                        cls._key = None
+                    if attempt == 1:
+                        raise
+
+
 class PyOCDController:
     """Controller for PyOCD hardware operations."""
 
     @classmethod
-    def _create_session(cls, probe_id: Optional[str] = None, target_override: Optional[str] = None,
-                        auto_open: bool = True, pack: Optional[str] = None, frequency: Optional[int] = None):
+    def _create_session_raw(cls, probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                            auto_open: bool = False, pack: Optional[str] = None, frequency: Optional[int] = None):
         if not ensure_pyocd():
             raise RuntimeError("PyOCD is not available.")
         discover_and_load_packs()
@@ -469,6 +534,15 @@ class PyOCDController:
         if frequency:
             options["frequency"] = int(frequency)
         return LeasedSession(Session(probe, auto_open=auto_open, options=options), probe.unique_id)
+
+    @classmethod
+    def _create_session(cls, probe_id: Optional[str] = None, target_override: Optional[str] = None,
+                        auto_open: bool = True, pack: Optional[str] = None, frequency: Optional[int] = None):
+        # Release any cached read-only persistent session before exclusive probe ops (flash/reset/etc.)
+        _PersistentProbePool.release_all()
+        return cls._create_session_raw(
+            probe_id, target_override, auto_open=auto_open, pack=pack, frequency=frequency
+        )
 
     @staticmethod
     def list_probes() -> List[Dict[str, Any]]:
@@ -560,22 +634,36 @@ class PyOCDController:
                     target.resume()
 
     @staticmethod
-    def read_memory(address: int, count: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+    def read_memory(address: int, count: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None, compact: bool = False) -> Dict[str, Any]:
         if count < 1 or count > 4096:
             raise ValueError('read_memory count must be between 1 and 4096; use chunked reads for larger snapshots')
         if address < 0 or address + count > 0x100000000:
             raise ValueError('Memory range is outside the 32-bit address space')
-        session = PyOCDController._create_session(probe_id, target_override, frequency=frequency, pack=pack_path)
-        with session:
-            target = session.board.target
-            data = target.read_memory_block8(address, count)
-            hex_dump = " ".join(f"{b:02X}" for b in data)
+
+        def _do_read(target):
+            # Fast 32-bit aligned block read (4x fewer SWD USB transactions)
+            if (address % 4 == 0) and (count % 4 == 0):
+                words = target.read_memory_block32(address, count // 4)
+                return struct.pack(f"<{len(words)}I", *words)
+            return bytes(target.read_memory_block8(address, count))
+
+        raw_bytes = _PersistentProbePool.execute_with_session(
+            probe_id, target_override, frequency, pack_path, _do_read
+        )
+        if compact:
+            import base64
             return {
                 "address": f"0x{address:08X}",
                 "count": count,
-                "bytes": list(data),
-                "hex_dump": hex_dump
+                "bytes_b64": base64.b64encode(raw_bytes).decode("ascii"),
             }
+        hex_dump = " ".join(f"{b:02X}" for b in raw_bytes)
+        return {
+            "address": f"0x{address:08X}",
+            "count": count,
+            "bytes": list(raw_bytes),
+            "hex_dump": hex_dump
+        }
 
     @staticmethod
     def write_memory(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None) -> Dict[str, Any]:
@@ -3860,7 +3948,8 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         if isinstance(address, str):
             address = int(address, 16 if address.startswith("0x") else 10)
         count = int(arguments.get("count", 64))
-        return PyOCDController.read_memory(address, count, probe_id, target_override, frequency=arguments.get('frequency'))
+        compact = bool(arguments.get("compact", False))
+        return PyOCDController.read_memory(address, count, probe_id, target_override, frequency=arguments.get('frequency'), compact=compact)
     elif name == "write_memory":
         address = arguments["address"]
         if isinstance(address, str):

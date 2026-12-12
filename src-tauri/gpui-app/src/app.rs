@@ -1,7 +1,7 @@
 use crate::{
     i18n::{tr, Locale},
     tabs::{AppTab, TabCategory},
-    theme::{apply_theme_preset, ThemePreset},
+    theme::{apply_font_size, apply_theme_preset, ThemePreset},
     views::{
         AiCopilotView, BleRfHciConsoleView, FirmwareMergerView, FirmwareResourceAnalyzerView,
         HardFaultInspectorView, HilTestSequencerView, LcdScreenMirrorView, McuProfilerView,
@@ -11,15 +11,26 @@ use crate::{
 };
 use gpui::{
     div, img, prelude::*, px, rgb, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    Window,
+    MouseButton, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
-use hil_desktop_core::DesktopBackend;
+use hil_desktop_core::{AppConfig, BackendEvent, DebugBackendMode, DesktopBackend, ToastLevel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+struct ToastItem {
+    id: u64,
+    level: ToastLevel,
+    message: String,
+    created_at: Instant,
+}
 
 pub struct MainApp {
     pub backend: DesktopBackend,
@@ -33,6 +44,10 @@ pub struct MainApp {
     pub trim_notice: Option<String>,
     nav_search_input: Entity<InputState>,
     focus_handle: FocusHandle,
+    toasts: Arc<Mutex<Vec<ToastItem>>>,
+    toast_dirty: Arc<AtomicBool>,
+    _toast_sub_id: u64,
+    _subscriptions: Vec<Subscription>,
 
     // All 15 modular GPUI workspace entities
     pub terminal: Entity<SerialTerminalView>,
@@ -60,41 +75,124 @@ impl Focusable for MainApp {
 
 impl MainApp {
     pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let locale = Locale::ZhCn;
-        let theme_preset = ThemePreset::DarkSlate;
+        let cfg = if cfg!(test) {
+            AppConfig::default()
+        } else {
+            AppConfig::load()
+        };
+        let locale = Locale::from_id(&cfg.locale_id);
+        let theme_preset = ThemePreset::from_id(&cfg.theme_id);
+        let font_size_px = cfg.font_size_px.clamp(11, 18);
+        backend.debug_probe.set_mode(cfg.debug_backend);
         apply_theme_preset(theme_preset, Some(window), cx);
+        apply_font_size(font_size_px, cx);
 
         let metrics = backend.collect_metrics();
-        let nav_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索模块名称或功能..."));
+        let nav_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索模块名称或功能 (回车直达)..."));
+
+        // Global Toast subscription
+        let toasts: Arc<Mutex<Vec<ToastItem>>> = Arc::new(Mutex::new(Vec::new()));
+        let toast_dirty = Arc::new(AtomicBool::new(false));
+        let toast_id_seq = Arc::new(AtomicU64::new(1));
+        let toasts_ref = Arc::clone(&toasts);
+        let toast_dirty_ref = Arc::clone(&toast_dirty);
+        let toast_sub_id = backend.events.subscribe(move |ev| {
+            if let BackendEvent::Toast { level, message } = ev {
+                let mut list = toasts_ref.lock().unwrap();
+                let id = toast_id_seq.fetch_add(1, Ordering::Relaxed);
+                list.push(ToastItem {
+                    id,
+                    level: *level,
+                    message: message.clone(),
+                    created_at: Instant::now(),
+                });
+                if list.len() > 4 {
+                    list.remove(0);
+                }
+                toast_dirty_ref.store(true, Ordering::Release);
+            }
+        });
+
+        let nav_sub = cx.subscribe_in(&nav_search_input, window, |this, input, ev: &InputEvent, _window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let q = input.read(cx).value().to_lowercase();
+                if let Some(first) = AppTab::ALL.iter().copied().find(|t| {
+                    q.is_empty()
+                        || tr(this.locale, t.title_key()).to_lowercase().contains(&q)
+                        || tr(this.locale, t.desc_key()).to_lowercase().contains(&q)
+                }) {
+                    this.select_tab(first, cx);
+                }
+            }
+        });
 
         let terminal = cx.new(|cx| SerialTerminalView::new(backend.clone(), locale, window, cx));
         let plotter = cx.new(|cx| WaveformPlotterView::new(backend.clone(), locale, cx));
         let ble_rf = cx.new(|_| BleRfHciConsoleView::new(backend.clone()));
-        let flasher = cx.new(|_| PyocdFlasherView::new(backend.clone()));
-        let merger = cx.new(|_| FirmwareMergerView::new());
-        let analyzer = cx.new(|_| FirmwareResourceAnalyzerView::new());
-        let svd = cx.new(|_| SvdRegisterInspectorView::new(backend.clone()));
-        let rtos = cx.new(|_| RTOSTracerView::new());
-        let lcd = cx.new(|_| LcdScreenMirrorView::new());
+        let flasher = cx.new(|cx| PyocdFlasherView::new(backend.clone(), window, cx));
+        let merger = cx.new(|_| FirmwareMergerView::new(backend.clone()));
+        let analyzer = cx.new(|_| FirmwareResourceAnalyzerView::new(backend.clone()));
+        let svd = cx.new(|cx| SvdRegisterInspectorView::new(backend.clone(), window, cx));
+        let rtos = cx.new(|_| RTOSTracerView::new(backend.clone()));
+        let lcd = cx.new(|cx| LcdScreenMirrorView::new(backend.clone(), window, cx));
         let hardfault = cx.new(|_| HardFaultInspectorView::new(backend.clone()));
-        let memory = cx.new(|_| MemoryInspectorView::new());
-        let profiler = cx.new(|_| McuProfilerView::new());
+        let memory = cx.new(|cx| MemoryInspectorView::new(backend.clone(), window, cx));
+        let profiler = cx.new(|_| McuProfilerView::new(backend.clone()));
         let sequencer = cx.new(|_| HilTestSequencerView::new());
         let calculator = cx.new(|cx| RadixCalculatorView::new(window, cx));
         let ai = cx.new(|_| AiCopilotView::new(backend.clone()));
+
+        // Lightweight toast expiry + RAM refresh loop
+        cx.spawn(async move |this, cx| {
+            let mut ticks: u32 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                ticks = ticks.wrapping_add(1);
+                let ok = this
+                    .update(cx, |app, cx| {
+                        let mut changed = app.toast_dirty.swap(false, Ordering::AcqRel);
+                        {
+                            let mut list = app.toasts.lock().unwrap();
+                            let before = list.len();
+                            list.retain(|t| t.created_at.elapsed() < Duration::from_millis(3400));
+                            if list.len() != before {
+                                changed = true;
+                            }
+                        }
+                        // Refresh RAM every ~5s (42 * 120ms)
+                        if ticks % 42 == 0 {
+                            app.rss_mb = app.backend.collect_metrics().total_rss_mb;
+                            app.trim_notice = None;
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         Self {
             backend,
             current_tab: AppTab::Terminal,
             theme_preset,
             locale,
-            font_size_px: 13,
+            font_size_px,
             show_settings: false,
             show_quick_nav: false,
             rss_mb: metrics.total_rss_mb,
             trim_notice: None,
             nav_search_input,
             focus_handle: cx.focus_handle(),
+            toasts,
+            toast_dirty,
+            _toast_sub_id: toast_sub_id,
+            _subscriptions: vec![nav_sub],
             terminal,
             plotter,
             ble_rf,
@@ -113,6 +211,19 @@ impl MainApp {
         }
     }
 
+    fn persist_config(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let cfg = AppConfig {
+            theme_id: self.theme_preset.as_id().into(),
+            locale_id: self.locale.as_id().into(),
+            font_size_px: self.font_size_px,
+            debug_backend: self.backend.debug_probe.mode(),
+        };
+        let _ = cfg.save();
+    }
+
     pub fn select_tab(&mut self, tab: AppTab, cx: &mut Context<Self>) {
         self.current_tab = tab;
         self.show_quick_nav = false;
@@ -122,6 +233,7 @@ impl MainApp {
     pub fn set_theme(&mut self, preset: ThemePreset, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_preset = preset;
         apply_theme_preset(preset, Some(window), cx);
+        self.persist_config();
         cx.notify();
     }
 
@@ -135,6 +247,7 @@ impl MainApp {
             v.set_locale(locale);
             cx.notify();
         });
+        self.persist_config();
         cx.notify();
     }
 
@@ -144,11 +257,38 @@ impl MainApp {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_font_size(&mut self, size_px: u8, cx: &mut Context<Self>) {
+        self.font_size_px = size_px.clamp(11, 18);
+        apply_font_size(self.font_size_px, cx);
+        self.persist_config();
+        cx.notify();
+    }
+
+    pub fn open_quick_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_quick_nav = !self.show_quick_nav;
+        if self.show_quick_nav {
+            self.show_settings = false;
+            self.nav_search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        if (ks.modifiers.control || ks.modifiers.platform) && ks.key.eq_ignore_ascii_case("k") {
-            self.show_quick_nav = !self.show_quick_nav;
-            cx.notify();
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        if ctrl && ks.key.eq_ignore_ascii_case("k") {
+            self.open_quick_nav(window, cx);
+        } else if ctrl && ks.key.len() == 1 {
+            if let Some(digit) = ks.key.chars().next().and_then(|c| c.to_digit(10)) {
+                if (1..=9).contains(&digit) {
+                    if let Some(&tab) = AppTab::ALL.get((digit - 1) as usize) {
+                        self.select_tab(tab, cx);
+                    }
+                }
+            }
         } else if ks.key == "escape" {
             if self.show_quick_nav || self.show_settings {
                 self.show_quick_nav = false;
@@ -379,6 +519,8 @@ impl MainApp {
                         let accent = tab.accent_color();
                         h_flex()
                             .id(("tab-item", tab.index()))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_3()
                             .py_2()
                             .gap_1p5()
@@ -387,6 +529,7 @@ impl MainApp {
                             .border_b_2()
                             .border_color(if active { accent } else { theme.transparent })
                             .bg(if active { theme.accent } else { theme.transparent })
+                            .hover(|s| s.bg(theme.accent.opacity(0.65)))
                             .text_xs()
                             .font_semibold()
                             .text_color(if active { accent } else { theme.muted_foreground })
@@ -417,9 +560,8 @@ impl MainApp {
                             .border_1()
                             .border_color(theme.border)
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_quick_nav = !this.show_quick_nav;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_quick_nav(window, cx);
                             }))
                             .child(Icon::new(IconName::LayoutDashboard).xsmall().text_color(cyan))
                             .child(div().text_xs().font_semibold().text_color(cyan).child(tr(self.locale, "quick_nav")))
@@ -467,7 +609,7 @@ impl MainApp {
                     .child("•")
                     .child("AI-HIL v1.3.12 (GPUI)")
                     .child("•")
-                    .child("PyOCD / J-Link SWD")
+                    .child(format!("SWD: {}", self.backend.debug_probe.mode().short_badge()))
                     .child("•")
                     .child("MCP stdio RPC 2.0"),
             )
@@ -501,20 +643,32 @@ impl MainApp {
         let is_dark = self.theme_preset.palette().is_dark;
 
         div()
+            .id("settings-backdrop")
             .absolute()
             .inset_0()
             .bg(Hsla::from(rgb(0x000000)).opacity(0.65))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_settings = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 v_flex()
-                    .w(px(580.))
+                    .w(px(620.))
+                    .max_h(px(680.))
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     // Modal Header
                     .child(
                         h_flex()
@@ -544,8 +698,8 @@ impl MainApp {
                                     )
                                     .child(
                                         v_flex()
-                                            .child(div().text_sm().font_semibold().child("全局设置与外观定制"))
-                                            .child(div().text_xs().text_color(theme.muted_foreground).child("语言 / 9 套深浅色现代主题 / 界面字号")),
+                                            .child(div().text_sm().font_semibold().child("全局设置与高级引擎配置"))
+                                            .child(div().text_xs().text_color(theme.muted_foreground).child("语言 / 9 套深浅色主题 / 字号 / Debug 探针后端 (PyOCD & probe-rs)")),
                                     ),
                             )
                             .child(
@@ -559,9 +713,12 @@ impl MainApp {
                                     })),
                             ),
                     )
-                    // Modal Body
+                    // Modal Body (scrollable for smaller screens)
                     .child(
                         v_flex()
+                            .id("settings-body-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
                             .p_5()
                             .gap_4()
                             // 1. Language 3-column selector
@@ -610,8 +767,8 @@ impl MainApp {
                                                     .bg(theme.background)
                                                     .border_1()
                                                     .border_color(theme.border)
-                                                    .child(
-                                                        Button::new("mode-dark")
+                                                    .child({
+                                                        let b = Button::new("mode-dark")
                                                             .xsmall()
                                                             .icon(IconName::Moon)
                                                             .label("深色")
@@ -619,10 +776,11 @@ impl MainApp {
                                                                 if !this.theme_preset.palette().is_dark {
                                                                     this.set_theme(ThemePreset::DarkSlate, window, cx);
                                                                 }
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("mode-light")
+                                                            }));
+                                                        if is_dark { b.primary() } else { b.ghost() }
+                                                    })
+                                                    .child({
+                                                        let b = Button::new("mode-light")
                                                             .xsmall()
                                                             .icon(IconName::Sun)
                                                             .label("浅色")
@@ -630,8 +788,9 @@ impl MainApp {
                                                                 if this.theme_preset.palette().is_dark {
                                                                     this.set_theme(ThemePreset::LightWhite, window, cx);
                                                                 }
-                                                            })),
-                                                    )
+                                                            }));
+                                                        if !is_dark { b.primary() } else { b.ghost() }
+                                                    })
                                                     .child(div().px_1().text_size(px(10.)).text_color(theme.muted_foreground).child(if is_dark { "DARK" } else { "LIGHT" })),
                                             ),
                                     )
@@ -700,15 +859,61 @@ impl MainApp {
                                         h_flex()
                                             .gap_1()
                                             .child(Button::new("font-dec").xsmall().label("A-").on_click(cx.listener(|this, _, _, cx| {
-                                                this.font_size_px = this.font_size_px.saturating_sub(1).max(11);
-                                                cx.notify();
+                                                let next = this.font_size_px.saturating_sub(1).max(11);
+                                                this.set_font_size(next, cx);
                                             })))
                                             .child(Button::new("font-inc").xsmall().label("A+").on_click(cx.listener(|this, _, _, cx| {
-                                                this.font_size_px = (this.font_size_px + 1).min(18);
-                                                cx.notify();
+                                                let next = (this.font_size_px + 1).min(18);
+                                                this.set_font_size(next, cx);
                                             }))),
                                     ),
-                            ),
+                            )
+                            // 4. Advanced Settings: Debug Probe Backend Engine (PyOCD vs probe-rs Hybrid)
+                            .child({
+                                let cur_mode = self.backend.debug_probe.mode();
+                                let amber: Hsla = rgb(0xf59e0b).into();
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("高级设置 · Debug 探针后端引擎"))
+                                            .child(div().text_size(px(10.)).text_color(amber).child("probe-rs 模式下 Flash 烧录自动回退 PyOCD")),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .children([DebugBackendMode::PyOcd, DebugBackendMode::ProbeRsHybrid].into_iter().enumerate().map(|(i, mode)| {
+                                                let active = cur_mode == mode;
+                                                v_flex()
+                                                    .id(("dbg-backend-opt", i))
+                                                    .flex_1()
+                                                    .p_2p5()
+                                                    .gap_1()
+                                                    .rounded_lg()
+                                                    .cursor_pointer()
+                                                    .border_1()
+                                                    .border_color(if active { emerald } else { theme.border })
+                                                    .bg(if active { emerald.opacity(0.12) } else { theme.background })
+                                                    .hover(|s| s.border_color(emerald.opacity(0.6)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.backend.debug_probe.set_mode(mode);
+                                                        this.persist_config();
+                                                        this.backend.notify_info(format!("已切换 Debug 探针后端: {}", mode.label()));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .child(div().text_xs().font_bold().text_color(if active { emerald } else { theme.foreground }).child(mode.label()))
+                                                            .when(active, |this| this.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(emerald))),
+                                                    )
+                                                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(mode.description()))
+                                            })),
+                                    )
+                            }),
                     )
                     // Modal Footer
                     .child(
@@ -726,7 +931,7 @@ impl MainApp {
                                     .ghost()
                                     .label("恢复默认设置")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.font_size_px = 13;
+                                        this.set_font_size(13, cx);
                                         this.set_locale(Locale::ZhCn, cx);
                                         this.set_theme(ThemePreset::DarkSlate, window, cx);
                                     })),
@@ -751,12 +956,20 @@ impl MainApp {
         let query = self.nav_search_input.read(cx).value().to_lowercase();
 
         div()
+            .id("quick-nav-backdrop")
             .absolute()
             .inset_0()
             .bg(Hsla::from(rgb(0x000000)).opacity(0.72))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.show_quick_nav = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 v_flex()
                     .w(px(780.))
@@ -766,6 +979,9 @@ impl MainApp {
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     // Modal Header with Search Filter
                     .child(
                         h_flex()
@@ -849,6 +1065,7 @@ impl MainApp {
                                                                 .border_1()
                                                                 .border_color(if active { cyan } else { theme.border })
                                                                 .bg(if active { theme.accent } else { theme.background })
+                                                                .hover(|s| s.bg(theme.accent.opacity(0.7)).border_color(cyan.opacity(0.6)))
                                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                                     this.select_tab(tab, cx);
                                                                 }))
@@ -935,6 +1152,51 @@ impl MainApp {
                     ),
             )
     }
+    fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let list: Vec<ToastItem> = self.toasts.lock().unwrap().clone();
+        if list.is_empty() {
+            return div().into_any_element();
+        }
+        v_flex()
+            .absolute()
+            .top(px(56.))
+            .right_4()
+            .w(px(340.))
+            .gap_2()
+            .children(list.into_iter().map(|item| {
+                let (accent, icon): (Hsla, IconName) = match item.level {
+                    ToastLevel::Success => (rgb(0x10b981).into(), IconName::CircleCheck),
+                    ToastLevel::Warning => (rgb(0xf59e0b).into(), IconName::TriangleAlert),
+                    ToastLevel::Error => (rgb(0xf43f5e).into(), IconName::TriangleAlert),
+                    ToastLevel::Info => (rgb(0x38bdf8).into(), IconName::Info),
+                };
+                let tid = item.id;
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded_lg()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(accent.opacity(0.6))
+                    .child(Icon::new(icon).small().text_color(accent))
+                    .child(div().flex_1().text_xs().text_color(theme.foreground).child(item.message))
+                    .child(
+                        Button::new(("toast-x", tid as usize))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toasts.lock().unwrap().retain(|t| t.id != tid);
+                                cx.notify();
+                            })),
+                    )
+            }))
+            .into_any_element()
+    }
 }
 
 impl Render for MainApp {
@@ -947,6 +1209,7 @@ impl Render for MainApp {
             .on_key_down(cx.listener(Self::on_key_down))
             .bg(theme.background)
             .text_color(theme.foreground)
+            .text_size(px(self.font_size_px as f32))
             .child(
                 v_flex()
                     .size_full()
@@ -955,6 +1218,7 @@ impl Render for MainApp {
                     .child(div().flex_1().w_full().overflow_hidden().child(self.render_active_workspace()))
                     .child(self.render_footer(cx)),
             )
+            .child(self.render_toasts(cx))
             .when(self.show_settings, |this| this.child(self.render_settings_overlay(cx)))
             .when(self.show_quick_nav, |this| this.child(self.render_quick_nav_overlay(cx)))
     }

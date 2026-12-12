@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SerialRxEvent {
-    pub port: String,
-    pub data: Vec<u8>,
+    pub port: Arc<str>,
+    pub data: Arc<[u8]>,
     pub timestamp_ms: u64,
 }
 
@@ -31,6 +31,14 @@ pub struct IngFlashProgressEvent {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToastLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     SerialRx(SerialRxEvent),
@@ -38,14 +46,15 @@ pub enum BackendEvent {
     SerialDisconnected { port: String, reason: String },
     WaveformPoints(WaveformPointsEvent),
     IngFlashProgress(IngFlashProgressEvent),
+    Toast { level: ToastLevel, message: String },
 }
 
-type Subscriber = Box<dyn Fn(&BackendEvent) + Send + Sync>;
+type Subscriber = Arc<dyn Fn(&BackendEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct EventBus {
-    subscribers: Arc<Mutex<HashMap<u64, Subscriber>>>,
-    next_id: Arc<Mutex<u64>>,
+    subscribers: Arc<RwLock<Vec<(u64, Subscriber)>>>,
+    next_id: Arc<AtomicU64>,
 }
 
 impl EventBus {
@@ -54,20 +63,18 @@ impl EventBus {
     }
 
     pub fn subscribe(&self, cb: impl Fn(&BackendEvent) + Send + Sync + 'static) -> u64 {
-        let mut id_guard = self.next_id.lock().unwrap();
-        *id_guard += 1;
-        let id = *id_guard;
-        self.subscribers.lock().unwrap().insert(id, Box::new(cb));
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.subscribers.write().unwrap().push((id, Arc::new(cb)));
         id
     }
 
     pub fn unsubscribe(&self, id: u64) {
-        self.subscribers.lock().unwrap().remove(&id);
+        self.subscribers.write().unwrap().retain(|(sub_id, _)| *sub_id != id);
     }
 
     pub fn emit(&self, event: BackendEvent) {
-        let subs = self.subscribers.lock().unwrap();
-        for cb in subs.values() {
+        let subs = self.subscribers.read().unwrap();
+        for (_, cb) in subs.iter() {
             cb(&event);
         }
     }

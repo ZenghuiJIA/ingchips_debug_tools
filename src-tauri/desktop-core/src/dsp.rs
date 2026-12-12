@@ -57,31 +57,69 @@ pub fn compute_fft(samples: &[f64], sample_rate_hz: f64) -> Option<FftResult> {
     if samples.len() < 4 || sample_rate_hz <= 0.0 {
         return None;
     }
-    let n = samples.len().min(256).next_power_of_two();
-    let mut re = vec![0.0; n];
-    let im = vec![0.0; n];
+    let n = samples.len().min(512).next_power_of_two();
+    let mut re = vec![0.0_f64; n];
+    let mut im = vec![0.0_f64; n];
     let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    let denom = (n as f64 - 1.0).max(1.0);
     for (i, &s) in samples.iter().take(n).enumerate() {
         // Hann window
-        let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / (n as f64 - 1.0)).cos());
+        let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / denom).cos());
         re[i] = (s - mean) * w;
     }
 
-    // Simple DFT on first n/2 bins (n <= 256 so this is < 30us)
+    // In-place Cooley-Tukey Radix-2 FFT — O(N log N)
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let mut len = 2usize;
+    while len <= n {
+        let half_len = len >> 1;
+        let ang = -2.0 * PI / (len as f64);
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0_f64;
+            let mut w_im = 0.0_f64;
+            for k in 0..half_len {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half_len] * w_re - im[i + k + half_len] * w_im;
+                let v_im = re[i + k + half_len] * w_im + im[i + k + half_len] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half_len] = u_re - v_re;
+                im[i + k + half_len] = u_im - v_im;
+                let next_w_re = w_re * wlen_re - w_im * wlen_im;
+                let next_w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_w_re;
+                w_im = next_w_im;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+
     let half = n / 2;
     let mut bins = Vec::with_capacity(half);
     let mut peak_freq = 0.0;
     let mut peak_mag = 0.0;
+    let scale = 2.0 / (n as f64);
     for k in 1..half {
-        let mut r = 0.0;
-        let mut im_acc = 0.0;
-        for t in 0..n {
-            let angle = -2.0 * PI * (k as f64) * (t as f64) / (n as f64);
-            r += re[t] * angle.cos() - im[t] * angle.sin();
-            im_acc += re[t] * angle.sin() + im[t] * angle.cos();
-        }
-        let mag = (r * r + im_acc * im_acc).sqrt() * 2.0 / n as f64;
-        let freq = k as f64 * sample_rate_hz / n as f64;
+        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale;
+        let freq = (k as f64) * sample_rate_hz / (n as f64);
         if mag > peak_mag {
             peak_mag = mag;
             peak_freq = freq;

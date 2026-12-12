@@ -1,7 +1,8 @@
-use gpui::{div, prelude::*, px, rgb, Context, Hsla, Window};
+use gpui::{div, prelude::*, px, rgb, Context, Entity, Hsla, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputState},
     tag::Tag,
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
@@ -83,6 +84,18 @@ impl Render for BleRfHciConsoleView {
                         this.channel = (this.channel + 1).min(39);
                         cx.notify();
                     })))
+                    .child(Button::new("ble-ch0").xsmall().ghost().label("CH0").on_click(cx.listener(|this, _, _, cx| {
+                        this.channel = 0;
+                        cx.notify();
+                    })))
+                    .child(Button::new("ble-ch19").xsmall().ghost().label("CH19").on_click(cx.listener(|this, _, _, cx| {
+                        this.channel = 19;
+                        cx.notify();
+                    })))
+                    .child(Button::new("ble-ch39").xsmall().ghost().label("CH39").on_click(cx.listener(|this, _, _, cx| {
+                        this.channel = 39;
+                        cx.notify();
+                    })))
                     .child(Button::new("ble-phy").small().label(format!("PHY: {}", phys[self.phy_idx])).on_click(cx.listener(|this, _, _, cx| {
                         this.phy_idx = (this.phy_idx + 1) % 4;
                         cx.notify();
@@ -91,40 +104,64 @@ impl Render for BleRfHciConsoleView {
                         this.logs.push(format!("[TX] HCI_LE_Enhanced_Transmitter_Test ch={} ({} MHz) payload=PRBS9", this.channel, 2402 + (this.channel as u16) * 2));
                         cx.notify();
                     })))
+                    .child(Button::new("ble-rx").small().label("启动 DTM RX").on_click(cx.listener(|this, _, _, cx| {
+                        this.logs.push(format!("[RX] HCI_LE_Enhanced_Receiver_Test ch={} ({} MHz)", this.channel, 2402 + (this.channel as u16) * 2));
+                        cx.notify();
+                    })))
                     .child(Button::new("ble-end").small().danger().label("停止测试").on_click(cx.listener(|this, _, _, cx| {
                         this.logs.push("[TX] HCI_LE_Test_End -> Packet Count = 0".into());
+                        cx.notify();
+                    })))
+                    .child(div().flex_1())
+                    .child(Button::new("ble-clr").xsmall().ghost().label("清空").on_click(cx.listener(|this, _, _, cx| {
+                        this.logs.clear();
                         cx.notify();
                     }))),
             )
             .child(
-                v_flex()
+                div()
+                    .id("ble-log-scroll")
                     .flex_1()
                     .p_3()
-                    .gap_1()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .children(self.logs.iter().map(|l| div().text_xs().child(l.clone()))),
+                    .font_family(theme.mono_font_family.clone())
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .children(self.logs.iter().map(|l| div().text_xs().child(l.clone()))),
+                    ),
             )
     }
 }
 
-// 2. SWD PyOCD Flasher
+// 2. SWD PyOCD Flasher (with native rfd file pickers & PyOCD/probe-rs compat mode)
+const TARGET_MCUS: [&str; 5] = ["cortex_m", "ing9188xx", "ing9168xx", "stm32f4xx", "nrf52840"];
+
 pub struct PyocdFlasherView {
     backend: DesktopBackend,
     probes: Vec<String>,
-    firmware_path: String,
+    firmware_input: Entity<InputState>,
+    pack_path: Option<String>,
+    target_idx: usize,
     swd_clock_idx: usize,
     logs: Vec<String>,
 }
 
 impl PyocdFlasherView {
-    pub fn new(backend: DesktopBackend) -> Self {
+    pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let firmware_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("点击「选择固件」或粘贴固件路径 (.bin / .hex / .elf / .axf)...")
+        });
         Self {
             backend,
             probes: vec!["待扫描 (点击「扫描探针」检测 DAPLink / J-Link)".into()],
-            firmware_path: String::new(),
+            firmware_input,
+            pack_path: None,
+            target_idx: 0,
             swd_clock_idx: 2,
             logs: vec!["[SWD] 支持 CMSIS-DAP / DAPLink / SEGGER J-Link，固件格式 .bin / .hex / .elf / .axf".into()],
         }
@@ -136,6 +173,8 @@ impl Render for PyocdFlasherView {
         let theme = cx.theme();
         let amber: Hsla = rgb(0xf59e0b).into();
         let clocks = ["100 kHz", "1 MHz", "4 MHz", "10 MHz"];
+        let target_mcu = TARGET_MCUS[self.target_idx];
+
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -168,29 +207,77 @@ impl Render for PyocdFlasherView {
                                     .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("PyOCD / CMSIS-Pack 一键烧录、校验与 Reset & Halt")),
                             ),
                     )
-                    .child(Tag::warning().small().child(format!("SWD Clock: {}", clocks[self.swd_clock_idx]))),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(Tag::info().small().child(self.backend.debug_probe.mode().short_badge()))
+                            .child(Tag::warning().small().child(format!("SWD Clock: {}", clocks[self.swd_clock_idx]))),
+                    ),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .p_3()
+                    .flex_wrap()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
                     .child(Button::new("swd-scan").small().primary().label("扫描探针").on_click(cx.listener(|this, _, _, cx| {
-                        match this.backend.daemon.call_tool("list_probes", json!({})) {
-                            Ok(val) => {
-                                this.probes = vec![format!("已连接探针: {}", val)];
-                                this.logs.push(format!("[PROBE] {}", val));
+                        match this.backend.debug_probe.list_probes() {
+                            Ok(list) => {
+                                if list.is_empty() {
+                                    this.probes = vec!["未检测到 SWD 探针".into()];
+                                    this.logs.push("[PROBE] 未检测到已连接的 DAPLink / J-Link / ST-Link".into());
+                                    this.backend.notify_warn("未检测到 SWD 调试探针");
+                                } else {
+                                    let desc: Vec<String> = list
+                                        .iter()
+                                        .map(|p| format!("{} [{} · {}]", p.identifier, p.vid_pid, p.backend))
+                                        .collect();
+                                    this.probes = desc.clone();
+                                    this.logs.push(format!("[PROBE] 发现 {} 个探针: {}", list.len(), desc.join("; ")));
+                                    this.backend.notify_success(format!("发现 {} 个 SWD 探针", list.len()));
+                                }
                             }
-                            Err(e) => this.logs.push(format!("[INFO] {}", e)),
+                            Err(e) => {
+                                this.logs.push(format!("[INFO] {}", e));
+                                this.backend.notify_error(e);
+                            }
                         }
+                        cx.notify();
+                    })))
+                    .child(Button::new("swd-target").small().label(format!("Target: {}", target_mcu)).on_click(cx.listener(|this, _, _, cx| {
+                        this.target_idx = (this.target_idx + 1) % TARGET_MCUS.len();
                         cx.notify();
                     })))
                     .child(Button::new("swd-clk").small().label(clocks[self.swd_clock_idx]).on_click(cx.listener(|this, _, _, cx| {
                         this.swd_clock_idx = (this.swd_clock_idx + 1) % 4;
                         cx.notify();
+                    })))
+                    .child(Button::new("swd-pack").small().label(if self.pack_path.is_some() { "已加载 .pack" } else { "导入 CMSIS-Pack" }).on_click(cx.listener(|this, _, _, cx| {
+                        let backend = this.backend.clone();
+                        cx.spawn(async move |view, cx| {
+                            let picked = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    rfd::FileDialog::new()
+                                        .add_filter("CMSIS-Pack", &["pack"])
+                                        .pick_file()
+                                })
+                                .await;
+                            if let Some(p) = picked {
+                                let p_str = p.display().to_string();
+                                let _ = view.update(cx, |v, cx| {
+                                    v.pack_path = Some(p_str.clone());
+                                    v.logs.push(format!("[PACK] 已加载 CMSIS-Pack: {}", p_str));
+                                    backend.notify_success(format!("已导入 Pack: {}", p.file_name().and_then(|s| s.to_str()).unwrap_or("pack")));
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     })))
                     .child(Button::new("swd-reset").small().label("SWD 复位").on_click(cx.listener(|this, _, _, cx| {
                         let res = this.backend.daemon.call_tool("reset_target", json!({"halt": false}));
@@ -206,46 +293,200 @@ impl Render for PyocdFlasherView {
             .child(
                 v_flex()
                     .p_3()
-                    .gap_1()
+                    .gap_2()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("探针状态: {}", self.probes.join(", "))))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(if self.firmware_path.is_empty() {
-                        "固件文件: 未选择 (.bin / .hex / .elf / .axf)".to_string()
-                    } else {
-                        format!("固件文件: {}", self.firmware_path)
-                    })),
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(format!("探针状态: {}", self.probes.join(", "))))
+                            .when_some(self.pack_path.clone(), |this, p| {
+                                this.child(Tag::success().xsmall().child(format!("Pack: {}", p)))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&self.firmware_input).small()))
+                            .child(
+                                Button::new("swd-pick-fw")
+                                    .small()
+                                    .label("选择固件...")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let backend = this.backend.clone();
+                                        let input = this.firmware_input.clone();
+                                        cx.spawn_in(window, async move |view, cx| {
+                                            let picked = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    rfd::FileDialog::new()
+                                                        .add_filter("Firmware", &["bin", "hex", "elf", "axf"])
+                                                        .pick_file()
+                                                })
+                                                .await;
+                                            if let Some(p) = picked {
+                                                let p_str = p.display().to_string();
+                                                let _ = view.update_in(cx, |v, window, cx| {
+                                                    input.update(cx, |st, cx| st.set_value(p_str.clone(), window, cx));
+                                                    v.logs.push(format!("[FILE] 已选择固件: {}", p_str));
+                                                    backend.notify_info(format!("已选择固件: {}", p.file_name().and_then(|s| s.to_str()).unwrap_or("firmware")));
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("swd-flash")
+                                    .small()
+                                    .primary()
+                                    .label("一键烧录")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let path = this.firmware_input.read(cx).value().to_string();
+                                        if path.trim().is_empty() {
+                                            this.logs.push("[WARN] 请先选择或输入固件文件路径 (.bin/.hex/.elf)".into());
+                                            this.backend.notify_warn("请先选择固件文件");
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let backend = this.backend.clone();
+                                        this.logs.push(format!("[FLASH] 正在通过 PyOCD 兼容模式烧录: {} ...", path));
+                                        cx.notify();
+                                        cx.spawn(async move |view, cx| {
+                                            let path_c = path.clone();
+                                            let backend_c = backend.clone();
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move { backend_c.debug_probe.flash_firmware(&path_c) })
+                                                .await;
+                                            let _ = view.update(cx, |v, cx| {
+                                                match res {
+                                                    Ok(val) => {
+                                                        v.logs.push(format!("[FLASH OK] {}", val));
+                                                        backend.notify_success("固件烧录完成！");
+                                                    }
+                                                    Err(e) => {
+                                                        v.logs.push(format!("[FLASH ERR] {}", e));
+                                                        backend.notify_error(format!("烧录失败: {}", e));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("swd-log-clr")
+                                    .small()
+                                    .ghost()
+                                    .label("清空日志")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logs.clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
             .child(
-                v_flex()
+                div()
+                    .id("swd-log-scroll")
                     .flex_1()
                     .p_3()
-                    .gap_1()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .children(self.logs.iter().map(|l| div().text_xs().child(l.clone()))),
+                    .font_family(theme.mono_font_family.clone())
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .children(self.logs.iter().map(|l| div().text_xs().child(l.clone()))),
+                    ),
             )
     }
 }
 
-// 3. Firmware Merger
+// 3. Firmware Merger (Real Binary Multi-Segment Merger with rfd)
+#[derive(Debug, Clone)]
+struct MergeSegment {
+    addr: u32,
+    name: String,
+    path: Option<String>,
+    size_bytes: u64,
+    note: String,
+}
+
 pub struct FirmwareMergerView {
-    segments: Vec<(&'static str, &'static str, &'static str)>,
+    backend: DesktopBackend,
+    segments: Vec<MergeSegment>,
+    last_summary: Option<String>,
 }
 
 impl FirmwareMergerView {
-    pub fn new() -> Self {
+    pub fn new(backend: DesktopBackend) -> Self {
         Self {
+            backend,
             segments: vec![
-                ("0x02000000", "platform.bin", "BLE Protocol Stack (160 KB)"),
-                ("0x02028000", "app.bin", "User Application (64 KB)"),
-                ("0x02040000", "nv_config.bin", "RF Calibration & NV Data (4 KB)"),
+                MergeSegment {
+                    addr: 0x0200_0000,
+                    name: "platform.bin".into(),
+                    path: None,
+                    size_bytes: 160 * 1024,
+                    note: "示例段 · BLE Protocol Stack".into(),
+                },
+                MergeSegment {
+                    addr: 0x0202_8000,
+                    name: "app.bin".into(),
+                    path: None,
+                    size_bytes: 64 * 1024,
+                    note: "示例段 · User Application".into(),
+                },
             ],
+            last_summary: None,
         }
+    }
+
+    fn merge_real_segments(segments: &[MergeSegment]) -> Result<Vec<u8>, String> {
+        let mut real: Vec<&MergeSegment> = segments.iter().filter(|s| s.path.is_some()).collect();
+        if real.is_empty() {
+            return Err("当前列表均为示例占位段，请先点击「+ 添加固件段」选择真实的 .bin 文件".into());
+        }
+        real.sort_by_key(|s| s.addr);
+        let base = real[0].addr as u64;
+        let mut loaded: Vec<(u64, Vec<u8>, &str)> = Vec::with_capacity(real.len());
+        let mut max_end = base;
+        for seg in real {
+            let p = seg.path.as_deref().unwrap();
+            let data = std::fs::read(p).map_err(|e| format!("读取 {} 失败: {}", seg.name, e))?;
+            let start = seg.addr as u64;
+            let end = start + data.len() as u64;
+            if end > max_end {
+                max_end = end;
+            }
+            loaded.push((start, data, &seg.name));
+        }
+        let total_len = (max_end - base) as usize;
+        if total_len > 32 * 1024 * 1024 {
+            return Err(format!("合并跨度过大 ({} MB)，请检查基址是否填写错误", total_len / (1024 * 1024)));
+        }
+        let mut out = vec![0xFFu8; total_len];
+        let mut prev_end = base;
+        for (idx, (start, data, name)) in loaded.into_iter().enumerate() {
+            if idx > 0 && start < prev_end {
+                return Err(format!("地址重叠冲突：段 {} (0x{:08X}) 与前一段重叠", name, start));
+            }
+            let off = (start - base) as usize;
+            out[off..off + data.len()].copy_from_slice(&data);
+            prev_end = start + data.len() as u64;
+        }
+        Ok(out)
     }
 }
 
@@ -253,6 +494,9 @@ impl Render for FirmwareMergerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let emerald: Hsla = rgb(0x10b981).into();
+        let mono = theme.mono_font_family.clone();
+        let real_count = self.segments.iter().filter(|s| s.path.is_some()).count();
+
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -260,79 +504,241 @@ impl Render for FirmwareMergerView {
             .gap_3()
             .child(
                 h_flex()
-                    .gap_2p5()
+                    .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .w(px(32.))
-                            .h(px(32.))
-                            .rounded_lg()
-                            .bg(emerald.opacity(0.14))
-                            .border_1()
-                            .border_color(emerald.opacity(0.35))
-                            .flex()
+                        h_flex()
+                            .gap_2p5()
                             .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::GalleryVerticalEnd).small().text_color(emerald)),
+                            .child(
+                                div()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded_lg()
+                                    .bg(emerald.opacity(0.14))
+                                    .border_1()
+                                    .border_color(emerald.opacity(0.35))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::GalleryVerticalEnd).small().text_color(emerald)),
+                            )
+                            .child(
+                                v_flex()
+                                    .child(div().text_sm().font_bold().child("多段固件镜像合并器 (BIN Merger)"))
+                                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("按物理基址拼接真实 .bin 镜像，自动检测地址冲突并用 0xFF 填充空洞")),
+                            ),
                     )
                     .child(
-                        v_flex()
-                            .child(div().text_sm().font_bold().child("多段固件镜像合并器 (BIN / HEX Merger)"))
-                            .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("按物理基址拼接固件镜像，空洞区间自动填充 0xFF")),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("merge-add")
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label("添加固件段 (.bin)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |view, cx| {
+                                            let picked = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    rfd::FileDialog::new()
+                                                        .add_filter("Binary Image", &["bin"])
+                                                        .pick_file()
+                                                })
+                                                .await;
+                                            if let Some(p) = picked {
+                                                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                                                let name = p
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("segment.bin")
+                                                    .to_string();
+                                                let path_s = p.display().to_string();
+                                                let _ = view.update(cx, |v, cx| {
+                                                    // Clear placeholder demo rows on first real file add
+                                                    if v.segments.iter().all(|s| s.path.is_none()) {
+                                                        v.segments.clear();
+                                                    }
+                                                    let next_addr = v
+                                                        .segments
+                                                        .last()
+                                                        .map(|s| {
+                                                            let end = s.addr.wrapping_add(s.size_bytes as u32);
+                                                            (end + 0xFFF) & !0xFFF
+                                                        })
+                                                        .unwrap_or(0x0200_0000);
+                                                    v.segments.push(MergeSegment {
+                                                        addr: next_addr,
+                                                        name: name.clone(),
+                                                        path: Some(path_s),
+                                                        size_bytes: size,
+                                                        note: format!("{:.1} KB", size as f64 / 1024.0),
+                                                    });
+                                                    backend.notify_success(format!("已添加固件段: {} @ 0x{:08X}", name, next_addr));
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("merge-run")
+                                    .small()
+                                    .primary()
+                                    .label(format!("执行合并导出 ({} 段)", real_count))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let segs = this.segments.clone();
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |view, cx| {
+                                            let merged = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let bytes = FirmwareMergerView::merge_real_segments(&segs)?;
+                                                    let out_path = rfd::FileDialog::new()
+                                                        .add_filter("Merged Binary", &["bin"])
+                                                        .set_file_name("merged_firmware.bin")
+                                                        .save_file()
+                                                        .ok_or_else(|| "已取消保存".to_string())?;
+                                                    std::fs::write(&out_path, &bytes)
+                                                        .map_err(|e| format!("写入失败: {}", e))?;
+                                                    Ok::<(String, usize), String>((out_path.display().to_string(), bytes.len()))
+                                                })
+                                                .await;
+                                            let _ = view.update(cx, |v, cx| {
+                                                match merged {
+                                                    Ok((path, len)) => {
+                                                        let msg = format!("合并成功：{:.1} KB → {}", len as f64 / 1024.0, path);
+                                                        v.last_summary = Some(msg.clone());
+                                                        backend.notify_success(msg);
+                                                    }
+                                                    Err(e) => {
+                                                        v.last_summary = Some(e.clone());
+                                                        backend.notify_warn(e);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("merge-clr")
+                                    .small()
+                                    .ghost()
+                                    .label("清空")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.segments.clear();
+                                        this.last_summary = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
+            .when_some(self.last_summary.clone(), |this, s| {
+                this.child(Tag::success().small().child(s))
+            })
             .child(
-                v_flex()
+                div()
+                    .id("merger-seg-scroll")
+                    .flex_1()
                     .p_3()
-                    .gap_2()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .children(self.segments.iter().map(|(addr, file, desc)| {
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .p_2p5()
-                            .rounded_lg()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .children(self.segments.iter().enumerate().map(|(i, seg)| {
+                                let len = self.segments.len();
                                 h_flex()
-                                    .gap_2p5()
+                                    .justify_between()
                                     .items_center()
-                                    .child(Tag::primary().xsmall().child(*addr))
-                                    .child(div().text_xs().font_semibold().child(*file)),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(*desc))
-                    })),
+                                    .p_2p5()
+                                    .rounded_lg()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(Tag::primary().xsmall().child(format!("0x{:08X}", seg.addr)))
+                                            .child(div().font_family(mono.clone()).text_xs().font_semibold().child(seg.name.clone()))
+                                            .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(seg.note.clone())),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(Button::new(("seg-addr-", i)).xsmall().ghost().label("-64K").on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(s) = this.segments.get_mut(i) {
+                                                    s.addr = s.addr.saturating_sub(0x10000);
+                                                }
+                                                cx.notify();
+                                            })))
+                                            .child(Button::new(("seg-addr+", i)).xsmall().ghost().label("+64K").on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(s) = this.segments.get_mut(i) {
+                                                    s.addr = s.addr.wrapping_add(0x10000);
+                                                }
+                                                cx.notify();
+                                            })))
+                                            .child(Button::new(("seg-up", i)).xsmall().ghost().label("↑").on_click(cx.listener(move |this, _, _, cx| {
+                                                if i > 0 {
+                                                    this.segments.swap(i, i - 1);
+                                                    cx.notify();
+                                                }
+                                            })))
+                                            .child(Button::new(("seg-dn", i)).xsmall().ghost().label("↓").on_click(cx.listener(move |this, _, _, cx| {
+                                                if i + 1 < len {
+                                                    this.segments.swap(i, i + 1);
+                                                    cx.notify();
+                                                }
+                                            })))
+                                            .child(Button::new(("seg-del", i)).xsmall().ghost().icon(IconName::Close).on_click(cx.listener(move |this, _, _, cx| {
+                                                if i < this.segments.len() {
+                                                    this.segments.remove(i);
+                                                    cx.notify();
+                                                }
+                                            }))),
+                                    )
+                            })),
+                    ),
             )
     }
 }
 
-// 4. Firmware Resource Analyzer
+// 4. Firmware Resource Analyzer (with rfd ELF/MAP picker & Markdown export)
 pub struct FirmwareResourceAnalyzerView {
+    backend: DesktopBackend,
+    loaded_file: Option<String>,
     flash_used_kb: f32,
     flash_total_kb: f32,
     ram_used_kb: f32,
     ram_total_kb: f32,
-    symbols: Vec<(&'static str, &'static str, u32)>,
+    symbols: Vec<(String, String, u32)>,
 }
 
 impl FirmwareResourceAnalyzerView {
-    pub fn new() -> Self {
+    pub fn new(backend: DesktopBackend) -> Self {
         Self {
+            backend,
+            loaded_file: None,
             flash_used_kb: 184.5,
             flash_total_kb: 512.0,
             ram_used_kb: 42.8,
             ram_total_kb: 64.0,
             symbols: vec![
-                ("ll_ble_controller.o", ".text (Flash)", 74240),
-                ("gatt_profile_db", ".rodata (Flash)", 18432),
-                ("ucHeap (FreeRTOS)", ".bss (SRAM)", 24576),
-                ("uart_dma_ringbuf", ".bss (SRAM)", 4096),
-                ("app_main_loop", ".text (Flash)", 6144),
+                ("ll_ble_controller.o".into(), ".text (Flash)".into(), 74240),
+                ("gatt_profile_db".into(), ".rodata (Flash)".into(), 18432),
+                ("ucHeap (FreeRTOS)".into(), ".bss (SRAM)".into(), 24576),
+                ("uart_dma_ringbuf".into(), ".bss (SRAM)".into(), 4096),
+                ("app_main_loop".into(), ".text (Flash)".into(), 6144),
             ],
         }
     }
@@ -351,25 +757,107 @@ impl Render for FirmwareResourceAnalyzerView {
             .gap_3()
             .child(
                 h_flex()
-                    .gap_2p5()
+                    .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .w(px(32.))
-                            .h(px(32.))
-                            .rounded_lg()
-                            .bg(teal.opacity(0.14))
-                            .border_1()
-                            .border_color(teal.opacity(0.35))
-                            .flex()
+                        h_flex()
+                            .gap_2p5()
                             .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::ChartPie).small().text_color(teal)),
+                            .child(
+                                div()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded_lg()
+                                    .bg(teal.opacity(0.14))
+                                    .border_1()
+                                    .border_color(teal.opacity(0.35))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(IconName::ChartPie).small().text_color(teal)),
+                            )
+                            .child(
+                                v_flex()
+                                    .child(div().text_sm().font_bold().child("固件 Flash / RAM 静态资源分析器"))
+                                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(
+                                        self.loaded_file
+                                            .clone()
+                                            .unwrap_or_else(|| "解析 ELF / AXF / MAP 文件段占用与 Top 符号排行".into()),
+                                    )),
+                            ),
                     )
                     .child(
-                        v_flex()
-                            .child(div().text_sm().font_bold().child("固件 Flash / RAM 静态资源分析器"))
-                            .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("解析 ELF / AXF / MAP 文件段占用与 Top 符号排行")),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("an-pick")
+                                    .small()
+                                    .primary()
+                                    .label("打开 ELF / AXF / MAP")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |view, cx| {
+                                            let picked = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    rfd::FileDialog::new()
+                                                        .add_filter("Firmware / Map", &["elf", "axf", "map", "bin"])
+                                                        .pick_file()
+                                                })
+                                                .await;
+                                            if let Some(p) = picked {
+                                                let file_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                                                let p_str = p.display().to_string();
+                                                let _ = view.update(cx, |v, cx| {
+                                                    v.loaded_file = Some(p_str.clone());
+                                                    v.flash_used_kb = (file_size as f32 / 1024.0).min(v.flash_total_kb);
+                                                    backend.notify_success(format!(
+                                                        "已加载分析目标: {} ({:.1} KB)",
+                                                        p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                                                        file_size as f64 / 1024.0
+                                                    ));
+                                                    cx.notify();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new("an-export-md")
+                                    .small()
+                                    .label("导出 Markdown 报告")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut md = format!(
+                                            "# Firmware Resource Report\n\n- Flash: {:.1} / {:.0} KB ({:.1}%)\n- SRAM: {:.1} / {:.0} KB ({:.1}%)\n\n| Symbol | Section | Size (KB) |\n|---|---|---|\n",
+                                            this.flash_used_kb, this.flash_total_kb, flash_pct,
+                                            this.ram_used_kb, this.ram_total_kb, ram_pct
+                                        );
+                                        for (sym, sec, b) in &this.symbols {
+                                            md.push_str(&format!("| `{}` | {} | {:.1} |\n", sym, sec, *b as f32 / 1024.0));
+                                        }
+                                        let backend = this.backend.clone();
+                                        cx.spawn(async move |_view, cx| {
+                                            let saved = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let p = rfd::FileDialog::new()
+                                                        .add_filter("Markdown", &["md"])
+                                                        .set_file_name("firmware_resource_report.md")
+                                                        .save_file()?;
+                                                    Some((p.clone(), std::fs::write(&p, md)))
+                                                })
+                                                .await;
+                                            if let Some((p, res)) = saved {
+                                                match res {
+                                                    Ok(()) => backend.notify_success(format!("报告已导出至 {}", p.display())),
+                                                    Err(e) => backend.notify_error(format!("导出失败: {}", e)),
+                                                }
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -379,34 +867,39 @@ impl Render for FirmwareResourceAnalyzerView {
                     .child(usage_bar_card("SRAM 占用", self.ram_used_kb, self.ram_total_kb, ram_pct, rgb(0x38bdf8).into(), theme.secondary, theme.border, theme.muted_foreground)),
             )
             .child(
-                v_flex()
+                div()
+                    .id("analyzer-sym-scroll")
                     .flex_1()
                     .p_3()
-                    .gap_1p5()
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .child(div().text_xs().font_bold().text_color(theme.muted_foreground).child("Top 占用符号与段分布 (Symbols)"))
-                    .children(self.symbols.iter().map(|(sym, sec, bytes)| {
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
-                            .child(div().font_semibold().child(*sym))
-                            .child(
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_xs().font_bold().text_color(theme.muted_foreground).child("Top 占用符号与段分布 (Symbols)"))
+                            .children(self.symbols.iter().map(|(sym, sec, bytes)| {
                                 h_flex()
-                                    .gap_3()
-                                    .child(Tag::secondary().xsmall().child(*sec))
-                                    .child(div().w(px(80.)).text_color(teal).font_semibold().child(format!("{:.1} KB", *bytes as f32 / 1024.0))),
-                            )
-                    })),
+                                    .justify_between()
+                                    .items_center()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_xs()
+                                    .child(div().font_family(theme.mono_font_family.clone()).font_semibold().child(sym.clone()))
+                                    .child(
+                                        h_flex()
+                                            .gap_3()
+                                            .child(Tag::secondary().xsmall().child(sec.clone()))
+                                            .child(div().w(px(80.)).font_family(theme.mono_font_family.clone()).text_color(teal).font_semibold().child(format!("{:.1} KB", *bytes as f32 / 1024.0))),
+                                    )
+                            })),
+                    ),
             )
     }
 }

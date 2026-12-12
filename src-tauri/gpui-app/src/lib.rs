@@ -11,10 +11,11 @@ mod tests {
         i18n::Locale,
         tabs::AppTab,
         theme::ThemePreset,
+        views::serial_terminal::SplitMode,
     };
     use gpui::{AppContext as _, TestAppContext, VisualTestContext};
     use gpui_component::Root;
-    use hil_desktop_core::DesktopBackend;
+    use hil_desktop_core::{DebugBackendMode, DesktopBackend};
 
     #[gpui::test]
     fn gpui_main_app_renders_all_15_tabs_9_themes_and_3_locales(cx: &mut TestAppContext) {
@@ -103,15 +104,36 @@ mod tests {
             MainApp::new(backend.clone(), window, cx)
         });
 
-        // Serial terminal: inject demo RX & send command
-        app_entity.update(cx, |app, cx| {
+        // Serial terminal: inject demo RX, send command, test multi-tab & horizontal/vertical split screen
+        app_entity.update_in(cx, |app, window, cx| {
             app.terminal.update(cx, |term, cx| {
+                assert_eq!(term.tab_count(), 1);
                 let before = term.log_count();
                 term.inject_demo_rx(cx);
                 term.send_payload("AT+VER", cx);
                 assert!(term.log_count() >= before + 2);
+
+                // 1-click Horizontal split auto-creates 2nd tab
+                term.set_split_mode(SplitMode::Horizontal, window, cx);
+                assert_eq!(term.tab_count(), 2);
+                assert_eq!(term.split_mode(), SplitMode::Horizontal);
             });
         });
+        cx.run_until_parked();
+
+        // Switch to Vertical split and render
+        app_entity.update_in(cx, |app, window, cx| {
+            app.terminal.update(cx, |term, cx| {
+                term.set_split_mode(SplitMode::Vertical, window, cx);
+                assert_eq!(term.split_mode(), SplitMode::Vertical);
+            });
+            // Switch Debug probe backend mode (PyOCD <-> probe-rs Hybrid)
+            app.backend.debug_probe.set_mode(DebugBackendMode::ProbeRsHybrid);
+            assert_eq!(app.backend.debug_probe.mode(), DebugBackendMode::ProbeRsHybrid);
+            app.backend.debug_probe.set_mode(DebugBackendMode::PyOcd);
+            cx.notify();
+        });
+        cx.run_until_parked();
 
         // Waveform plotter: step 50Hz simulation
         app_entity.update(cx, |app, cx| {

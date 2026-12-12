@@ -29,6 +29,22 @@ impl Locale {
             Self::En => Self::ZhCn,
         }
     }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::En => "en",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "zh-TW" => Self::ZhTw,
+            "en" => Self::En,
+            _ => Self::ZhCn,
+        }
+    }
 }
 
 pub fn tr(locale: Locale, key: &'static str) -> &'static str {

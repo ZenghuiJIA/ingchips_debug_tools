@@ -1,4 +1,4 @@
-use gpui::{div, prelude::*, px, rgb, Context, Hsla, Window};
+use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Hsla, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -215,45 +215,51 @@ impl Render for AiCopilotView {
                     .flex_1()
                     .gap_3()
                     .overflow_hidden()
-                    // Left: Tool catalog cards
+                    // Left: Scrollable Tool catalog cards
                     .child(
-                        v_flex()
+                        div()
+                            .id("mcp-tools-scroll")
                             .w(px(320.))
                             .p_2p5()
-                            .gap_1p5()
                             .rounded_xl()
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.secondary)
-                            .children(tools.into_iter().enumerate().map(|(i, (tool, desc))| {
-                                let selected = self.last_tool == tool;
-                                h_flex()
-                                    .id(("mcp-card", i))
-                                    .p_2()
-                                    .justify_between()
-                                    .items_center()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if selected { fuchsia } else { theme.border })
-                                    .bg(if selected { fuchsia.opacity(0.12) } else { theme.background })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.last_tool = tool;
-                                        match this.backend.daemon.call_tool(tool, json!({})) {
-                                            Ok(v) => this.last_response = serde_json::to_string_pretty(&v).unwrap_or_default(),
-                                            Err(e) => this.last_response = format!("[MCP {}]\n{}", tool, e),
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        v_flex()
-                                            .gap_0p5()
-                                            .child(div().text_xs().font_semibold().text_color(fuchsia).child(tool))
-                                            .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(desc)),
-                                    )
-                            })),
+                            .overflow_y_scroll()
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .children(tools.into_iter().enumerate().map(|(i, (tool, desc))| {
+                                        let selected = self.last_tool == tool;
+                                        h_flex()
+                                            .id(("mcp-card", i))
+                                            .p_2()
+                                            .justify_between()
+                                            .items_center()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if selected { fuchsia } else { theme.border })
+                                            .bg(if selected { fuchsia.opacity(0.12) } else { theme.background })
+                                            .hover(|s| s.border_color(fuchsia.opacity(0.65)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.last_tool = tool;
+                                                match this.backend.daemon.call_tool(tool, json!({})) {
+                                                    Ok(v) => this.last_response = serde_json::to_string_pretty(&v).unwrap_or_default(),
+                                                    Err(e) => this.last_response = format!("[MCP {}]\n{}", tool, e),
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(div().font_family(theme.mono_font_family.clone()).text_xs().font_semibold().text_color(fuchsia).child(tool))
+                                                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(desc)),
+                                            )
+                                    })),
+                            ),
                     )
-                    // Right: JSON Response Inspector
+                    // Right: Scrollable Monospace JSON Response Inspector
                     .child(
                         v_flex()
                             .flex_1()
@@ -263,21 +269,40 @@ impl Render for AiCopilotView {
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.secondary)
+                            .overflow_hidden()
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
                                     .child(div().text_xs().font_bold().text_color(theme.muted_foreground).child(format!("JSON-RPC 响应视图 ({})", self.last_tool)))
-                                    .child(Tag::secondary().xsmall().child("JSON-RPC 2.0")),
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("mcp-copy-resp")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Copy)
+                                                    .label("复制响应")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(this.last_response.clone()));
+                                                    })),
+                                            )
+                                            .child(Tag::secondary().xsmall().child("JSON-RPC 2.0")),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .id("mcp-resp-scroll")
                                     .flex_1()
                                     .p_3()
                                     .rounded_lg()
                                     .bg(theme.background)
                                     .border_1()
                                     .border_color(theme.border)
+                                    .font_family(theme.mono_font_family.clone())
+                                    .overflow_y_scroll()
                                     .text_xs()
                                     .child(self.last_response.clone()),
                             ),

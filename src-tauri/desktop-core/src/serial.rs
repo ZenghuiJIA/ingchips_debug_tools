@@ -169,6 +169,7 @@ struct ActivePort {
 pub struct SerialService {
     sessions: Arc<Mutex<HashMap<String, ActivePort>>>,
     events: EventBus,
+    telemetry_enabled: Arc<AtomicBool>,
 }
 
 impl SerialService {
@@ -176,7 +177,12 @@ impl SerialService {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             events,
+            telemetry_enabled: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_telemetry_enabled(&self, enabled: bool) {
+        self.telemetry_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn list_ports(&self) -> Vec<PortInfo> {
@@ -243,6 +249,8 @@ impl SerialService {
         let run_flag = Arc::clone(&running);
         let events = self.events.clone();
         let port_key = port_name.to_string();
+        let port_arc: Arc<str> = Arc::from(port_name);
+        let telemetry_enabled = Arc::clone(&self.telemetry_enabled);
         let sessions = Arc::clone(&self.sessions);
 
         self.sessions.lock().unwrap().insert(
@@ -262,35 +270,45 @@ impl SerialService {
         });
 
         thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut line_acc = String::new();
+            let mut buf = [0u8; 8192];
+            let mut line_acc = String::with_capacity(1024);
             while run_flag.load(Ordering::Relaxed) {
                 match reader.read(&mut buf) {
                     Ok(n) if n > 0 => {
                         let ts = now_ms();
-                        let slice = buf[..n].to_vec();
+                        let shared_bytes: Arc<[u8]> = Arc::from(&buf[..n]);
                         events.emit(BackendEvent::SerialRx(SerialRxEvent {
-                            port: port_key.clone(),
-                            data: slice.clone(),
+                            port: Arc::clone(&port_arc),
+                            data: Arc::clone(&shared_bytes),
                             timestamp_ms: ts,
                         }));
-                        // Telemetry extraction
-                        let text = String::from_utf8_lossy(&slice);
-                        line_acc.push_str(&text);
-                        if line_acc.len() > 8192 {
-                            line_acc.clear();
-                        }
-                        let mut pts = Vec::new();
-                        while let Some(pos) = line_acc.find('\n') {
-                            let line = line_acc[..pos].to_string();
-                            line_acc.drain(..=pos);
-                            pts.extend(parse_telemetry_line(&line, ts));
-                        }
-                        if !pts.is_empty() {
-                            events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                port: port_key.clone(),
-                                points: pts,
-                            }));
+                        // O(N) telemetry extraction (skipped when disabled)
+                        if telemetry_enabled.load(Ordering::Relaxed) {
+                            let text = String::from_utf8_lossy(&shared_bytes);
+                            line_acc.push_str(&text);
+                            if line_acc.len() > 16384 {
+                                line_acc.clear();
+                            }
+                            if let Some(last_nl) = line_acc.rfind('\n') {
+                                let mut pts = Vec::new();
+                                for line in line_acc[..last_nl].split('\n') {
+                                    pts.extend(parse_telemetry_line(line, ts));
+                                }
+                                let rem_start = last_nl + 1;
+                                if rem_start < line_acc.len() {
+                                    let tail = line_acc[rem_start..].to_string();
+                                    line_acc.clear();
+                                    line_acc.push_str(&tail);
+                                } else {
+                                    line_acc.clear();
+                                }
+                                if !pts.is_empty() {
+                                    events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                                        port: port_key.clone(),
+                                        points: pts,
+                                    }));
+                                }
+                            }
                         }
                     }
                     Ok(_) => {}

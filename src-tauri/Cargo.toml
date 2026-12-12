@@ -56,3 +56,9 @@ opt-level = "s"
 strip = true
 panic = "abort"
 
+[profile.release.package.hil-desktop-core]
+opt-level = 3
+
+[profile.release.package.hil-debug-core]
+opt-level = 3
+

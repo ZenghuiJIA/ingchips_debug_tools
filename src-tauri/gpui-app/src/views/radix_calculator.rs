@@ -1,10 +1,10 @@
-use gpui::{div, prelude::*, px, rgb, Context, Entity, Window};
+use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Entity, Subscription, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::checksum::{
     checksum8, crc16_ccitt, crc16_modbus, crc32_ieee, parse_hex_bytes, xor8,
@@ -12,18 +12,70 @@ use hil_desktop_core::checksum::{
 
 pub struct RadixCalculatorView {
     pub value: u32,
+    value_input: Entity<InputState>,
     hex_payload_input: Entity<InputState>,
     crc_summary: String,
+    copy_notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn parse_u32_flexible(raw: &str) -> Option<u32> {
+    let s = raw.trim().replace('_', "");
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        u32::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        u32::from_str_radix(oct, 8).ok()
+    } else if s.starts_with('-') {
+        s.parse::<i32>().ok().map(|v| v as u32)
+    } else {
+        s.parse::<u32>()
+            .ok()
+            .or_else(|| u32::from_str_radix(&s, 16).ok())
+    }
 }
 
 impl RadixCalculatorView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入数值 (支持 0x20004FB0 / 115200 / 0b1010 / -1) 按 Enter 应用")
+        });
         let hex_payload_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入 HEX 字节流计算校验 (如 01 03 00 00 00 02)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入 HEX 字节流计算校验 (如 01 03 00 00 00 02) 按 Enter"));
+
+        let sub1 = cx.subscribe_in(&value_input, window, |this, input, ev: &InputEvent, _window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let raw = input.read(cx).value().to_string();
+                if let Some(v) = parse_u32_flexible(&raw) {
+                    this.value = v;
+                    this.copy_notice = Some(format!("已应用数值 0x{:08X}", v));
+                } else {
+                    this.copy_notice = Some("无法解析数值格式".into());
+                }
+                cx.notify();
+            }
+        });
+        let sub2 = cx.subscribe_in(&hex_payload_input, window, |this, input, ev: &InputEvent, _window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let txt = input.read(cx).value().to_string();
+                let target = if txt.trim().is_empty() { "01 03 00 00 00 02" } else { txt.as_str() };
+                this.recompute_crc(target);
+                cx.notify();
+            }
+        });
+
         let mut this = Self {
             value: 0x2000_4FB0,
+            value_input,
             hex_payload_input,
             crc_summary: String::new(),
+            copy_notice: None,
+            _subscriptions: vec![sub1, sub2],
         };
         this.recompute_crc("01 03 00 00 00 02");
         this
@@ -66,24 +118,38 @@ impl Render for RadixCalculatorView {
         let f32_val = f32::from_bits(self.value);
         let signed = self.value as i32;
 
+        let hex_str = format!("0x{:08X}", self.value);
+        let dec_str = format!("{} / {}", self.value, signed);
+        let oct_str = format!("0o{:o}", self.value);
+        let f32_str = format!("{:.6e}", f32_val);
+        let mono = theme.mono_font_family.clone();
+
         v_flex()
             .size_full()
             .bg(bg)
             .p_4()
-            .gap_4()
+            .gap_3()
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .child("嵌入式程序员进制转换 & 实时校验计算器 (32-bit)"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .child("嵌入式程序员进制转换 & 实时校验计算器 (32-bit)"),
+                            )
+                            .when_some(self.copy_notice.clone(), |this, note| {
+                                this.child(Tag::success().xsmall().child(note))
+                            }),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_1p5()
                             .child(Button::new("calc-shl").xsmall().label("<< 1").on_click(cx.listener(|this, _, _, cx| {
                                 this.value = this.value.wrapping_shl(1);
                                 cx.notify();
@@ -106,14 +172,49 @@ impl Render for RadixCalculatorView {
                             }))),
                     ),
             )
-            // Synchronized representations
+            // Direct Value Input + Presets
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(Input::new(&self.value_input).small()))
+                    .child(
+                        Button::new("calc-apply")
+                            .small()
+                            .primary()
+                            .label("应用数值")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let raw = this.value_input.read(cx).value().to_string();
+                                if let Some(v) = parse_u32_flexible(&raw) {
+                                    this.value = v;
+                                    this.copy_notice = Some(format!("已应用 0x{:08X}", v));
+                                } else {
+                                    this.copy_notice = Some("无法解析数值".into());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(Button::new("pre-sram").xsmall().ghost().label("0x20000000").on_click(cx.listener(|this, _, _, cx| {
+                        this.value = 0x2000_0000;
+                        cx.notify();
+                    })))
+                    .child(Button::new("pre-periph").xsmall().ghost().label("0x40001000").on_click(cx.listener(|this, _, _, cx| {
+                        this.value = 0x4000_1000;
+                        cx.notify();
+                    })))
+                    .child(Button::new("pre-all1").xsmall().ghost().label("0xFFFFFFFF").on_click(cx.listener(|this, _, _, cx| {
+                        this.value = 0xFFFF_FFFF;
+                        cx.notify();
+                    }))),
+            )
+            // Synchronized representations with 1-click copy
             .child(
                 h_flex()
                     .gap_3()
-                    .child(radix_card("HEX", format!("0x{:08X}", self.value), rgb(0x10b981).into(), card_bg, border, muted_fg))
-                    .child(radix_card("DEC (u32 / i32)", format!("{} / {}", self.value, signed), rgb(0x38bdf8).into(), card_bg, border, muted_fg))
-                    .child(radix_card("OCT", format!("0o{:o}", self.value), rgb(0xf59e0b).into(), card_bg, border, muted_fg))
-                    .child(radix_card("IEEE-754 Float32", format!("{:.6e}", f32_val), rgb(0xa855f7).into(), card_bg, border, muted_fg)),
+                    .child(radix_card("copy-hex", "HEX", hex_str.clone(), rgb(0x10b981).into(), card_bg, border, muted_fg, mono.clone(), cx))
+                    .child(radix_card("copy-dec", "DEC (u32 / i32)", dec_str, rgb(0x38bdf8).into(), card_bg, border, muted_fg, mono.clone(), cx))
+                    .child(radix_card("copy-oct", "OCT", oct_str, rgb(0xf59e0b).into(), card_bg, border, muted_fg, mono.clone(), cx))
+                    .child(radix_card("copy-f32", "IEEE-754 Float32", f32_str, rgb(0xa855f7).into(), card_bg, border, muted_fg, mono.clone(), cx)),
             )
             // 32-bit Interactive Bit Toggle Grid (2 rows of 16 bits)
             .child(
@@ -181,24 +282,29 @@ impl RadixCalculatorView {
         border: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
         h_flex().gap_1().children((low..=high).rev().map(|bit| {
             let is_set = ((self.value >> bit) & 1) == 1;
+            let nibble_gap = bit != low && bit % 4 == 0;
             v_flex()
                 .items_center()
                 .gap_0p5()
-                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{}", bit)))
+                .when(nibble_gap, |this| this.mr_2())
+                .child(div().text_size(px(10.)).font_family(mono.clone()).text_color(cx.theme().muted_foreground).child(format!("{}", bit)))
                 .child(
                     div()
                         .id(("bit-btn", bit as usize))
-                        .w(px(32.))
+                        .w(px(30.))
                         .h(px(28.))
                         .rounded_sm()
                         .border_1()
                         .border_color(if is_set { accent } else { border })
                         .bg(if is_set { accent.opacity(0.22) } else { cx.theme().background })
+                        .hover(|s| s.border_color(accent).bg(accent.opacity(0.32)))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .font_family(mono.clone())
                         .text_xs()
                         .font_semibold()
                         .text_color(if is_set { accent } else { cx.theme().muted_foreground })
@@ -214,13 +320,17 @@ impl RadixCalculatorView {
 }
 
 fn radix_card(
+    btn_id: &'static str,
     title: &'static str,
     val: String,
     accent: gpui::Hsla,
     card_bg: gpui::Hsla,
     border: gpui::Hsla,
     muted_fg: gpui::Hsla,
+    mono: gpui::SharedString,
+    cx: &mut Context<RadixCalculatorView>,
 ) -> impl IntoElement {
+    let copy_val = val.clone();
     v_flex()
         .flex_1()
         .p_3()
@@ -229,6 +339,22 @@ fn radix_card(
         .border_1()
         .border_color(border)
         .bg(card_bg)
-        .child(div().text_xs().text_color(muted_fg).child(title))
-        .child(div().text_sm().font_semibold().text_color(accent).child(val))
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(div().text_xs().text_color(muted_fg).child(title))
+                .child(
+                    Button::new(btn_id)
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                            this.copy_notice = Some(format!("已复制 {}", title));
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(div().font_family(mono).text_sm().font_semibold().text_color(accent).child(val))
 }
