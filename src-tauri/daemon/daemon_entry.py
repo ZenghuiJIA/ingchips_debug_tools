@@ -3794,19 +3794,22 @@ DIRECT_TOOL_METHODS = [
 ]
 
 
-def wrap_tool_result(payload: Any) -> Dict[str, Any]:
-    """把工具原始返回值包装成紧凑 MCP CallToolResult（省去缩进空白，降低管道负载与 Agent Token 消耗）。"""
+def wrap_tool_result(payload: Any, tool_name: str = "tool", max_chars: Optional[int] = None) -> Dict[str, Any]:
+    """把工具原始返回值包装成紧凑 MCP CallToolResult，并施加 Token 预算防爆仓保护。"""
+    from mcp_ai_tools import DEFAULT_MAX_CHARS, apply_token_budget
     text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    budget = DEFAULT_MAX_CHARS if max_chars is None else int(max_chars)
+    text = apply_token_budget(text, tool_name, budget)
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
 def wrap_tool_error(error: Any, tool_name: str = "tool") -> Dict[str, Any]:
-    """工具级失败按 MCP 约定用 isError 上报，而不是 JSON-RPC error。"""
+    """工具级失败按 MCP 约定用 isError 上报，并自动附带面向 AI 的自愈修复建议 (hint)。"""
     if isinstance(error, ResourceBusyError):
-        text = json.dumps(error.payload, ensure_ascii=False)
-    else:
-        text = f"{tool_name}: {error}"
-    return {"content": [{"type": "text", "text": text}], "isError": True}
+        text = json.dumps(error.payload, ensure_ascii=False, separators=(",", ":"))
+        return {"content": [{"type": "text", "text": text}], "isError": True}
+    from mcp_ai_tools import build_actionable_error
+    return build_actionable_error(error, tool_name)
 
 
 _HIL_RUNNER = None
@@ -3835,6 +3838,11 @@ def hil_run(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
 def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
     """Dispatch tool call to corresponding handler."""
+    from mcp_ai_tools import COMPACT_TOOL_NAMES, dispatch_compact_tool
+    if name in COMPACT_TOOL_NAMES:
+        return dispatch_compact_tool(
+            name, arguments, dispatch_tool, _PersistentProbePool, PyOCDController, SerialController
+        )
     if name=='acknowledge_flash_recovery':
         from flash_control import acknowledge_recovery
         return acknowledge_recovery(arguments['probe_id'],arguments.get('confirmation'))
@@ -4357,6 +4365,19 @@ def main():
         start_parent_watchdog(parent_pid)
 
     from concurrent.futures import ThreadPoolExecutor
+    from mcp_ai_tools import COMPACT_MCP_TOOLS, MCP_AI_INSTRUCTIONS
+
+    # Profile selection: default 'compact' (8 routed AI-friendly tools, ~80% fewer tokens);
+    # pass --mcp-profile=full or AI_HIL_MCP_PROFILE=full to expose all 54 legacy flat tools.
+    mcp_profile = os.environ.get("AI_HIL_MCP_PROFILE", "compact").strip().lower()
+    for i, arg in enumerate(sys.argv):
+        if arg.startswith("--mcp-profile="):
+            mcp_profile = arg.split("=", 1)[1].strip().lower()
+        elif arg == "--mcp-profile" and i + 1 < len(sys.argv):
+            mcp_profile = sys.argv[i + 1].strip().lower()
+    active_mcp_tools = MCP_TOOLS if mcp_profile == "full" else COMPACT_MCP_TOOLS
+    logger.info(f"MCP profile='{mcp_profile}' exposing {len(active_mcp_tools)} tools (all 54 legacy names remain callable).")
+
     stdout_lock = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-rpc")
 
@@ -4371,8 +4392,9 @@ def main():
             if method_val in ("tools/call", "call_tool"):
                 tool_name = params_val.get("name")
                 tool_args = params_val.get("arguments") or {}
+                max_chars = tool_args.get("max_chars")
                 try:
-                    res = wrap_tool_result(dispatch_tool(tool_name, tool_args))
+                    res = wrap_tool_result(dispatch_tool(tool_name, tool_args), tool_name=tool_name or "tool", max_chars=max_chars)
                 except Exception as tool_error:
                     logger.error(f"Tool '{tool_name}' failed: {tool_error}")
                     res = wrap_tool_error(tool_error, tool_name)
@@ -4397,8 +4419,9 @@ def main():
         try:
             line = sys.stdin.readline()
             if not line:
-                # EOF: Parent process closed pipe, release USB probe leases cleanly before exit
-                logger.info("stdin closed (EOF), releasing probes and exiting daemon.")
+                # EOF: Drain in-flight tasks, release USB probe leases cleanly before exit
+                logger.info("stdin closed (EOF), draining in-flight tasks and releasing probes.")
+                executor.shutdown(wait=True)
                 _PersistentProbePool.release_all()
                 os._exit(0)
 
@@ -4426,6 +4449,7 @@ def main():
 
             # Lightweight protocol methods answer immediately on main thread (never blocked by slow flash/analysis)
             if method in ("shutdown", "exit"):
+                executor.shutdown(wait=True)
                 _PersistentProbePool.release_all()
                 write_response({"jsonrpc": "2.0", "result": "ok", "id": req_id})
                 logger.info("Explicit shutdown requested via RPC. Exiting.")
@@ -4438,13 +4462,14 @@ def main():
                         "protocolVersion": requested or MCP_DEFAULT_PROTOCOL_VERSION,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
+                        "instructions": MCP_AI_INSTRUCTIONS,
                     },
                     "id": req_id,
                 })
             elif method == "ping":
                 write_response({"jsonrpc": "2.0", "result": {}, "id": req_id})
             elif method == "tools/list" or method == "list_tools":
-                write_response({"jsonrpc": "2.0", "result": {"tools": MCP_TOOLS}, "id": req_id})
+                write_response({"jsonrpc": "2.0", "result": {"tools": active_mcp_tools}, "id": req_id})
             else:
                 executor.submit(handle_tool_async, req_id, method, params)
 
