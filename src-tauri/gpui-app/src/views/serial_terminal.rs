@@ -307,16 +307,28 @@ impl SerialSessionPane {
                         return;
                     }
                     rx_bytes_ref.fetch_add(rx.data.len(), Ordering::Relaxed);
-                    tty_ref.lock().unwrap().feed_bytes(&rx.data);
-                    let text_owned = String::from_utf8_lossy(&rx.data).into_owned();
+                    // Cap single-chunk TTY feed & log preview length to prevent UI layout stall under binary floods
+                    let tty_slice = if rx.data.len() > 4096 { &rx.data[..4096] } else { &rx.data };
+                    tty_ref.lock().unwrap().feed_bytes(tty_slice);
+                    let raw_text = String::from_utf8_lossy(if rx.data.len() > 512 { &rx.data[..512] } else { &rx.data });
+                    let text_owned = if rx.data.len() > 512 {
+                        format!("{} ... (+{} B)", raw_text, rx.data.len() - 512)
+                    } else {
+                        raw_text.into_owned()
+                    };
                     let mut q = logs_ref.lock().unwrap();
                     if q.len() >= MAX_LOG_LINES {
                         q.pop_front();
                     }
+                    let stored_raw: Arc<[u8]> = if rx.data.len() > 4096 {
+                        Arc::from(&rx.data[..4096])
+                    } else {
+                        Arc::clone(&rx.data)
+                    };
                     q.push_back(Arc::new(LogEntry {
                         direction: "RX",
                         text: text_owned.clone().into(),
-                        raw: Arc::clone(&rx.data),
+                        raw: stored_raw,
                         timestamp_ms: rx.timestamp_ms,
                     }));
                     if trig1_ref.load(Ordering::Relaxed) && text_owned.contains("READY") {

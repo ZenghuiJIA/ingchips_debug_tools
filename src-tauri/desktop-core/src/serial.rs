@@ -470,8 +470,8 @@ impl SerialService {
         });
 
         thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            let mut line_acc = String::with_capacity(1024);
+            let mut buf = [0u8; 32768];
+            let mut line_acc = String::with_capacity(4096);
             while run_flag.load(Ordering::Relaxed) {
                 match reader.read(&mut buf) {
                     Ok(n) if n > 0 => {
@@ -482,31 +482,39 @@ impl SerialService {
                             data: Arc::clone(&shared_bytes),
                             timestamp_ms: ts,
                         }));
-                        // O(N) telemetry extraction (skipped when disabled)
+                        // O(N) telemetry extraction: supports both VOFA+ JustFloat binary & FireWater/CSV/KV/JSON
                         if telemetry_enabled.load(Ordering::Relaxed) {
-                            let text = String::from_utf8_lossy(&shared_bytes);
-                            line_acc.push_str(&text);
-                            if line_acc.len() > 16384 {
-                                line_acc.clear();
-                            }
-                            if let Some(last_nl) = line_acc.rfind('\n') {
-                                let mut pts = Vec::new();
-                                for line in line_acc[..last_nl].split('\n') {
-                                    pts.extend(parse_telemetry_line(line, ts));
-                                }
-                                let rem_start = last_nl + 1;
-                                if rem_start < line_acc.len() {
-                                    let tail = line_acc[rem_start..].to_string();
+                            let jf_pts = parse_justfloat_frames(&shared_bytes, ts);
+                            if !jf_pts.is_empty() {
+                                events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                                    port: port_key.clone(),
+                                    points: jf_pts,
+                                }));
+                            } else {
+                                let text = String::from_utf8_lossy(&shared_bytes);
+                                line_acc.push_str(&text);
+                                if line_acc.len() > 8192 {
+                                    // Drop runaway non-newline binary flood safely
                                     line_acc.clear();
-                                    line_acc.push_str(&tail);
-                                } else {
-                                    line_acc.clear();
-                                }
-                                if !pts.is_empty() {
-                                    events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                        port: port_key.clone(),
-                                        points: pts,
-                                    }));
+                                } else if let Some(last_nl) = line_acc.rfind('\n') {
+                                    let mut pts = Vec::new();
+                                    for line in line_acc[..last_nl].split('\n') {
+                                        pts.extend(parse_telemetry_line(line, ts));
+                                    }
+                                    let rem_start = last_nl + 1;
+                                    if rem_start < line_acc.len() {
+                                        let tail = line_acc[rem_start..].to_string();
+                                        line_acc.clear();
+                                        line_acc.push_str(&tail);
+                                    } else {
+                                        line_acc.clear();
+                                    }
+                                    if !pts.is_empty() {
+                                        events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                                            port: port_key.clone(),
+                                            points: pts,
+                                        }));
+                                    }
                                 }
                             }
                         }
@@ -555,6 +563,9 @@ impl SerialService {
     }
 
     pub fn send(&self, port_name: &str, data: &[u8]) -> Result<usize, String> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         let writer = {
             let guard = self.sessions.lock().unwrap();
             let sess = guard
@@ -568,7 +579,10 @@ impl SerialService {
         match writer {
             Ok(phys) => {
                 let mut w = phys.lock().unwrap();
-                w.write_all(data).map_err(|e| format!("发送失败: {}", e))?;
+                // Chunk large payloads (4KB) to avoid OS driver TX buffer stalls
+                for chunk in data.chunks(4096) {
+                    w.write_all(chunk).map_err(|e| format!("发送失败: {}", e))?;
+                }
                 let _ = w.flush();
                 Ok(data.len())
             }
@@ -613,14 +627,15 @@ impl SerialService {
             return;
         }
         let text = String::from_utf8_lossy(data);
+        let mut batch = Vec::new();
         for line in text.lines() {
-            let pts = parse_telemetry_line(line, ts);
-            if !pts.is_empty() {
-                self.events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                    port: port_name.to_string(),
-                    points: pts,
-                }));
-            }
+            batch.extend(parse_telemetry_line(line, ts));
+        }
+        if !batch.is_empty() {
+            self.events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                port: port_name.to_string(),
+                points: batch,
+            }));
         }
     }
 

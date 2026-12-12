@@ -206,7 +206,12 @@ impl TtyScreenBuffer {
                         self.cursor_at_line_start = false;
                     }
                     if let Some(cur) = self.lines.last_mut() {
-                        cur.push(other);
+                        if cur.len() >= 2048 {
+                            self.push_newline();
+                        }
+                        if let Some(cur2) = self.lines.last_mut() {
+                            cur2.push(other);
+                        }
                     }
                 }
             }

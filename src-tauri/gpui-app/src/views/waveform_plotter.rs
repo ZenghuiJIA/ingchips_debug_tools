@@ -15,12 +15,51 @@ use hil_desktop_core::{
 };
 use std::collections::VecDeque;
 use std::f64::consts::PI;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_POINTS: usize = 600;
+const MAX_POINTS: usize = 4000;
+const MAX_CHANNELS: usize = 24;
 const CHANNEL_COLORS: [u32; 5] = [0x10b981, 0x06b6d4, 0xf59e0b, 0xf43f5e, 0xa855f7];
+
+/// Configurable waveform UI refresh rate presets (20Hz .. Unlimited).
+const REFRESH_PRESETS: [(&str, u64); 7] = [
+    ("20Hz", 50),
+    ("30Hz", 33),
+    ("50Hz", 20),
+    ("60Hz", 16),
+    ("120Hz", 8),
+    ("240Hz", 4),
+    ("无限制", 1),
+];
+
+/// Peak-preserving Min-Max decimation so high-rate streams (up to 4000 pts @ 240Hz/Unlimited)
+/// never stall GPU path tessellation while preserving every transient spike.
+fn decimate_minmax(values: &[f64], max_buckets: usize) -> Vec<f64> {
+    if values.len() <= max_buckets * 2 {
+        return values.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_buckets * 2);
+    let step = values.len() as f64 / max_buckets as f64;
+    for b in 0..max_buckets {
+        let start = (b as f64 * step) as usize;
+        let end = (((b + 1) as f64 * step) as usize).min(values.len()).max(start + 1);
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &v in &values[start..end] {
+            if v < lo { lo = v; }
+            if v > hi { hi = v; }
+        }
+        if lo.is_finite() && hi.is_finite() {
+            out.push(lo);
+            if (hi - lo).abs() > 1e-12 {
+                out.push(hi);
+            }
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct ChannelSeries {
@@ -79,6 +118,7 @@ pub struct WaveformPlotterView {
     protocol_idx: usize,
     selected_dsp_ch: usize,
     window_points_idx: usize,
+    refresh_rate_idx: Arc<AtomicU8>,
     cached_kpi: (String, String, String, String),
     cached_fft_bins: Vec<(f64, f64)>,
     last_dsp_eval: Option<Instant>,
@@ -113,7 +153,7 @@ impl WaveformPlotterView {
                 for pt in &wp.points {
                     if let Some(existing) = chs.iter_mut().find(|c| c.name == pt.channel) {
                         existing.push(pt.value);
-                    } else {
+                    } else if chs.len() < MAX_CHANNELS {
                         let color = CHANNEL_COLORS[chs.len() % CHANNEL_COLORS.len()];
                         let mut c = ChannelSeries::new(pt.channel.clone(), color);
                         c.push(pt.value);
@@ -124,10 +164,15 @@ impl WaveformPlotterView {
             }
         });
 
-        // Live serial telemetry wake-up loop (80ms)
+        let refresh_rate_idx = Arc::new(AtomicU8::new(3)); // Default 60Hz (16ms)
+        let rate_ref = Arc::clone(&refresh_rate_idx);
+
+        // Configurable refresh-rate wake-up loop (20Hz / 30Hz / 50Hz / 60Hz / 120Hz / 240Hz / Unlimited)
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let idx = (rate_ref.load(Ordering::Relaxed) as usize) % REFRESH_PRESETS.len();
+                let ms = REFRESH_PRESETS[idx].1;
+                cx.background_executor().timer(Duration::from_millis(ms)).await;
                 let keep = this
                     .update(cx, |view, cx| {
                         if !view.paused && view.data_dirty.swap(false, Ordering::AcqRel) {
@@ -156,6 +201,7 @@ impl WaveformPlotterView {
             protocol_idx: 0,
             selected_dsp_ch: 0,
             window_points_idx: 1, // 300 pts
+            refresh_rate_idx,
             cached_kpi: ("--".into(), "--".into(), "--".into(), "--".into()),
             cached_fft_bins: Vec::new(),
             last_dsp_eval: None,
@@ -246,8 +292,10 @@ impl Render for WaveformPlotterView {
             (-15.0, 15.0)
         };
 
-        let window_sizes = [100usize, 300, 600];
-        let win_pts = window_sizes[self.window_points_idx];
+        let window_sizes = [100usize, 300, 600, 1500, 3000];
+        let win_pts = window_sizes[self.window_points_idx % window_sizes.len()];
+        let rate_idx = (self.refresh_rate_idx.load(Ordering::Relaxed) as usize) % REFRESH_PRESETS.len();
+        let rate_label = REFRESH_PRESETS[rate_idx].0;
         let primary_ch = snapshot
             .get(self.selected_dsp_ch)
             .filter(|c| !c.values.is_empty())
@@ -281,14 +329,15 @@ impl Render for WaveformPlotterView {
         let (vpp_str, rms_str, mean_str, fft_str) = self.cached_kpi.clone();
         let fft_bins_snapshot = self.cached_fft_bins.clone();
 
-        // Single-pass visible trace extraction (eliminates full Vec<ChannelSeries> double-clone)
+        // Single-pass visible trace extraction with Min-Max peak-preserving decimation
         let paint_traces: Vec<(Hsla, Vec<f64>)> = snapshot
             .iter()
             .filter(|c| c.visible && c.values.len() >= 2)
             .map(|c| {
                 let total = c.values.len();
                 let skip = total.saturating_sub(win_pts);
-                (c.color, c.values.iter().skip(skip).copied().collect())
+                let raw_slice: Vec<f64> = c.values.iter().skip(skip).copied().collect();
+                (c.color, decimate_minmax(&raw_slice, 600))
             })
             .collect();
         let grid_color = border.opacity(0.45);
@@ -346,7 +395,17 @@ impl Render for WaveformPlotterView {
                                     .small()
                                     .label(format!("窗口: {} pts", win_pts))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.window_points_idx = (this.window_points_idx + 1) % 3;
+                                        this.window_points_idx = (this.window_points_idx + 1) % 5;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("wave-fps")
+                                    .small()
+                                    .label(format!("帧率: {}", rate_label))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = ((this.refresh_rate_idx.load(Ordering::Relaxed) as usize) + 1) % REFRESH_PRESETS.len();
+                                        this.refresh_rate_idx.store(next as u8, Ordering::Relaxed);
                                         cx.notify();
                                     })),
                             )

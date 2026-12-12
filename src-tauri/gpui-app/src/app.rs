@@ -10,8 +10,8 @@ use crate::{
     },
 };
 use gpui::{
-    div, img, prelude::*, px, rgb, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, Subscription, Window,
+    div, img, prelude::*, px, relative, rgb, Context, Entity, FocusHandle, Focusable, Hsla,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -40,6 +40,9 @@ pub struct MainApp {
     pub font_size_px: u8,
     pub show_settings: bool,
     pub show_quick_nav: bool,
+    settings_w: f32,
+    settings_h: f32,
+    is_resizing_settings: bool,
     pub rss_mb: f64,
     pub trim_notice: Option<String>,
     update_status: Option<String>,
@@ -187,6 +190,9 @@ impl MainApp {
             font_size_px,
             show_settings: false,
             show_quick_nav: false,
+            settings_w: 720.0,
+            settings_h: 640.0,
+            is_resizing_settings: false,
             rss_mb: metrics.total_rss_mb,
             trim_notice: None,
             update_status: None,
@@ -626,17 +632,43 @@ impl MainApp {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if !this.is_resizing_settings {
+                    return;
+                }
+                let vp = window.viewport_size();
+                let vw: f32 = vp.width.into();
+                let vh: f32 = vp.height.into();
+                let mx: f32 = ev.position.x.into();
+                let my: f32 = ev.position.y.into();
+                // Centered modal: width = 2 * (mx - vw/2), height = 2 * (my - vh/2)
+                this.settings_w = ((mx - vw * 0.5) * 2.0).clamp(520.0, (vw * 0.94).max(520.0));
+                this.settings_h = ((my - vh * 0.5) * 2.0).clamp(420.0, (vh * 0.92).max(420.0));
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.is_resizing_settings {
+                        this.is_resizing_settings = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.is_resizing_settings = false;
                     this.show_settings = false;
                     cx.notify();
                 }),
             )
             .child(
                 v_flex()
-                    .w(px(620.))
-                    .max_h(px(680.))
+                    .w(px(self.settings_w))
+                    .h(px(self.settings_h))
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.92))
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
@@ -648,6 +680,7 @@ impl MainApp {
                     // Modal Header
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px_5()
                             .py_3p5()
                             .justify_between()
@@ -675,33 +708,57 @@ impl MainApp {
                                     .child(
                                         v_flex()
                                             .child(div().text_sm().font_semibold().child("全局设置与高级引擎配置"))
-                                            .child(div().text_xs().text_color(theme.muted_foreground).child("语言 / 9 套深浅色主题 / 字号 / Debug 探针后端 (PyOCD & probe-rs)")),
+                                            .child(div().text_xs().text_color(theme.muted_foreground).child("拖动右下角 ↘ 可自由调整窗口大小 · 语言 / 主题 / 字号 / Debug 后端")),
                                     ),
                             )
                             .child(
-                                Button::new("close-settings-x")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_settings = false;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Button::new("settings-size-tog")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if self.settings_w > 820.0 { "标准尺寸" } else { "宽屏展开" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.settings_w > 820.0 {
+                                                    this.settings_w = 720.0;
+                                                    this.settings_h = 640.0;
+                                                } else {
+                                                    this.settings_w = 960.0;
+                                                    this.settings_h = 760.0;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("close-settings-x")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_settings = false;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
-                    // Modal Body (scrollable for smaller screens)
+                    // Modal Body (proper scroll wrapper so sections never squash/overlap)
                     .child(
-                        v_flex()
+                        div()
                             .id("settings-body-scroll")
                             .flex_1()
                             .overflow_y_scroll()
-                            .p_5()
-                            .gap_4()
-                            // 1. Language 3-column selector
                             .child(
                                 v_flex()
-                                    .gap_2()
-                                    .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("界面语言 (Language)"))
+                                    .p_5()
+                                    .gap_4()
+                                    // 1. Language 3-column selector
+                                    .child(
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .gap_2()
+                                            .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("界面语言 (Language)"))
                                     .child(
                                         h_flex()
                                             .gap_2()
@@ -849,44 +906,63 @@ impl MainApp {
                                 let cur_mode = self.backend.debug_probe.mode();
                                 let amber: Hsla = rgb(0xf59e0b).into();
                                 v_flex()
+                                    .flex_shrink_0()
                                     .gap_2()
                                     .child(
                                         h_flex()
                                             .justify_between()
                                             .items_center()
+                                            .flex_wrap()
+                                            .gap_1()
                                             .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child("高级设置 · Debug 探针后端引擎"))
-                                            .child(div().text_size(px(10.)).text_color(amber).child("probe-rs 模式下 Flash 烧录自动回退 PyOCD")),
+                                            .child(div().text_size(px(10.5)).text_color(amber).child("probe-rs 模式下 Flash 烧录自动回退 PyOCD")),
                                     )
                                     .child(
-                                        h_flex()
+                                        v_flex()
                                             .gap_2()
                                             .children([DebugBackendMode::PyOcd, DebugBackendMode::ProbeRsHybrid].into_iter().enumerate().map(|(i, mode)| {
                                                 let active = cur_mode == mode;
-                                                v_flex()
+                                                h_flex()
                                                     .id(("dbg-backend-opt", i))
-                                                    .flex_1()
-                                                    .p_2p5()
-                                                    .gap_1()
+                                                    .flex_shrink_0()
+                                                    .w_full()
+                                                    .p_3()
+                                                    .gap_3()
+                                                    .items_center()
+                                                    .justify_between()
                                                     .rounded_lg()
                                                     .cursor_pointer()
                                                     .border_1()
                                                     .border_color(if active { emerald } else { theme.border })
                                                     .bg(if active { emerald.opacity(0.12) } else { theme.background })
-                                                    .hover(|s| s.border_color(emerald.opacity(0.6)))
+                                                    .hover(|s| s.border_color(emerald.opacity(0.65)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.backend.debug_probe.set_mode(mode);
                                                         this.persist_config();
-                                                        this.backend.notify_info(format!("已切换 Debug 探针后端: {}", mode.label()));
+                                                        this.backend.notify_success(format!("已切换 Debug 探针后端: {}", mode.label()));
                                                         cx.notify();
                                                     }))
                                                     .child(
-                                                        h_flex()
-                                                            .justify_between()
-                                                            .items_center()
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .gap_1()
                                                             .child(div().text_xs().font_bold().text_color(if active { emerald } else { theme.foreground }).child(mode.label()))
-                                                            .when(active, |this| this.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(emerald))),
+                                                            .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(mode.description())),
                                                     )
-                                                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(mode.description()))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .border_1()
+                                                            .border_color(if active { emerald } else { theme.border })
+                                                            .bg(if active { emerald.opacity(0.18) } else { theme.secondary })
+                                                            .text_size(px(11.))
+                                                            .font_semibold()
+                                                            .text_color(if active { emerald } else { theme.muted_foreground })
+                                                            .child(if active { "● 已启用" } else { "○ 启用" }),
+                                                    )
                                             })),
                                     )
                             })
@@ -994,10 +1070,12 @@ impl MainApp {
                                             ),
                                     ),
                             ),
+                            ),
                     )
-                    // Modal Footer
+                    // Modal Footer + Bottom-Right Drag Resize Grip
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px_5()
                             .py_3()
                             .justify_between()
@@ -1017,14 +1095,39 @@ impl MainApp {
                                     })),
                             )
                             .child(
-                                Button::new("close-settings")
-                                    .small()
-                                    .primary()
-                                    .label(tr(self.locale, "close"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_settings = false;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("close-settings")
+                                            .small()
+                                            .primary()
+                                            .label(tr(self.locale, "close"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_settings = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-resize-grip")
+                                            .px_1p5()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_nwse_resize()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .hover(|s| s.text_color(theme.primary).bg(theme.accent))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.is_resizing_settings = true;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("↘"),
+                                    ),
                             ),
                     ),
             )
