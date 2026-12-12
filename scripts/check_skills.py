@@ -46,13 +46,23 @@ def main() -> int:
         "set_serial_lines",
         "reconfigure_serial",
         "include_tx",
+        "hil_probe",
+        "hil_diagnose",
+        "hil_serial",
+        "hil_flash",
+        "hil_svd",
+        "hil_test",
+        "hil_analyze",
+        "hil_stream",
+        "batch_read_mem",
+        "send_and_expect",
     ]
     missing_kw = [kw for kw in required_keywords if kw not in canonical_text]
     if missing_kw:
-        print(f"[check_skills] ERROR: Required bridge guidance missing from SKILL.md: {missing_kw}")
+        print(f"[check_skills] ERROR: Required bridge/compact guidance missing from SKILL.md: {missing_kw}")
         return 1
 
-    print(f"[check_skills] OK ({len(tool_names)} MCP tools documented, canonical == mirror)")
+    print(f"[check_skills] OK ({len(tool_names)} legacy + 8 compact MCP tools documented, canonical == mirror)")
     return 0
 
 

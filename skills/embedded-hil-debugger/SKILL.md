@@ -8,12 +8,33 @@ description: >-
 
 # Embedded HIL Debugger & Hardware MCP Skill
 
-## 0. UI 硬件桥与协作/锁定模式（必须先遵守）
+## 0. AI 优先路由：8 合 1 Compact 工具集（默认启用，省 69% Token）
 
-MCP 与桌面 UI 共享同一个 Rust `SerialManager` 与环形捕获源 (`Capture`)。开始任何串口或硬件操作前，优先调用 `get_ui_state` 查看实时会话与权限（`control_mode`、`capabilities`）：
+MCP Server 默认运行在 **`compact` AI 友好模式**（仅暴露 **8 个高内聚路由工具**，带 `annotations` 只读/写标注；如需传统 54 个扁平工具列表，启动时传 `--mcp-profile=full` 或设置 `AI_HIL_MCP_PROFILE=full`，且全部 54 个旧工具名在 `tools/call` 中始终 100% 向后兼容）。
+
+**优先使用以下单轮复合工具，把多轮硬件排查压缩为 1 轮**：
+
+| Compact 工具 | 标注 | 核心 `action` 与 AI 提速用法 |
+| --- | --- | --- |
+| `hil_diagnose` | `readOnlyHint` | **一键板级体检**：1 次调用同时返回在线探针、串口列表、Cortex-M 寄存器、HardFault CFSR/HFSR/BFAR 译码与串口尾部日志 |
+| `hil_probe` | SWD 读写 | `list` / `read_mem` / **`batch_read_mem`**（1 次读多段不连续地址，默认 `format="hexdump"` 省 70% Token，也支持 `u32` / `b64` / `raw`）/ `write_mem` / `write_byte` / `core_regs` / `reset` / `dump` / `load` |
+| `hil_serial` | 串口协同 | `list` / `open` / `close` / `send` / `read` / **`send_and_expect`**（发指令并后台轮询等待正则/关键词回复，免多轮轮询）/ `snapshot` / `reset` / `lines` / `reconfigure` / `ui_state` |
+| `hil_flash` | `destructiveHint` | `flash` / `inspect` / `merge_bin` / `merge_hex` / `recover` |
+| `hil_svd` | 外设寄存器 | `devices` / `peripherals` / `registers` / `read` / `read_all` / `write` / `write_field` / `import_pack` |
+| `hil_test` | HIL 编排 | `validate` / `run` / `status` / `events` / `report` / `stop` |
+| `hil_analyze` | `readOnlyHint` | `capabilities` / `resources` / `symbols` / `rtos` / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` |
+| `hil_stream` | 实时流控制 | `start_rtt` / `stop_rtt` / `start_jscope` / `stop_jscope`（SWD 操作前须先停止活跃流） |
+
+**Token 预算与自引导错误约定**：
+- 所有工具返回默认施加 `max_chars=8000` 保护；超长内容自动保留头尾关键摘要并将完整内容落盘至 `full_output_path`（可传 `max_chars` 参数按需调整）。
+- 工具报错（`isError=true`）会自动附带可操作恢复建议 `hint`（例如 RTT 占探针提示先 `hil_stream(action="stop_rtt")`、未对齐写提示 4 字节对齐），下一轮直接按 `hint` 自愈。
+
+## 0.1 UI 硬件桥与协作/锁定模式（必须先遵守）
+
+MCP 与原生 GPUI 桌面 UI 共享同一个 Rust `SerialManager` 与环形捕获源 (`Capture`)。开始任何串口或硬件操作前，优先调用 `hil_serial(action="ui_state")`（或 `get_ui_state`）查看实时会话与权限（`control_mode`、`capabilities`）：
 
 1. **优先二进制入口**：
-   - Windows：优先连接 Rust 原生 `hil-native.exe --mode stdio-mcp`
+   - Windows：优先连接 Rust 原生 `hil-native.exe --mode stdio-mcp`（或 `bin/hil-daemon.exe`）
    - Linux：优先连接 Rust 原生 `hil-native --mode stdio-mcp`（或 `/usr/bin/hil-native --mode stdio-mcp`）
    - 原生 runtime 直接处理串口桥接、UI 共享、快照、离线分析与 HIL 计划；仅当需要 PyOCD/J-Link、CMSIS-Pack、SVD 等 Python 能力时，才自动拉起 `hil-python-worker`。
 
@@ -22,7 +43,7 @@ MCP 与桌面 UI 共享同一个 Rust `SerialManager` 与环形捕获源 (`Captu
    - **协同挂载 (`open_serial_port`)**：
      - `access_mode="observe"`：只读附加到桌面 UI 已打开串口。
      - `access_mode="control"` 或 `"shared"`：当串口已由 UI 以相同波特率打开且允许协同控制时，以共享读写模式附加（不会抢占或关闭 UI 连接）；当端口尚未打开时，由桌面桥代开并同步显示到 UI；无 UI 运行时则由 MCP 独立打开。若端口已以不同波特率打开，需调用 `reconfigure_serial` 在线修改，禁止静默重配置。
-   - **发送与硬件控制同步**：在 `shared` 模式下，MCP 调用 `send_serial_data`、`set_serial_lines`（实时控制 `DTR` / `RTS`）、`reconfigure_serial`（在线修改波特率 / 数据位 / 停止位 / 校验位）及 `reset_serial` 均通过 Rust 串行事务锁 (`transaction`) 排队执行，并实时将 TX 日志、引脚指示灯与波特率变更推送回 Vue UI 界面。
+   - **发送与硬件控制同步**：在 `shared` 模式下，MCP 调用 `send_serial_data`、`set_serial_lines`（实时控制 `DTR` / `RTS`）、`reconfigure_serial`（在线修改波特率 / 数据位 / 停止位 / 校验位）及 `reset_serial` 均通过 Rust 串行事务锁 (`transaction`) 排队执行，并实时将 TX 日志、引脚指示灯与波特率变更推送回 GPUI 桌面界面。
    - **非破坏性分离 (`close_serial_port`)**：当目标串口由 UI 持有（`ui_attached=true`）时，MCP 调用 `close_serial_port` 仅分离 MCP 附着句柄 (`status: "detached"`)，保持桌面端串口连接不断开；仅 MCP 独立打开的串口会被物理关闭 (`status: "closed"`)。
    - **UI 只读保护 (`resource_busy`)**：若用户在 UI 点击切换为 **MCP 只读保护 (`MCP Locked`)**，或串口正在执行请求事务/固件烧录，所有写入/控制调用均会明确返回结构化 `resource_busy`（`isError=true`），此时 **禁止重试抢占**，仅保留 `get_ui_state`、`get_serial_snapshot` 和 `read_serial_data` 只读访问。
 
@@ -30,11 +51,11 @@ MCP 与桌面 UI 共享同一个 Rust `SerialManager` 与环形捕获源 (`Captu
    - 探针与 RTS/DTR 复位遵守各自租赁/接线核对契约；不要因 `list_probes` 返回设备就假设独占。
    - `get_serial_snapshot` 带有 `session_id`、`latest_seq` 和 `gap` 时，必须如实报告会话切换或环形缓冲覆盖。
 
-推荐的 AI 调试顺序是：`get_ui_state` → `list_probes` / `list_serial_ports` → 按 `control_mode` 选择只读观测或协同控制 → 核对所有权与返回结果。
+推荐的 AI 调试顺序是：`hil_diagnose`（一键体检）或 `hil_serial(action="ui_state")` → 按 `control_mode` 选择只读观测或 `batch_read_mem` / `send_and_expect` 协同控制 → 核对所有权与返回结果。
 
 本 Skill 为 AI 助手提供针对 ARM Cortex-M 单片机硬件在环（Hardware-in-the-Loop, HIL）调试、固件烧录、寄存器级状态提取与硬故障（HardFault）根因分析的专业指引与标准操作规程。
 
-通过连接至宿主机的 **DAPLink / CMSIS-DAP / J-Link** 调试器（均使用 PyOCD 引擎驱动），AI 助手可以直接通过 MCP 工具调用底层硬件物理接口，执行无侵入式的 SWD 调试与自动化测试。
+通过连接至宿主机的 **DAPLink / CMSIS-DAP / J-Link** 调试器（支持 PyOCD 常驻会话池与原生 `probe-rs` 混合高速模式），AI 助手可以直接通过 MCP 工具调用底层硬件物理接口，执行无侵入式的 SWD 调试与自动化测试。
 
 ---
 
