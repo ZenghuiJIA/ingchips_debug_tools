@@ -1,11 +1,12 @@
 use crate::i18n::loc_text;
-use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Entity, Hsla, Window};
+use gpui::{div, prelude::*, px, rgb, ClipboardItem, Context, Entity, Hsla, Subscription, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Icon, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::DesktopBackend;
 use serde_json::json;
@@ -354,13 +355,39 @@ pub struct PyocdFlasherView {
     pack_path: Option<String>,
     target_idx: usize,
     swd_clock_idx: usize,
+    target_select: Entity<SelectState<Vec<String>>>,
+    clock_select: Entity<SelectState<Vec<String>>>,
     logs: Vec<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PyocdFlasherView {
     pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let firmware_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("点击「选择固件」或粘贴固件路径 (.bin / .hex / .elf / .axf)...")
+        });
+        let target_items: Vec<String> = TARGET_MCUS.iter().map(|s| (*s).to_string()).collect();
+        let target_select = cx.new(|cx| SelectState::new(target_items, Some(IndexPath::default().row(0)), window, cx));
+        let clock_items: Vec<String> = vec!["100 kHz".into(), "1 MHz".into(), "4 MHz".into(), "10 MHz".into()];
+        let clock_select = cx.new(|cx| SelectState::new(clock_items, Some(IndexPath::default().row(2)), window, cx));
+        let t_sub = cx.subscribe_in(&target_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                if let Some(pos) = TARGET_MCUS.iter().position(|t| *t == chosen.as_str()) {
+                    this.target_idx = pos;
+                }
+                cx.notify();
+            }
+        });
+        let c_sub = cx.subscribe_in(&clock_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.swd_clock_idx = match chosen.as_str() {
+                    "100 kHz" => 0,
+                    "1 MHz" => 1,
+                    "4 MHz" => 2,
+                    _ => 3,
+                };
+                cx.notify();
+            }
         });
         Self {
             backend,
@@ -369,7 +396,10 @@ impl PyocdFlasherView {
             pack_path: None,
             target_idx: 0,
             swd_clock_idx: 2,
+            target_select,
+            clock_select,
             logs: vec!["[SWD] 支持 CMSIS-DAP / DAPLink / SEGGER J-Link，固件格式 .bin / .hex / .elf / .axf".into()],
+            _subscriptions: vec![t_sub, c_sub],
         }
     }
 }
@@ -379,7 +409,6 @@ impl Render for PyocdFlasherView {
         let theme = cx.theme();
         let amber: Hsla = rgb(0xf59e0b).into();
         let clocks = ["100 kHz", "1 MHz", "4 MHz", "10 MHz"];
-        let target_mcu = TARGET_MCUS[self.target_idx];
 
         v_flex()
             .size_full()
@@ -458,14 +487,8 @@ impl Render for PyocdFlasherView {
                         }
                         cx.notify();
                     })))
-                    .child(Button::new("swd-target").small().label(format!("Target: {}", target_mcu)).on_click(cx.listener(|this, _, _, cx| {
-                        this.target_idx = (this.target_idx + 1) % TARGET_MCUS.len();
-                        cx.notify();
-                    })))
-                    .child(Button::new("swd-clk").small().label(clocks[self.swd_clock_idx]).on_click(cx.listener(|this, _, _, cx| {
-                        this.swd_clock_idx = (this.swd_clock_idx + 1) % 4;
-                        cx.notify();
-                    })))
+                    .child(div().w(px(135.)).child(Select::new(&self.target_select).small()))
+                    .child(div().w(px(100.)).child(Select::new(&self.clock_select).small()))
                     .child(Button::new("swd-pack").small().label(if self.pack_path.is_some() { "已加载 .pack" } else { "导入 CMSIS-Pack" }).on_click(cx.listener(|this, _, _, cx| {
                         let backend = this.backend.clone();
                         cx.spawn(async move |view, cx| {

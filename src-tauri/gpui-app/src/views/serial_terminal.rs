@@ -9,8 +9,9 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
     checksum::{format_hex_bytes, ChecksumAlgo},
@@ -27,7 +28,41 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_LOG_LINES: usize = 2000;
-const BAUD_RATES: [u32; 6] = [9600, 38400, 115200, 230400, 460800, 921600];
+const BAUD_PRESETS: [(&str, u32); 13] = [
+    ("1200", 1_200),
+    ("2400", 2_400),
+    ("4800", 4_800),
+    ("9600", 9_600),
+    ("115200", 115_200),
+    ("460800", 460_800),
+    ("921600", 921_600),
+    ("1M (1000000)", 1_000_000),
+    ("1152000", 1_152_000),
+    ("1.5M (1500000)", 1_500_000),
+    ("2M (2000000)", 2_000_000),
+    ("4M (4000000)", 4_000_000),
+    ("8M (8000000)", 8_000_000),
+];
+
+/// Parse custom baud rate strings including shorthand suffixes like `1M`, `1.5M`, `2M`, `4M`, `8M`, `115.2k`.
+fn parse_custom_baud(raw: &str) -> Option<u32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let val_f = if let Some(num) = s.strip_suffix('m') {
+        num.trim().parse::<f64>().ok()? * 1_000_000.0
+    } else if let Some(num) = s.strip_suffix('k') {
+        num.trim().parse::<f64>().ok()? * 1_000.0
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    if val_f.is_finite() && (300.0..=12_000_000.0).contains(&val_f) {
+        Some(val_f.round() as u32)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitMode {
@@ -153,9 +188,15 @@ pub struct SerialSessionPane {
     ports: Vec<PortInfo>,
     selected_port_idx: usize,
     active_port_filter: Arc<Mutex<Option<String>>>,
+    port_select: Entity<SelectState<Vec<String>>>,
     baud_idx: usize,
+    baud_custom_mode: bool,
+    baud_select: Entity<SelectState<Vec<String>>>,
     custom_baud_input: Entity<InputState>,
     framing: SerialFraming,
+    framing_select: Entity<SelectState<Vec<String>>>,
+    eol_select: Entity<SelectState<Vec<String>>>,
+    crc_select: Entity<SelectState<Vec<String>>>,
     is_connected: Arc<AtomicBool>,
     dtr: bool,
     rts: bool,
@@ -240,7 +281,7 @@ impl SerialSessionPane {
         });
         let net_stop_flag = Arc::new(AtomicBool::new(false));
         let net_tx_sender = Arc::new(Mutex::new(None));
-        let custom_baud_input = cx.new(|cx| InputState::new(window, cx).placeholder("自定义波特率"));
+        let custom_baud_input = cx.new(|cx| InputState::new(window, cx).placeholder("如 74880 或 3M"));
         let trig_kw_input = cx.new(|cx| InputState::new(window, cx).placeholder("匹配关键词 (如 OK)"));
         let trig_reply_input = cx.new(|cx| InputState::new(window, cx).placeholder("自动回复 (可选)"));
         let widget_tpl_input = cx.new(|cx| InputState::new(window, cx).placeholder("模板 (如 SERVO={{val}})"));
@@ -251,6 +292,48 @@ impl SerialSessionPane {
         } else {
             preferred_port_idx % ports.len()
         };
+        let port_items: Vec<String> = if ports.is_empty() {
+            vec!["无可用串口".into()]
+        } else {
+            ports.iter().map(|p| p.display_label()).collect()
+        };
+        let port_select = cx.new(|cx| {
+            SelectState::new(
+                port_items,
+                Some(IndexPath::default().row(selected_port_idx)),
+                window,
+                cx,
+            )
+        });
+        let mut baud_items: Vec<String> = BAUD_PRESETS.iter().map(|(lbl, _)| (*lbl).to_string()).collect();
+        baud_items.push("自定义...".into());
+        let baud_select = cx.new(|cx| {
+            SelectState::new(baud_items, Some(IndexPath::default().row(4)), window, cx) // default 115200
+        });
+        let framing_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["8N1".into(), "8E1".into(), "8O1".into(), "8N2".into()],
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let eol_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["CRLF".into(), "LF".into(), "CR".into(), "RAW".into(), "HEX".into()],
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let crc_select = cx.new(|cx| {
+            SelectState::new(
+                vec!["无校验".into(), "SUM8".into(), "XOR8".into(), "CRC16-Modbus".into(), "CRC16-CCITT".into(), "CRC32".into()],
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
         let initial_port_name = ports.get(selected_port_idx).map(|p| p.port_name.clone());
         let active_port_filter = Arc::new(Mutex::new(initial_port_name));
 
@@ -459,6 +542,90 @@ impl SerialSessionPane {
         let rtu = build_rtu_request(1, ModbusFunction::ReadHoldingRegisters, 0, 2);
         let modbus_preview = format!("RTU: {}", format_hex_bytes(&rtu));
 
+        let port_sub = cx.subscribe_in(&port_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                if let Some(pos) = this.ports.iter().position(|p| p.display_label() == *chosen) {
+                    this.disconnect_if_open();
+                    this.selected_port_idx = pos;
+                    *this.active_port_filter.lock().unwrap() = Some(this.ports[pos].port_name.clone());
+                    cx.notify();
+                }
+            }
+        });
+        let baud_sub = cx.subscribe_in(&baud_select, window, |this, _, ev: &SelectEvent<Vec<String>>, window, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                if chosen == "自定义..." {
+                    this.baud_custom_mode = true;
+                    this.custom_baud_input.update(cx, |inp, cx| inp.focus(window, cx));
+                } else if let Some(pos) = BAUD_PRESETS.iter().position(|(lbl, _)| *lbl == chosen.as_str()) {
+                    this.baud_custom_mode = false;
+                    this.baud_idx = pos;
+                    if this.is_connected.load(Ordering::Relaxed) && this.transport == SessionTransport::Serial {
+                        this.disconnect_if_open();
+                        this.toggle_connection(cx);
+                        return;
+                    }
+                }
+                cx.notify();
+            }
+        });
+        let custom_baud_sub = cx.subscribe_in(&custom_baud_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                if let Some(b) = parse_custom_baud(&this.custom_baud_input.read(cx).value()) {
+                    this.backend.notify_info(format!("自定义波特率已设为 {} bps", b));
+                    if this.is_connected.load(Ordering::Relaxed) && this.transport == SessionTransport::Serial {
+                        this.disconnect_if_open();
+                        this.toggle_connection(cx);
+                        return;
+                    }
+                } else {
+                    this.backend.notify_warn("无效波特率 (支持 300..12000000 或 1M/1.5M/2M/4M/8M)");
+                }
+                cx.notify();
+            }
+        });
+        let framing_sub = cx.subscribe_in(&framing_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.framing = match chosen.as_str() {
+                    "8E1" => SerialFraming::E81,
+                    "8O1" => SerialFraming::O81,
+                    "8N2" => SerialFraming::N82,
+                    _ => SerialFraming::N81,
+                };
+                if this.is_connected.load(Ordering::Relaxed) && this.transport == SessionTransport::Serial {
+                    this.disconnect_if_open();
+                    this.toggle_connection(cx);
+                    return;
+                }
+                cx.notify();
+            }
+        });
+        let eol_sub = cx.subscribe_in(&eol_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.line_ending = match chosen.as_str() {
+                    "LF" => LineEnding::Lf,
+                    "CR" => LineEnding::Cr,
+                    "RAW" => LineEnding::Raw,
+                    "HEX" => LineEnding::Hex,
+                    _ => LineEnding::Crlf,
+                };
+                cx.notify();
+            }
+        });
+        let crc_sub = cx.subscribe_in(&crc_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.checksum_algo = match chosen.as_str() {
+                    "SUM8" => ChecksumAlgo::Sum8,
+                    "XOR8" => ChecksumAlgo::Xor8,
+                    "CRC16-Modbus" => ChecksumAlgo::Crc16Modbus,
+                    "CRC16-CCITT" => ChecksumAlgo::Crc16Ccitt,
+                    "CRC32" => ChecksumAlgo::Crc32,
+                    _ => ChecksumAlgo::None,
+                };
+                cx.notify();
+            }
+        });
+
         Self {
             tab_id,
             backend,
@@ -470,9 +637,15 @@ impl SerialSessionPane {
             ports,
             selected_port_idx,
             active_port_filter,
-            baud_idx: 2, // 115200
+            port_select,
+            baud_idx: 4, // 115200
+            baud_custom_mode: false,
+            baud_select,
             custom_baud_input,
             framing: SerialFraming::N81,
+            framing_select,
+            eol_select,
+            crc_select,
             is_connected,
             dtr: false,
             rts: false,
@@ -584,7 +757,7 @@ impl SerialSessionPane {
             modbus_preview,
             status_msg: None,
             sub_id,
-            _subscriptions: vec![cmd_sub],
+            _subscriptions: vec![cmd_sub, port_sub, baud_sub, custom_baud_sub, framing_sub, eol_sub, crc_sub],
         }
     }
 
@@ -592,7 +765,7 @@ impl SerialSessionPane {
         match self.transport {
             SessionTransport::Serial => {
                 if let Some(p) = self.ports.get(self.selected_port_idx) {
-                    format!("{} @ {}", p.port_name, BAUD_RATES[self.baud_idx])
+                    format!("{} @ {}", p.port_name, BAUD_PRESETS[self.baud_idx % BAUD_PRESETS.len()].1)
                 } else {
                     format!("会话 #{} (未选串口)", self.tab_id)
                 }
@@ -621,11 +794,21 @@ impl SerialSessionPane {
         }
     }
 
-    pub fn refresh_ports(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_ports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ports = self.backend.serial.list_ports();
         if self.selected_port_idx >= self.ports.len() {
             self.selected_port_idx = 0;
         }
+        let items: Vec<String> = if self.ports.is_empty() {
+            vec!["无可用串口".into()]
+        } else {
+            self.ports.iter().map(|p| p.display_label()).collect()
+        };
+        let sel = self.selected_port_idx;
+        self.port_select.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            s.set_selected_index(Some(IndexPath::default().row(sel)), window, cx);
+        });
         *self.active_port_filter.lock().unwrap() =
             self.ports.get(self.selected_port_idx).map(|p| p.port_name.clone());
         self.push_sys_log(format!("串口扫描完成：发现 {} 个可用设备", self.ports.len()));
@@ -1144,15 +1327,12 @@ impl SerialSessionPane {
             cx.notify();
             return;
         };
-        let custom_baud = self
-            .custom_baud_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|&b| (300..=12_000_000).contains(&b));
-        let baud = custom_baud.unwrap_or(BAUD_RATES[self.baud_idx]);
+        let custom_baud = if self.baud_custom_mode {
+            parse_custom_baud(&self.custom_baud_input.read(cx).value())
+        } else {
+            None
+        };
+        let baud = custom_baud.unwrap_or(BAUD_PRESETS[self.baud_idx % BAUD_PRESETS.len()].1);
         match self.backend.serial.open_with_framing(&port.port_name, baud, self.framing, port.is_daplink) {
             Ok(()) => {
                 *self.active_port_filter.lock().unwrap() = Some(port.port_name.clone());
@@ -2345,37 +2525,8 @@ impl SerialSessionPane {
                     .gap_1p5()
                     .items_center()
                     .child(div().flex_1().child(Input::new(&self.cmd_input).xsmall()))
-                    .child(
-                        Button::new(("eol", id_base))
-                            .xsmall()
-                            .label(self.line_ending.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.line_ending = match this.line_ending {
-                                    LineEnding::Crlf => LineEnding::Lf,
-                                    LineEnding::Lf => LineEnding::Cr,
-                                    LineEnding::Cr => LineEnding::Raw,
-                                    LineEnding::Raw => LineEnding::Hex,
-                                    LineEnding::Hex => LineEnding::Crlf,
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(("crc", id_base))
-                            .xsmall()
-                            .label(self.checksum_algo.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.checksum_algo = match this.checksum_algo {
-                                    ChecksumAlgo::None => ChecksumAlgo::Sum8,
-                                    ChecksumAlgo::Sum8 => ChecksumAlgo::Xor8,
-                                    ChecksumAlgo::Xor8 => ChecksumAlgo::Crc16Modbus,
-                                    ChecksumAlgo::Crc16Modbus => ChecksumAlgo::Crc16Ccitt,
-                                    ChecksumAlgo::Crc16Ccitt => ChecksumAlgo::Crc32,
-                                    ChecksumAlgo::Crc32 => ChecksumAlgo::None,
-                                };
-                                cx.notify();
-                            })),
-                    )
+                    .child(div().w(px(76.)).child(Select::new(&self.eol_select).xsmall()))
+                    .child(div().w(px(108.)).child(Select::new(&self.crc_select).xsmall()))
                     .child(
                         h_flex()
                             .gap_0p5()
@@ -2463,17 +2614,11 @@ impl Render for SerialSessionPane {
         let id_base = self.tab_id * 100;
         let connected = self.is_connected.load(Ordering::Relaxed);
 
-        let current_port_label: SharedString = self
-            .ports
-            .get(self.selected_port_idx)
-            .map(|p| p.display_label().into())
-            .unwrap_or_else(|| "无物理串口".into());
         let current_is_dap = self
             .ports
             .get(self.selected_port_idx)
             .map(|p| p.is_daplink)
             .unwrap_or(false);
-        let current_baud = BAUD_RATES[self.baud_idx];
 
         v_flex()
             .size_full()
@@ -2497,49 +2642,19 @@ impl Render for SerialSessionPane {
                             .items_center()
                             .flex_wrap()
                             .when(self.transport == SessionTransport::Serial, |this| {
-                                this.child(
-                                    Button::new(("port-cyc", id_base))
-                                        .xsmall()
-                                        .label(current_port_label.clone())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.ports.is_empty() {
-                                                this.disconnect_if_open();
-                                                this.selected_port_idx = (this.selected_port_idx + 1) % this.ports.len();
-                                                *this.active_port_filter.lock().unwrap() = this
-                                                    .ports
-                                                    .get(this.selected_port_idx)
-                                                    .map(|p| p.port_name.clone());
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("port-ref", id_base))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Redo2)
-                                        .on_click(cx.listener(|this, _, _, cx| this.refresh_ports(cx))),
-                                )
-                                .child(
-                                    Button::new(("baud-cyc", id_base))
-                                        .xsmall()
-                                        .label(format!("{} bps", current_baud))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.baud_idx = (this.baud_idx + 1) % BAUD_RATES.len();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(div().w(px(92.)).child(Input::new(&self.custom_baud_input).xsmall()))
-                                .child(
-                                    Button::new(("framing-cyc", id_base))
-                                        .xsmall()
-                                        .ghost()
-                                        .label(self.framing.label())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.framing = this.framing.next();
-                                            cx.notify();
-                                        })),
-                                )
+                                this.child(div().w(px(195.)).child(Select::new(&self.port_select).xsmall()))
+                                    .child(
+                                        Button::new(("port-ref", id_base))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Redo2)
+                                            .on_click(cx.listener(|this, _, window, cx| this.refresh_ports(window, cx))),
+                                    )
+                                    .child(div().w(px(126.)).child(Select::new(&self.baud_select).xsmall()))
+                                    .when(self.baud_custom_mode, |this| {
+                                        this.child(div().w(px(96.)).child(Input::new(&self.custom_baud_input).xsmall()))
+                                    })
+                                    .child(div().w(px(68.)).child(Select::new(&self.framing_select).xsmall()))
                             })
                             .when(self.transport != SessionTransport::Serial, |this| {
                                 this.child(

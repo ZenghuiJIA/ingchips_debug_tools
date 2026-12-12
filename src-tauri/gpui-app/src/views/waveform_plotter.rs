@@ -1,13 +1,14 @@
 use crate::i18n::Locale;
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, rgb, size, Bounds, ClipboardItem, Context, Hsla,
-    PathBuilder, Window,
+    canvas, div, fill, point, prelude::*, px, rgb, size, Bounds, ClipboardItem, Context, Entity,
+    Hsla, PathBuilder, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
     dsp::{compute_fft, measure_waveform},
@@ -119,14 +120,18 @@ pub struct WaveformPlotterView {
     selected_dsp_ch: usize,
     window_points_idx: usize,
     refresh_rate_idx: Arc<AtomicU8>,
+    win_select: Entity<SelectState<Vec<String>>>,
+    fps_select: Entity<SelectState<Vec<String>>>,
+    proto_select: Entity<SelectState<Vec<String>>>,
     cached_kpi: (String, String, String, String),
     cached_fft_bins: Vec<(f64, f64)>,
     last_dsp_eval: Option<Instant>,
     _sub_id: u64,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl WaveformPlotterView {
-    pub fn new(backend: DesktopBackend, locale: Locale, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: DesktopBackend, locale: Locale, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let channels = Arc::new(Mutex::new(vec![
             ChannelSeries::new("CH1_Sin", CHANNEL_COLORS[0]),
             ChannelSeries::new("CH2_Cos", CHANNEL_COLORS[1]),
@@ -167,6 +172,45 @@ impl WaveformPlotterView {
         let refresh_rate_idx = Arc::new(AtomicU8::new(3)); // Default 60Hz (16ms)
         let rate_ref = Arc::clone(&refresh_rate_idx);
 
+        let win_items: Vec<String> = vec!["100 pts".into(), "300 pts".into(), "600 pts".into(), "1500 pts".into(), "3000 pts".into()];
+        let win_select = cx.new(|cx| SelectState::new(win_items, Some(IndexPath::default().row(1)), window, cx));
+        let fps_items: Vec<String> = REFRESH_PRESETS.iter().map(|(l, _)| (*l).to_string()).collect();
+        let fps_select = cx.new(|cx| SelectState::new(fps_items, Some(IndexPath::default().row(3)), window, cx));
+        let proto_items: Vec<String> = vec!["Auto (CSV/KV/JSON)".into(), "FireWater".into(), "JustFloat Binary".into(), "Custom Binary".into()];
+        let proto_select = cx.new(|cx| SelectState::new(proto_items, Some(IndexPath::default().row(0)), window, cx));
+
+        let win_sub = cx.subscribe_in(&win_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.window_points_idx = match chosen.as_str() {
+                    "100 pts" => 0,
+                    "300 pts" => 1,
+                    "600 pts" => 2,
+                    "1500 pts" => 3,
+                    _ => 4,
+                };
+                cx.notify();
+            }
+        });
+        let fps_sub = cx.subscribe_in(&fps_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                if let Some(pos) = REFRESH_PRESETS.iter().position(|(l, _)| *l == chosen.as_str()) {
+                    this.refresh_rate_idx.store(pos as u8, Ordering::Relaxed);
+                }
+                cx.notify();
+            }
+        });
+        let proto_sub = cx.subscribe_in(&proto_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                this.protocol_idx = match chosen.as_str() {
+                    "FireWater" => 1,
+                    "JustFloat Binary" => 2,
+                    "Custom Binary" => 3,
+                    _ => 0,
+                };
+                cx.notify();
+            }
+        });
+
         // Configurable refresh-rate wake-up loop (20Hz / 30Hz / 50Hz / 60Hz / 120Hz / 240Hz / Unlimited)
         cx.spawn(async move |this, cx| {
             loop {
@@ -202,10 +246,14 @@ impl WaveformPlotterView {
             selected_dsp_ch: 0,
             window_points_idx: 1, // 300 pts
             refresh_rate_idx,
+            win_select,
+            fps_select,
+            proto_select,
             cached_kpi: ("--".into(), "--".into(), "--".into(), "--".into()),
             cached_fft_bins: Vec::new(),
             last_dsp_eval: None,
             _sub_id: sub_id,
+            _subscriptions: vec![win_sub, fps_sub, proto_sub],
         }
     }
 
@@ -266,7 +314,6 @@ impl Render for WaveformPlotterView {
         let card_bg = theme.secondary;
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
-        let protocols = ["Auto (CSV/KV/JSON)", "FireWater", "JustFloat Binary", "Custom Binary"];
 
         let snapshot: Vec<ChannelSeries> = self.channels.lock().unwrap().clone();
 
@@ -294,8 +341,6 @@ impl Render for WaveformPlotterView {
 
         let window_sizes = [100usize, 300, 600, 1500, 3000];
         let win_pts = window_sizes[self.window_points_idx % window_sizes.len()];
-        let rate_idx = (self.refresh_rate_idx.load(Ordering::Relaxed) as usize) % REFRESH_PRESETS.len();
-        let rate_label = REFRESH_PRESETS[rate_idx].0;
         let primary_ch = snapshot
             .get(self.selected_dsp_ch)
             .filter(|c| !c.values.is_empty())
@@ -390,34 +435,9 @@ impl Render for WaveformPlotterView {
                                     }));
                                 if self.auto_scale { b.primary() } else { b }
                             })
-                            .child(
-                                Button::new("wave-win")
-                                    .small()
-                                    .label(format!("窗口: {} pts", win_pts))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.window_points_idx = (this.window_points_idx + 1) % 5;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("wave-fps")
-                                    .small()
-                                    .label(format!("帧率: {}", rate_label))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = ((this.refresh_rate_idx.load(Ordering::Relaxed) as usize) + 1) % REFRESH_PRESETS.len();
-                                        this.refresh_rate_idx.store(next as u8, Ordering::Relaxed);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("wave-proto")
-                                    .small()
-                                    .label(format!("协议: {}", protocols[self.protocol_idx]))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.protocol_idx = (this.protocol_idx + 1) % 4;
-                                        cx.notify();
-                                    })),
-                            )
+                            .child(div().w(px(102.)).child(Select::new(&self.win_select).small()))
+                            .child(div().w(px(90.)).child(Select::new(&self.fps_select).small()))
+                            .child(div().w(px(155.)).child(Select::new(&self.proto_select).small()))
                             .child({
                                 let b = Button::new("wave-fft-mode")
                                     .small()

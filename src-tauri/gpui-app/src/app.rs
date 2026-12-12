@@ -132,7 +132,7 @@ impl MainApp {
         });
 
         let terminal = cx.new(|cx| SerialTerminalView::new(backend.clone(), locale, window, cx));
-        let plotter = cx.new(|cx| WaveformPlotterView::new(backend.clone(), locale, cx));
+        let plotter = cx.new(|cx| WaveformPlotterView::new(backend.clone(), locale, window, cx));
         let ble_rf = cx.new(|_| BleRfHciConsoleView::new(backend.clone()));
         let flasher = cx.new(|cx| PyocdFlasherView::new(backend.clone(), window, cx));
         let merger = cx.new(|_| FirmwareMergerView::new(backend.clone()));
