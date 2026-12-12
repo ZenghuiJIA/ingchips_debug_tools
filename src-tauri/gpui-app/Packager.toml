@@ -22,3 +22,9 @@ resources = [
   { src = "../../packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack", target = "packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack" },
   { src = "../../LICENSE", target = "LICENSE" }
 ]
+
+[nsis]
+installMode = "both"
+installerIcon = "../icons/icon.ico"
+languages = ["SimpChinese", "TradChinese", "English"]
+displayLanguageSelector = true
