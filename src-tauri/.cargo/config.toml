@@ -1,0 +1,16 @@
+# Workspace Cargo build performance configuration
+# Note: Fast linkers (mold on Linux, lld-link on Windows) are enabled automatically in CI.
+# To enable locally without breaking machines that lack optional linkers, uncomment the block
+# matching your OS (or set CARGO_TARGET_* env vars / install `sccache`):
+#
+# [build]
+# rustc-wrapper = "sccache"
+#
+# [target.x86_64-pc-windows-msvc]
+# linker = "lld-link"
+#
+# [target.x86_64-unknown-linux-gnu]
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[net]
+git-fetch-with-cli = true

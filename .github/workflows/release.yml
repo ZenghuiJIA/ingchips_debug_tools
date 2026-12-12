@@ -70,6 +70,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: gpui-workspace-v1
+          cache-on-failure: true
+
+      - name: Enable lld-link if available
+        run: |
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
+            Write-Host "Using fast linker: lld-link"
+          }
 
       - name: Install cargo-binstall
         uses: taiki-e/install-action@v2
@@ -79,10 +88,10 @@ jobs:
       - name: Install cargo-packager
         run: cargo binstall -y cargo-packager
 
-      - name: Run Rust & GPUI headless UI tests
+      - name: Run Rust & GPUI headless UI tests (release profile reuse)
         working-directory: src-tauri
         run: |
-          cargo test -p hil-debug-core -p hil-runtime -p hil-desktop-core -p ai-hil-debugger-gpui --lib
+          cargo test --release -p hil-debug-core -p hil-runtime -p hil-desktop-core -p ai-hil-debugger-gpui --lib
 
       - name: Build & Package Windows Release (Portable ZIP + NSIS EXE + WiX MSI)
         run: |
@@ -137,7 +146,8 @@ jobs:
             patchelf \
             squashfs-tools \
             desktop-file-utils \
-            libfuse2t64
+            libfuse2t64 \
+            mold
 
       - uses: actions/setup-python@v6
         with:
@@ -151,6 +161,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: gpui-workspace-v1
+          cache-on-failure: true
+
+      - name: Enable mold fast linker
+        run: |
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Install cargo-binstall
         uses: taiki-e/install-action@v2
@@ -160,10 +176,10 @@ jobs:
       - name: Install cargo-packager
         run: cargo binstall -y cargo-packager
 
-      - name: Run Rust workspace unit tests
+      - name: Run Rust workspace unit tests (release profile reuse)
         working-directory: src-tauri
         run: |
-          cargo test -p hil-debug-core -p hil-runtime -p hil-desktop-core --lib
+          cargo test --release -p hil-debug-core -p hil-runtime -p hil-desktop-core --lib
 
       - name: Build & Package Linux Release (Portable tar.gz + DEB + AppImage)
         run: |

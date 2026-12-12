@@ -26,6 +26,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: gpui-workspace-v1
+          cache-on-failure: true
+
+      - name: Enable lld-link if available
+        run: |
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
+            Write-Host "Using fast linker: lld-link"
+          }
 
       - name: Rust check & tests (GPUI + Core + Runtime)
         working-directory: src-tauri
@@ -57,7 +66,8 @@ jobs:
             libssl-dev \
             libudev-dev \
             libusb-1.0-0-dev \
-            libhidapi-dev
+            libhidapi-dev \
+            mold
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,9 +77,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: gpui-workspace-v1
+          cache-on-failure: true
 
       - name: Rust check & tests (GPUI + Core + Runtime)
         working-directory: src-tauri
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           cargo check -p ai-hil-debugger-gpui --bin ai-hil-debugger-gpui
           cargo test -p hil-debug-core -p hil-runtime -p hil-desktop-core --lib
