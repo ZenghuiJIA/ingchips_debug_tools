@@ -374,6 +374,99 @@ impl AutoLogger {
     }
 }
 
+/// Orthogonal outgoing payload format (decoupled from line endings per Stage 1 Option A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxFormat {
+    Ascii,
+    Hex,
+}
+
+impl Default for TxFormat {
+    fn default() -> Self {
+        Self::Ascii
+    }
+}
+
+impl TxFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ascii => "ASCII",
+            Self::Hex => "HEX",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("HEX") {
+            Self::Hex
+        } else {
+            Self::Ascii
+        }
+    }
+}
+
+/// Orthogonal line-ending policy applied only when `TxFormat::Ascii` is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxEol {
+    Crlf,
+    Lf,
+    Cr,
+    None,
+}
+
+impl Default for TxEol {
+    fn default() -> Self {
+        Self::Crlf
+    }
+}
+
+impl TxEol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Crlf => "+CRLF",
+            Self::Lf => "+LF",
+            Self::Cr => "+CR",
+            Self::None => "无 (RAW)",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "+LF" | "LF" => Self::Lf,
+            "+CR" | "CR" => Self::Cr,
+            "RAW" | "NONE" | "无" | "无 (RAW)" => Self::None,
+            _ => Self::Crlf,
+        }
+    }
+}
+
+/// Encode outgoing payload with orthogonal `TxFormat` and `TxEol`.
+/// In `TxFormat::Hex`, `eol` is ignored; in `TxFormat::Ascii`, checksum precedes trailing EOL bytes.
+pub fn encode_tx_payload(
+    input: &str,
+    format: TxFormat,
+    eol: TxEol,
+    checksum: ChecksumAlgo,
+) -> Result<Vec<u8>, String> {
+    match format {
+        TxFormat::Hex => {
+            let mut bytes = parse_hex_bytes(input)?;
+            append_checksum(&mut bytes, checksum);
+            Ok(bytes)
+        }
+        TxFormat::Ascii => {
+            let mut bytes = input.as_bytes().to_vec();
+            append_checksum(&mut bytes, checksum);
+            match eol {
+                TxEol::Crlf => bytes.extend_from_slice(b"\r\n"),
+                TxEol::Lf => bytes.push(b'\n'),
+                TxEol::Cr => bytes.push(b'\r'),
+                TxEol::None => {}
+            }
+            Ok(bytes)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineEnding {
     Crlf,
@@ -731,23 +824,40 @@ impl CustomProtocolStreamDecoder {
         timestamp_ms: u64,
         force_enabled: bool,
     ) -> Vec<WaveformPoint> {
+        self.feed_extracting_unmatched(chunk, schema, timestamp_ms, force_enabled, false)
+            .0
+    }
+
+    /// Decode custom binary protocol frames and return `(decoded_points, unmatched_passthrough_bytes)`
+    /// so mixed streams in `TelemetryParserMode::Auto` never swallow co-located text/JustFloat data.
+    pub fn feed_extracting_unmatched(
+        &mut self,
+        chunk: &[u8],
+        schema: &CustomProtocolRxSchema,
+        timestamp_ms: u64,
+        force_enabled: bool,
+        include_header_crc: bool,
+    ) -> (Vec<WaveformPoint>, Vec<u8>) {
         if (!schema.enabled && !force_enabled) || schema.fields.is_empty() || schema.header.is_empty() {
             self.buf.clear();
-            return Vec::new();
+            return (Vec::new(), chunk.to_vec());
         }
         let frame_len = schema.frame_len();
         if frame_len == 0 || frame_len > 2048 {
-            return Vec::new();
+            return (Vec::new(), chunk.to_vec());
         }
         self.buf.extend_from_slice(chunk);
+        let mut unmatched = Vec::new();
         if self.buf.len() > 16_384 {
             let drain = self.buf.len() - 512;
+            unmatched.extend_from_slice(&self.buf[..drain]);
             self.buf.drain(..drain);
         }
         let mut pts = Vec::new();
         let mut cursor = 0usize;
         while cursor + frame_len <= self.buf.len() {
             if &self.buf[cursor..cursor + schema.header.len()] != schema.header.as_slice() {
+                unmatched.push(self.buf[cursor]);
                 cursor += 1;
                 continue;
             }
@@ -756,15 +866,22 @@ impl CustomProtocolStreamDecoder {
             let ck_end = payload_end + schema.checksum_len();
             let frame_end = ck_end + schema.tail.len();
             if !schema.tail.is_empty() && &self.buf[ck_end..frame_end] != schema.tail.as_slice() {
+                unmatched.push(self.buf[cursor]);
                 cursor += 1;
                 continue;
             }
             let payload = &self.buf[payload_start..payload_end];
             if schema.checksum != ChecksumAlgo::None {
-                let mut expected = payload.to_vec();
+                let crc_region = if include_header_crc {
+                    &self.buf[cursor..payload_end]
+                } else {
+                    payload
+                };
+                let mut expected = crc_region.to_vec();
                 append_checksum(&mut expected, schema.checksum);
-                let expected_ck = &expected[payload.len()..];
+                let expected_ck = &expected[crc_region.len()..];
                 if expected_ck != &self.buf[payload_end..ck_end] {
+                    unmatched.push(self.buf[cursor]);
                     cursor += 1;
                     continue;
                 }
@@ -803,10 +920,20 @@ impl CustomProtocolStreamDecoder {
             }
             cursor = frame_end;
         }
+        // Flush leading unmatched prefix up to potential partial header match at the tail of `self.buf`
+        while cursor < self.buf.len() {
+            let rem = &self.buf[cursor..];
+            let prefix_len = rem.len().min(schema.header.len());
+            if schema.header.starts_with(&rem[..prefix_len]) {
+                break;
+            }
+            unmatched.push(self.buf[cursor]);
+            cursor += 1;
+        }
         if cursor > 0 {
             self.buf.drain(..cursor);
         }
-        pts
+        (pts, unmatched)
     }
 }
 
@@ -816,6 +943,17 @@ pub fn encode_custom_protocol_frame(
     fields: &[CustomProtoField],
     checksum: ChecksumAlgo,
     tail_hex: &str,
+) -> Result<Vec<u8>, String> {
+    encode_custom_protocol_frame_with_options(header_hex, fields, checksum, tail_hex, false)
+}
+
+/// Encode a custom binary protocol frame with configurable checksum coverage (`include_header_crc`).
+pub fn encode_custom_protocol_frame_with_options(
+    header_hex: &str,
+    fields: &[CustomProtoField],
+    checksum: ChecksumAlgo,
+    tail_hex: &str,
+    include_header_crc: bool,
 ) -> Result<Vec<u8>, String> {
     let mut frame = if header_hex.trim().is_empty() {
         Vec::new()
@@ -844,9 +982,11 @@ pub fn encode_custom_protocol_frame(
         }
     }
     if checksum != ChecksumAlgo::None {
-        let mut ck_data = frame[payload_start..].to_vec();
+        let crc_start = if include_header_crc { 0 } else { payload_start };
+        let mut ck_data = frame[crc_start..].to_vec();
+        let orig_len = ck_data.len();
         append_checksum(&mut ck_data, checksum);
-        let ck_bytes = &ck_data[frame.len() - payload_start..];
+        let ck_bytes = &ck_data[orig_len..];
         frame.extend_from_slice(ck_bytes);
     }
     if !tail_hex.trim().is_empty() {
@@ -1133,6 +1273,138 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PortTelemetryOverride {
+    pub enabled: Option<bool>,
+    pub mode: Option<TelemetryParserMode>,
+    pub custom_rx_schema: Option<Option<CustomProtocolRxSchema>>,
+    pub include_header_crc: Option<bool>,
+}
+
+fn resolve_effective_port_telemetry(
+    port_key: &str,
+    overrides: &Mutex<HashMap<String, PortTelemetryOverride>>,
+    global_enabled: &AtomicBool,
+    global_mode: &AtomicU8,
+    global_schema: &Mutex<Option<CustomProtocolRxSchema>>,
+    global_header_crc: &AtomicBool,
+) -> (bool, TelemetryParserMode, Option<CustomProtocolRxSchema>, bool) {
+    let ov = overrides
+        .lock()
+        .ok()
+        .and_then(|g| g.get(port_key).cloned())
+        .unwrap_or_default();
+    let enabled = ov
+        .enabled
+        .unwrap_or_else(|| global_enabled.load(Ordering::Relaxed));
+    let mode = ov
+        .mode
+        .unwrap_or_else(|| TelemetryParserMode::from_u8(global_mode.load(Ordering::Relaxed)));
+    let schema = match ov.custom_rx_schema {
+        Some(s) => s,
+        None => global_schema.lock().ok().and_then(|g| g.clone()),
+    };
+    let include_header_crc = ov
+        .include_header_crc
+        .unwrap_or_else(|| global_header_crc.load(Ordering::Relaxed));
+    (enabled, mode, schema, include_header_crc)
+}
+
+fn dispatch_port_telemetry_chunk(
+    port_key: &str,
+    raw_bytes: &[u8],
+    fallback_decoded_text: &str,
+    ts: u64,
+    enabled: bool,
+    mode: TelemetryParserMode,
+    schema_opt: Option<&CustomProtocolRxSchema>,
+    include_header_crc: bool,
+    proto_dec: &mut CustomProtocolStreamDecoder,
+    jf_dec: &mut JustFloatStreamDecoder,
+    telemetry_utf8: &mut Utf8StreamCarry,
+    line_acc: &mut String,
+    events: &EventBus,
+) {
+    if !enabled {
+        return;
+    }
+    let mut passthrough_bytes: Option<Vec<u8>> = None;
+    if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::CustomBinary) {
+        if let Some(schema) = schema_opt {
+            let force = mode == TelemetryParserMode::CustomBinary;
+            if schema.enabled || force {
+                let (cpts, unmatched) = proto_dec.feed_extracting_unmatched(
+                    raw_bytes,
+                    schema,
+                    ts,
+                    force,
+                    include_header_crc,
+                );
+                if !cpts.is_empty() {
+                    events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                        port: port_key.to_string(),
+                        points: cpts,
+                    }));
+                }
+                // In Auto mode, do NOT `continue` and drop the remaining bytes in the same chunk!
+                passthrough_bytes = Some(unmatched);
+            }
+        }
+        if mode == TelemetryParserMode::CustomBinary {
+            return;
+        }
+    }
+
+    let rem_bytes: &[u8] = passthrough_bytes.as_deref().unwrap_or(raw_bytes);
+    if rem_bytes.is_empty() {
+        return;
+    }
+
+    let jf_pts = if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::JustFloat) {
+        jf_dec.feed(rem_bytes, ts)
+    } else {
+        Vec::new()
+    };
+    if !jf_pts.is_empty() {
+        events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+            port: port_key.to_string(),
+            points: jf_pts,
+        }));
+    } else if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::FireWater) {
+        let text_cow;
+        let text_for_lines = if passthrough_bytes.is_some() {
+            text_cow = telemetry_utf8.decode(rem_bytes);
+            text_cow.as_str()
+        } else {
+            fallback_decoded_text
+        };
+        line_acc.push_str(text_for_lines);
+        if let Some(last_nl) = line_acc.rfind('\n') {
+            let mut pts = Vec::new();
+            for line in line_acc[..last_nl].split('\n') {
+                pts.extend(parse_telemetry_line(line, ts));
+            }
+            let rem_start = last_nl + 1;
+            if rem_start < line_acc.len() {
+                let tail = line_acc[rem_start..].to_string();
+                line_acc.clear();
+                line_acc.push_str(&tail);
+            } else {
+                line_acc.clear();
+            }
+            if !pts.is_empty() {
+                events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
+                    port: port_key.to_string(),
+                    points: pts,
+                }));
+            }
+        }
+        if line_acc.len() > 8192 {
+            line_acc.clear();
+        }
+    }
+}
+
 enum PortWriter {
     Physical(Arc<Mutex<Box<dyn SerialPort>>>),
     Virtual { peer: String },
@@ -1140,6 +1412,7 @@ enum PortWriter {
 
 struct ActivePort {
     session_id: u64,
+    owner_tag: Option<String>,
     writer: PortWriter,
     running: Arc<AtomicBool>,
     reader_handle: Option<JoinHandle<()>>,
@@ -1162,6 +1435,8 @@ pub struct SerialService {
     telemetry_enabled: Arc<AtomicBool>,
     telemetry_mode: Arc<AtomicU8>,
     custom_rx_schema: Arc<Mutex<Option<CustomProtocolRxSchema>>>,
+    custom_include_header_crc: Arc<AtomicBool>,
+    port_telemetry: Arc<Mutex<HashMap<String, PortTelemetryOverride>>>,
     journal: Arc<Mutex<CaptureRing>>,
     vcom_tx: Mutex<SyncSender<VirtualLoopbackMsg>>,
 }
@@ -1171,6 +1446,9 @@ impl SerialService {
         let telemetry_enabled = Arc::new(AtomicBool::new(true));
         let telemetry_mode = Arc::new(AtomicU8::new(TelemetryParserMode::Auto as u8));
         let custom_rx_schema: Arc<Mutex<Option<CustomProtocolRxSchema>>> = Arc::new(Mutex::new(None));
+        let custom_include_header_crc = Arc::new(AtomicBool::new(false));
+        let port_telemetry: Arc<Mutex<HashMap<String, PortTelemetryOverride>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let journal = Arc::new(Mutex::new(CaptureRing::default()));
 
         // Dedicated bounded async loopback thread for VCOM0/VCOM1 with per-port decoders so
@@ -1180,6 +1458,8 @@ impl SerialService {
         let tel_vcom = Arc::clone(&telemetry_enabled);
         let mode_vcom = Arc::clone(&telemetry_mode);
         let schema_vcom = Arc::clone(&custom_rx_schema);
+        let hcrc_vcom = Arc::clone(&custom_include_header_crc);
+        let overrides_vcom = Arc::clone(&port_telemetry);
         let journal_vcom = Arc::clone(&journal);
         thread::Builder::new()
             .name("vcom-loopback-dispatcher".into())
@@ -1188,21 +1468,24 @@ impl SerialService {
                     jf: JustFloatStreamDecoder,
                     proto: CustomProtocolStreamDecoder,
                     utf8: Utf8StreamCarry,
+                    tel_utf8: Utf8StreamCarry,
                     line_acc: String,
                 }
                 let mut per_port: HashMap<String, PortDecoders> = HashMap::new();
                 while let Ok(msg) = vcom_rx.recv() {
-                    let dec = per_port.entry(msg.target_port.clone()).or_insert_with(|| PortDecoders {
+                    let port_key = normalize_port_key(&msg.target_port);
+                    let dec = per_port.entry(port_key.clone()).or_insert_with(|| PortDecoders {
                         jf: JustFloatStreamDecoder::new(),
                         proto: CustomProtocolStreamDecoder::new(),
                         utf8: Utf8StreamCarry::default(),
+                        tel_utf8: Utf8StreamCarry::default(),
                         line_acc: String::with_capacity(1024),
                     });
                     let decoded_text = dec.utf8.decode(&msg.data);
                     let payload: Arc<[u8]> = Arc::from(msg.data.clone().into_boxed_slice());
                     if let Ok(mut j) = journal_vcom.lock() {
                         j.push(
-                            &msg.target_port,
+                            &port_key,
                             "RX",
                             &msg.data,
                             decoded_text.clone(),
@@ -1210,62 +1493,33 @@ impl SerialService {
                         );
                     }
                     ev_vcom.emit(BackendEvent::SerialRx(SerialRxEvent {
-                        port: Arc::from(msg.target_port.as_str()),
+                        port: Arc::from(port_key.as_str()),
                         data: payload,
                         timestamp_ms: msg.timestamp_ms,
                     }));
-                    if tel_vcom.load(Ordering::Relaxed) {
-                        let mode = TelemetryParserMode::from_u8(mode_vcom.load(Ordering::Relaxed));
-                        if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::CustomBinary) {
-                            if let Some(schema) = schema_vcom.lock().ok().and_then(|g| g.clone()) {
-                                let force = mode == TelemetryParserMode::CustomBinary;
-                                if schema.enabled || force {
-                                    let cpts = dec.proto.feed_with_override(&msg.data, &schema, msg.timestamp_ms, force);
-                                    if !cpts.is_empty() {
-                                        ev_vcom.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                            port: msg.target_port.clone(),
-                                            points: cpts,
-                                        }));
-                                        continue;
-                                    }
-                                }
-                            }
-                            if mode == TelemetryParserMode::CustomBinary {
-                                continue;
-                            }
-                        }
-                        let jf_pts = if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::JustFloat) {
-                            dec.jf.feed(&msg.data, msg.timestamp_ms)
-                        } else {
-                            Vec::new()
-                        };
-                        if !jf_pts.is_empty() {
-                            ev_vcom.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                port: msg.target_port.clone(),
-                                points: jf_pts,
-                            }));
-                        } else if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::FireWater) {
-                            dec.line_acc.push_str(&decoded_text);
-                            let mut batch = Vec::new();
-                            if let Some(last_nl) = dec.line_acc.rfind('\n') {
-                                for line in dec.line_acc[..last_nl].split('\n') {
-                                    batch.extend(parse_telemetry_line(line, msg.timestamp_ms));
-                                }
-                                let rem = dec.line_acc[last_nl + 1..].to_string();
-                                dec.line_acc.clear();
-                                dec.line_acc.push_str(&rem);
-                            }
-                            if dec.line_acc.len() > 8192 {
-                                dec.line_acc.clear();
-                            }
-                            if !batch.is_empty() {
-                                ev_vcom.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                    port: msg.target_port.clone(),
-                                    points: batch,
-                                }));
-                            }
-                        }
-                    }
+                    let (en, mode, schema_opt, hcrc) = resolve_effective_port_telemetry(
+                        &port_key,
+                        &overrides_vcom,
+                        &tel_vcom,
+                        &mode_vcom,
+                        &schema_vcom,
+                        &hcrc_vcom,
+                    );
+                    dispatch_port_telemetry_chunk(
+                        &port_key,
+                        &msg.data,
+                        &decoded_text,
+                        msg.timestamp_ms,
+                        en,
+                        mode,
+                        schema_opt.as_ref(),
+                        hcrc,
+                        &mut dec.proto,
+                        &mut dec.jf,
+                        &mut dec.tel_utf8,
+                        &mut dec.line_acc,
+                        &ev_vcom,
+                    );
                 }
             })
             .ok();
@@ -1277,6 +1531,8 @@ impl SerialService {
             telemetry_enabled,
             telemetry_mode,
             custom_rx_schema,
+            custom_include_header_crc,
+            port_telemetry,
             journal,
             vcom_tx: Mutex::new(vcom_tx),
         }
@@ -1296,6 +1552,65 @@ impl SerialService {
 
     pub fn set_custom_protocol_rx_schema(&self, schema: Option<CustomProtocolRxSchema>) {
         *self.custom_rx_schema.lock().unwrap_or_else(|e| e.into_inner()) = schema;
+    }
+
+    pub fn set_custom_protocol_include_header_crc(&self, include_header: bool) {
+        self.custom_include_header_crc
+            .store(include_header, Ordering::Relaxed);
+    }
+
+    pub fn set_port_telemetry_enabled(&self, port_name: &str, enabled: bool) {
+        let key = normalize_port_key(port_name);
+        self.port_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .enabled = Some(enabled);
+    }
+
+    pub fn set_port_telemetry_mode(&self, port_name: &str, mode: TelemetryParserMode) {
+        let key = normalize_port_key(port_name);
+        self.port_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .mode = Some(mode);
+    }
+
+    pub fn set_port_custom_protocol_rx_schema(
+        &self,
+        port_name: &str,
+        schema: Option<CustomProtocolRxSchema>,
+        include_header_crc: bool,
+    ) {
+        let key = normalize_port_key(port_name);
+        let mut guard = self
+            .port_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_default();
+        entry.custom_rx_schema = Some(schema);
+        entry.include_header_crc = Some(include_header_crc);
+    }
+
+    pub fn clear_port_telemetry_override(&self, port_name: &str) {
+        let key = normalize_port_key(port_name);
+        self.port_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// Query the current lease owner tag of an open port (e.g. `"tab-1"`, `"ble-hci"`, `"mcp"`).
+    pub fn port_owner(&self, port_name: &str) -> Option<String> {
+        let key = normalize_port_key(port_name);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|s| s.owner_tag.clone())
     }
 
     pub fn snapshot(&self, port_filter: Option<&str>, after: u64, limit: usize) -> SerialSnapshotPage {
@@ -1440,13 +1755,70 @@ impl SerialService {
         port_name: &str,
         opts: SerialOpenOptions,
     ) -> Result<(), String> {
+        self.open_internal(port_name, opts, None, true)
+    }
+
+    /// Open a serial port with exclusive lease ownership (`owner_tag`).
+    /// Fails with `"PORT_BUSY: ..."` if another owner already holds the port open.
+    pub fn open_with_owner(
+        &self,
+        port_name: &str,
+        opts: SerialOpenOptions,
+        owner_tag: impl Into<String>,
+    ) -> Result<(), String> {
+        let tag = owner_tag.into();
+        self.open_internal(port_name, opts, Some(tag), false)
+    }
+
+    /// Explicitly take over an already-open serial port for `owner_tag`, disconnecting the previous owner cleanly.
+    pub fn takeover_with_owner(
+        &self,
+        port_name: &str,
+        opts: SerialOpenOptions,
+        owner_tag: impl Into<String>,
+    ) -> Result<(), String> {
+        let tag = owner_tag.into();
+        self.open_internal(port_name, opts, Some(tag), true)
+    }
+
+    fn open_internal(
+        &self,
+        port_name: &str,
+        opts: SerialOpenOptions,
+        owner_tag: Option<String>,
+        allow_takeover: bool,
+    ) -> Result<(), String> {
         let baud_rate = opts.baud_rate;
         if baud_rate == 0 || baud_rate > 12_000_000 {
             return Err(format!("非法波特率 {}（需在 1..=12000000 之间）", baud_rate));
         }
         let port_key = normalize_port_key(port_name);
+        if !allow_takeover {
+            let conflict = {
+                let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                guard.get(&port_key).and_then(|existing| {
+                    let existing_owner = existing.owner_tag.as_deref().unwrap_or("另一会话");
+                    if owner_tag.as_deref() != Some(existing_owner) {
+                        Some(existing_owner.to_string())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(holder) = conflict {
+                return Err(format!(
+                    "PORT_BUSY: 串口 {} 已由 `{}` 占用，请跳转至对应会话或显式接管",
+                    port_key, holder
+                ));
+            }
+        }
+
         // Properly close & join any existing reader thread so OS COM handle is fully released first.
-        self.close(&port_key);
+        let close_reason = match owner_tag.as_deref() {
+            Some(new_owner) if allow_takeover => format!("端口已被 `{}` 接管", new_owner),
+            _ => "用户主动断开".into(),
+        };
+        self.close_with_reason(&port_key, &close_reason);
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
 
@@ -1457,6 +1829,7 @@ impl SerialService {
                 port_key.clone(),
                 ActivePort {
                     session_id,
+                    owner_tag,
                     writer: PortWriter::Virtual { peer },
                     running,
                     reader_handle: None,
@@ -1497,6 +1870,8 @@ impl SerialService {
         let port_arc: Arc<str> = Arc::from(port_key.as_str());
         let telemetry_enabled = Arc::clone(&self.telemetry_enabled);
         let custom_rx_schema = Arc::clone(&self.custom_rx_schema);
+        let custom_include_header_crc = Arc::clone(&self.custom_include_header_crc);
+        let port_telemetry = Arc::clone(&self.port_telemetry);
         let telemetry_mode = Arc::clone(&self.telemetry_mode);
         let journal = Arc::clone(&self.journal);
         let sessions = Arc::clone(&self.sessions);
@@ -1506,6 +1881,7 @@ impl SerialService {
             port_key.clone(),
             ActivePort {
                 session_id,
+                owner_tag,
                 writer: PortWriter::Physical(Arc::new(Mutex::new(port))),
                 running: Arc::clone(&running),
                 reader_handle: None,
@@ -1522,6 +1898,7 @@ impl SerialService {
                 let mut buf = [0u8; 32768];
                 let mut line_acc = String::with_capacity(4096);
                 let mut utf8_carry = Utf8StreamCarry::default();
+                let mut tel_utf8_carry = Utf8StreamCarry::default();
                 let mut jf_dec = JustFloatStreamDecoder::new();
                 let mut proto_dec = CustomProtocolStreamDecoder::new();
                 while run_flag.load(Ordering::Relaxed) {
@@ -1545,71 +1922,29 @@ impl SerialService {
                                 data: Arc::clone(&shared_bytes),
                                 timestamp_ms: ts,
                             }));
-                            if telemetry_enabled.load(Ordering::Relaxed) {
-                                let mode = TelemetryParserMode::from_u8(telemetry_mode.load(Ordering::Relaxed));
-                                // 1. Custom binary protocol RX decoder (if enabled)
-                                if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::CustomBinary) {
-                                    if let Some(schema) = custom_rx_schema.lock().ok().and_then(|g| g.clone()) {
-                                        let force = mode == TelemetryParserMode::CustomBinary;
-                                        if schema.enabled || force {
-                                            let cpts = proto_dec.feed_with_override(&shared_bytes, &schema, ts, force);
-                                            if !cpts.is_empty() {
-                                                events.emit(BackendEvent::WaveformPoints(
-                                                    WaveformPointsEvent {
-                                                        port: port_key_thread.clone(),
-                                                        points: cpts,
-                                                    },
-                                                ));
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    if mode == TelemetryParserMode::CustomBinary {
-                                        continue;
-                                    }
-                                }
-                                // 2. Stateful VOFA+ JustFloat binary stream decoder
-                                let jf_pts = if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::JustFloat) {
-                                    jf_dec.feed(&shared_bytes, ts)
-                                } else {
-                                    Vec::new()
-                                };
-                                if !jf_pts.is_empty() {
-                                    events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                        port: port_key_thread.clone(),
-                                        points: jf_pts,
-                                    }));
-                                } else if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::FireWater) {
-                                    // 3. FireWater / CSV / KV / JSON text stream:
-                                    // Process complete newline-delimited lines FIRST, then cap only the trailing incomplete line.
-                                    line_acc.push_str(&decoded_text);
-                                    if let Some(last_nl) = line_acc.rfind('\n') {
-                                        let mut pts = Vec::new();
-                                        for line in line_acc[..last_nl].split('\n') {
-                                            pts.extend(parse_telemetry_line(line, ts));
-                                        }
-                                        let rem_start = last_nl + 1;
-                                        if rem_start < line_acc.len() {
-                                            let tail = line_acc[rem_start..].to_string();
-                                            line_acc.clear();
-                                            line_acc.push_str(&tail);
-                                        } else {
-                                            line_acc.clear();
-                                        }
-                                        if !pts.is_empty() {
-                                            events.emit(BackendEvent::WaveformPoints(
-                                                WaveformPointsEvent {
-                                                    port: port_key_thread.clone(),
-                                                    points: pts,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                    if line_acc.len() > 8192 {
-                                        line_acc.clear();
-                                    }
-                                }
-                            }
+                            let (en, mode, schema_opt, hcrc) = resolve_effective_port_telemetry(
+                                &port_key_thread,
+                                &port_telemetry,
+                                &telemetry_enabled,
+                                &telemetry_mode,
+                                &custom_rx_schema,
+                                &custom_include_header_crc,
+                            );
+                            dispatch_port_telemetry_chunk(
+                                &port_key_thread,
+                                &shared_bytes,
+                                &decoded_text,
+                                ts,
+                                en,
+                                mode,
+                                schema_opt.as_ref(),
+                                hcrc,
+                                &mut proto_dec,
+                                &mut jf_dec,
+                                &mut tel_utf8_carry,
+                                &mut line_acc,
+                                &events,
+                            );
                         }
                         Ok(_) => {}
                         Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
@@ -1668,7 +2003,7 @@ impl SerialService {
         Ok(())
     }
 
-    pub fn close(&self, port_name: &str) {
+    fn close_with_reason(&self, port_name: &str, reason: &str) {
         let key = normalize_port_key(port_name);
         let removed = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(mut sess) = removed {
@@ -1680,8 +2015,30 @@ impl SerialService {
             }
             self.events.emit(BackendEvent::SerialDisconnected {
                 port: key,
-                reason: "用户主动断开".into(),
+                reason: reason.to_string(),
             });
+        }
+    }
+
+    pub fn close(&self, port_name: &str) {
+        self.close_with_reason(port_name, "用户主动断开");
+    }
+
+    /// Close `port_name` ONLY if its active lease owner matches `owner_tag` (safe for pane `Drop`).
+    pub fn close_for_owner(&self, port_name: &str, owner_tag: &str) -> bool {
+        let key = normalize_port_key(port_name);
+        let should_close = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&key)
+                .map(|s| s.owner_tag.as_deref() == Some(owner_tag))
+                .unwrap_or(false)
+        };
+        if should_close {
+            self.close(&key);
+            true
+        } else {
+            false
         }
     }
 
@@ -2403,5 +2760,94 @@ mod tests {
         assert_eq!(trailer[1], 0x00); // blk 0
         assert_eq!(trailer[2], 0xFF); // ~0
         assert!(trailer[3..131].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn orthogonal_tx_encoding_port_leases_and_mixed_chunk_telemetry_work() {
+        // 1. Orthogonal TxFormat & TxEol
+        assert_eq!(
+            encode_tx_payload("AT+VER", TxFormat::Ascii, TxEol::Crlf, ChecksumAlgo::None).unwrap(),
+            b"AT+VER\r\n"
+        );
+        assert_eq!(
+            encode_tx_payload("AA 55 01", TxFormat::Hex, TxEol::Crlf, ChecksumAlgo::Sum8).unwrap(),
+            vec![0xAA, 0x55, 0x01, 0x00]
+        );
+
+        // 2. Custom protocol with include_header_crc=true AND mixed text telemetry in the same chunk!
+        let fields = vec![CustomProtoField {
+            name: "RPM".into(),
+            kind: CustomProtoFieldKind::U16Le,
+            value: 1200.0,
+        }];
+        let frame = encode_custom_protocol_frame_with_options(
+            "AA 55",
+            &fields,
+            ChecksumAlgo::Crc16Modbus,
+            "0D 0A",
+            true,
+        )
+        .unwrap();
+        let mut mixed_chunk = frame;
+        mixed_chunk.extend_from_slice(b"temp=36.5\n");
+
+        let bus = EventBus::new();
+        let svc = SerialService::new(bus.clone());
+        let schema = CustomProtocolRxSchema {
+            enabled: true,
+            header: vec![0xAA, 0x55],
+            tail: vec![0x0D, 0x0A],
+            checksum: ChecksumAlgo::Crc16Modbus,
+            fields: vec![("RPM".into(), CustomProtoFieldKind::U16Le)],
+        };
+        svc.set_port_custom_protocol_rx_schema("VCOM1", Some(schema), true);
+
+        let wave_pts = Arc::new(Mutex::new(Vec::<WaveformPoint>::new()));
+        let wp_ref = Arc::clone(&wave_pts);
+        let sub_id = bus.subscribe(move |ev| {
+            if let BackendEvent::WaveformPoints(wp) = ev {
+                if wp.port == "VCOM1" {
+                    wp_ref.lock().unwrap().extend(wp.points.clone());
+                }
+            }
+        });
+
+        // 3. Port lease owner arbitration
+        svc.open_with_owner("VCOM0", SerialOpenOptions::default(), "tab-1")
+            .unwrap();
+        assert_eq!(svc.port_owner("VCOM0").as_deref(), Some("tab-1"));
+        let busy_err = svc
+            .open_with_owner("VCOM0", SerialOpenOptions::default(), "tab-2")
+            .unwrap_err();
+        assert!(busy_err.starts_with("PORT_BUSY:"));
+        // Stale tab-2 drop must NOT close tab-1's port!
+        assert!(!svc.close_for_owner("VCOM0", "tab-2"));
+        assert!(svc.is_open("VCOM0"));
+        // Explicit takeover transfers ownership to tab-2
+        svc.takeover_with_owner("VCOM0", SerialOpenOptions::default(), "tab-2")
+            .unwrap();
+        assert_eq!(svc.port_owner("VCOM0").as_deref(), Some("tab-2"));
+
+        svc.open_with_owner("VCOM1", SerialOpenOptions::default(), "wave")
+            .unwrap();
+        svc.send("VCOM0", &mixed_chunk).unwrap();
+        thread::sleep(Duration::from_millis(60));
+        bus.flush();
+
+        let collected = wave_pts.lock().unwrap().clone();
+        assert!(
+            collected.iter().any(|p| p.channel == "P:RPM" && (p.value - 1200.0).abs() < 1e-6),
+            "missing P:RPM in {:?}",
+            collected
+        );
+        assert!(
+            collected.iter().any(|p| p.channel == "temp" && (p.value - 36.5).abs() < 1e-6),
+            "same-chunk text telemetry swallowed! got {:?}",
+            collected
+        );
+
+        bus.unsubscribe(sub_id);
+        assert!(svc.close_for_owner("VCOM0", "tab-2"));
+        svc.close_all();
     }
 }

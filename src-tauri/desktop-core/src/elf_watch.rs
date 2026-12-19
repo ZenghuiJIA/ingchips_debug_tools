@@ -1,9 +1,11 @@
 use gimli::{AttributeValue, DebuggingInformationEntry, EndianSlice, RunTimeEndian, Unit};
-use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 const MAX_ELF_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -51,6 +53,121 @@ pub struct CortexMExceptionFrame {
     pub xpsr: u32,
     pub pc_location: Option<ElfAddressLocation>,
     pub lr_location: Option<ElfAddressLocation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum WatchValue {
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+}
+
+impl WatchValue {
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Unsigned(u) => u as f64,
+            Self::Signed(i) => i as f64,
+            Self::Float(f) => f,
+        }
+    }
+
+    /// Format integer values losslessly (decimal or hex) and floats adaptively (never truncating `0.0005` to `0.00`).
+    pub fn format_adaptive(self, prefer_hex: bool) -> String {
+        match self {
+            Self::Unsigned(u) => {
+                if prefer_hex {
+                    format!("0x{:X}", u)
+                } else {
+                    format!("{}", u)
+                }
+            }
+            Self::Signed(i) => {
+                if prefer_hex {
+                    format!("0x{:X}", i as u64)
+                } else {
+                    format!("{}", i)
+                }
+            }
+            Self::Float(f) => {
+                if !f.is_finite() {
+                    return "--".into();
+                }
+                let abs = f.abs();
+                if abs == 0.0 {
+                    "0.0".into()
+                } else if !(1e-3..1e7).contains(&abs) {
+                    format!("{:.4e}", f)
+                } else {
+                    let s = format!("{:.4}", f);
+                    let trimmed = s.trim_end_matches('0');
+                    if trimmed.ends_with('.') {
+                        format!("{}0", trimmed)
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Losslessly parse user input (0x hex, 0b binary, signed/unsigned 64-bit integer, or float) for `var_type`.
+    pub fn parse_text(raw: &str, var_type: WatchVarType) -> Result<Self, String> {
+        let s = raw.trim().replace('_', "");
+        if s.is_empty() {
+            return Err("写入值不能为空".into());
+        }
+        match var_type {
+            WatchVarType::F32Le | WatchVarType::F64Le => {
+                if let Some(hex_s) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    let bits = u64::from_str_radix(hex_s, 16)
+                        .map_err(|_| format!("非法十六进制浮点值: {}", raw))?;
+                    Ok(Self::Float(bits as f64))
+                } else {
+                    let f = s
+                        .parse::<f64>()
+                        .map_err(|_| format!("非法浮点数: {}", raw))?;
+                    if !f.is_finite() {
+                        return Err("浮点写入值必须为有限实数".into());
+                    }
+                    Ok(Self::Float(f))
+                }
+            }
+            WatchVarType::U8 | WatchVarType::U16Le | WatchVarType::U32Le | WatchVarType::U64Le => {
+                let u = if let Some(hex_s) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u64::from_str_radix(hex_s, 16)
+                        .map_err(|_| format!("非法十六进制无符号整数: {}", raw))?
+                } else if let Some(bin_s) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+                    u64::from_str_radix(bin_s, 2)
+                        .map_err(|_| format!("非法二进制无符号整数: {}", raw))?
+                } else {
+                    s.parse::<u64>()
+                        .map_err(|_| format!("非法无符号整数: {}", raw))?
+                };
+                Ok(Self::Unsigned(u))
+            }
+            WatchVarType::I8 | WatchVarType::I16Le | WatchVarType::I32Le | WatchVarType::I64Le => {
+                let i = if let Some(neg_hex) = s.strip_prefix("-0x").or_else(|| s.strip_prefix("-0X")) {
+                    let mag = u64::from_str_radix(neg_hex, 16)
+                        .map_err(|_| format!("非法负十六进制整数: {}", raw))?;
+                    if mag == (i64::MAX as u64) + 1 {
+                        i64::MIN
+                    } else if mag <= i64::MAX as u64 {
+                        -(mag as i64)
+                    } else {
+                        return Err(format!("写入值 {} 超出 i64 范围", raw));
+                    }
+                } else if let Some(hex_s) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    let u = u64::from_str_radix(hex_s, 16)
+                        .map_err(|_| format!("非法十六进制整数: {}", raw))?;
+                    i64::try_from(u).map_err(|_| format!("写入值 {} 超出有符号整数正数上限", raw))?
+                } else {
+                    s.parse::<i64>()
+                        .map_err(|_| format!("非法有符号整数: {}", raw))?
+                };
+                Ok(Self::Signed(i))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -194,18 +311,102 @@ impl WatchVarType {
                 Ok(f.to_le_bytes().to_vec())
             }
             Self::U64Le => {
-                if val < 0.0 || val > u64::MAX as f64 {
+                // Note: `u64::MAX as f64` rounds UP to 2^64 (18446744073709551616.0); use strict `< 18446744073709551616.0`.
+                if val < 0.0 || val >= 18_446_744_073_709_551_616.0 {
                     return Err(format!("写入值 {} 超出 u64 范围", val));
                 }
                 Ok((val.round() as u64).to_le_bytes().to_vec())
             }
             Self::I64Le => {
-                if val < i64::MIN as f64 || val > i64::MAX as f64 {
+                // Note: `i64::MAX as f64` rounds UP to 2^63 (9223372036854775808.0); use strict `< 9223372036854775808.0`.
+                if val < (i64::MIN as f64) || val >= 9_223_372_036_854_775_808.0 {
                     return Err(format!("写入值 {} 超出 i64 范围", val));
                 }
                 Ok((val.round() as i64).to_le_bytes().to_vec())
             }
             Self::F64Le => Ok(val.to_le_bytes().to_vec()),
+        }
+    }
+
+    /// Lossless typed decoding preserving exact 64-bit integer bits.
+    pub fn decode_typed(self, bytes: &[u8]) -> Option<WatchValue> {
+        if bytes.len() < self.byte_len() {
+            return None;
+        }
+        match self {
+            Self::U8 => Some(WatchValue::Unsigned(bytes[0] as u64)),
+            Self::I8 => Some(WatchValue::Signed(bytes[0] as i8 as i64)),
+            Self::U16Le => Some(WatchValue::Unsigned(u16::from_le_bytes([bytes[0], bytes[1]]) as u64)),
+            Self::I16Le => Some(WatchValue::Signed(i16::from_le_bytes([bytes[0], bytes[1]]) as i64)),
+            Self::U32Le => Some(WatchValue::Unsigned(
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+            )),
+            Self::I32Le => Some(WatchValue::Signed(
+                i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64,
+            )),
+            Self::F32Le => {
+                let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64;
+                if v.is_finite() {
+                    Some(WatchValue::Float(v))
+                } else {
+                    None
+                }
+            }
+            Self::U64Le => Some(WatchValue::Unsigned(u64::from_le_bytes(
+                bytes[0..8].try_into().ok()?,
+            ))),
+            Self::I64Le => Some(WatchValue::Signed(i64::from_le_bytes(
+                bytes[0..8].try_into().ok()?,
+            ))),
+            Self::F64Le => {
+                let v = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                if v.is_finite() {
+                    Some(WatchValue::Float(v))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Lossless typed encoding with strict integer/float range enforcement.
+    pub fn encode_typed(self, val: WatchValue) -> Result<Vec<u8>, String> {
+        match (self, val) {
+            (Self::U8, WatchValue::Unsigned(u)) => {
+                u8::try_from(u)
+                    .map(|v| vec![v])
+                    .map_err(|_| format!("写入值 {} 超出 u8 合法范围 [0..=255]", u))
+            }
+            (Self::U16Le, WatchValue::Unsigned(u)) => {
+                u16::try_from(u)
+                    .map(|v| v.to_le_bytes().to_vec())
+                    .map_err(|_| format!("写入值 {} 超出 u16 合法范围 [0..=65535]", u))
+            }
+            (Self::U32Le, WatchValue::Unsigned(u)) => {
+                u32::try_from(u)
+                    .map(|v| v.to_le_bytes().to_vec())
+                    .map_err(|_| format!("写入值 {} 超出 u32 合法范围 [0..=4294967295]", u))
+            }
+            (Self::U64Le, WatchValue::Unsigned(u)) => Ok(u.to_le_bytes().to_vec()),
+            (Self::I8, WatchValue::Signed(i)) => {
+                i8::try_from(i)
+                    .map(|v| vec![v as u8])
+                    .map_err(|_| format!("写入值 {} 超出 i8 合法范围 [-128..=127]", i))
+            }
+            (Self::I16Le, WatchValue::Signed(i)) => {
+                i16::try_from(i)
+                    .map(|v| v.to_le_bytes().to_vec())
+                    .map_err(|_| format!("写入值 {} 超出 i16 合法范围 [-32768..=32767]", i))
+            }
+            (Self::I32Le, WatchValue::Signed(i)) => {
+                i32::try_from(i)
+                    .map(|v| v.to_le_bytes().to_vec())
+                    .map_err(|_| format!("写入值 {} 超出 i32 合法范围", i))
+            }
+            (Self::I64Le, WatchValue::Signed(i)) => Ok(i.to_le_bytes().to_vec()),
+            (Self::F32Le, WatchValue::Float(f)) => self.encode(f),
+            (Self::F64Le, WatchValue::Float(f)) => self.encode(f),
+            (_, other) => self.encode(other.as_f64()),
         }
     }
 }
@@ -896,6 +1097,194 @@ pub fn diff_memory_snapshots(baseline: &[u8], current: &[u8]) -> Vec<usize> {
     diffs
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ElfSectionSummary {
+    pub name: String,
+    pub address: u64,
+    pub size: u64,
+    pub is_alloc: bool,
+    pub is_writable: bool,
+    pub is_executable: bool,
+    pub is_nobits: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ElfFunctionRange {
+    pub name: String,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Cached singleton ELF analysis artifact shared across Flasher, Analyzer, HardFault,
+/// RTOS Tracer, Live Watch, and MCU Profiler without repeated 128MB disk reads.
+#[derive(Debug, Clone)]
+pub struct ParsedElfArtifact {
+    pub path: PathBuf,
+    pub mtime: Option<SystemTime>,
+    pub file_len: u64,
+    pub watch_summary: ElfLoadSummary,
+    pub sections: Vec<ElfSectionSummary>,
+    pub flash_used_bytes: u64,
+    pub ram_used_bytes: u64,
+    pub top_symbols: Vec<(String, String, u64)>,
+    pub functions: Vec<ElfFunctionRange>,
+    pub raw_bytes: Arc<[u8]>,
+}
+
+impl ParsedElfArtifact {
+    pub fn parse_from_path(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path).map_err(|e| format!("无法读取 ELF 元数据: {}", e))?;
+        let file_len = meta.len();
+        if file_len > MAX_ELF_BYTES {
+            return Err(format!(
+                "ELF 文件过大 ({} MB > 128 MB 上限)",
+                file_len / (1024 * 1024)
+            ));
+        }
+        let mtime = meta.modified().ok();
+        let raw = fs::read(path).map_err(|e| format!("读取 ELF 文件失败: {}", e))?;
+        Self::parse_from_bytes(path.to_path_buf(), mtime, file_len, raw)
+    }
+
+    pub fn parse_from_bytes(
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+        file_len: u64,
+        raw: Vec<u8>,
+    ) -> Result<Self, String> {
+        let watch_summary = parse_elf_watch_variables_from_bytes(&raw)?;
+        let file = object::File::parse(raw.as_slice()).map_err(|e| format!("ELF 解析失败: {}", e))?;
+
+        let mut sections = Vec::new();
+        let mut flash_used_bytes = 0u64;
+        let mut ram_used_bytes = 0u64;
+
+        for sec in file.sections() {
+            let sz = sec.size();
+            if sz == 0 {
+                continue;
+            }
+            let Ok(name_str) = sec.name() else {
+                continue;
+            };
+            let low = name_str.to_ascii_lowercase();
+            if low.starts_with(".debug")
+                || low == ".symtab"
+                || low == ".strtab"
+                || low == ".shstrtab"
+                || low == ".comment"
+                || low.starts_with(".arm.attributes")
+            {
+                continue;
+            }
+            let addr = sec.address();
+            let kind = sec.kind();
+            let is_nobits = kind == SectionKind::UninitializedData || kind == SectionKind::UninitializedTls;
+            let (is_alloc, is_writable, is_executable) = match sec.flags() {
+                object::SectionFlags::Elf { sh_flags } => (
+                    (sh_flags & (object::elf::SHF_ALLOC as u64)) != 0,
+                    (sh_flags & (object::elf::SHF_WRITE as u64)) != 0,
+                    (sh_flags & (object::elf::SHF_EXECINSTR as u64)) != 0,
+                ),
+                _ => (
+                    kind != SectionKind::Metadata && kind != SectionKind::Other,
+                    is_writable_ram_section(name_str, addr),
+                    kind == SectionKind::Text,
+                ),
+            };
+            if is_alloc {
+                let is_init_data = is_writable && !is_nobits && (low == ".data" || low.starts_with(".data.") || low.starts_with("rw_"));
+                if is_init_data {
+                    flash_used_bytes = flash_used_bytes.saturating_add(sz);
+                    ram_used_bytes = ram_used_bytes.saturating_add(sz);
+                } else if is_writable || is_nobits || low.contains("stack") || low.contains("heap") {
+                    ram_used_bytes = ram_used_bytes.saturating_add(sz);
+                } else {
+                    // Read-only allocated section (includes `.vectors` at 0x0000_0000, `.text`, `.rodata`)
+                    flash_used_bytes = flash_used_bytes.saturating_add(sz);
+                }
+            }
+            sections.push(ElfSectionSummary {
+                name: name_str.to_string(),
+                address: addr,
+                size: sz,
+                is_alloc,
+                is_writable,
+                is_executable,
+                is_nobits,
+            });
+        }
+
+        let mut top_symbols: Vec<(String, String, u64)> = Vec::new();
+        let mut functions: Vec<ElfFunctionRange> = Vec::new();
+        for sym in file.symbols() {
+            if !sym.is_definition() {
+                continue;
+            }
+            let sz = sym.size();
+            if sz == 0 {
+                continue;
+            }
+            let Ok(name) = sym.name() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('$') {
+                continue;
+            }
+            let sec_name = sym
+                .section_index()
+                .and_then(|idx| file.section_by_index(idx).ok())
+                .and_then(|s| s.name().ok().map(str::to_string))
+                .unwrap_or_else(|| "SYM".into());
+            top_symbols.push((name.to_string(), sec_name, sz));
+
+            let clean_addr = sym.address() & !1u64;
+            if sym.kind() == SymbolKind::Text || (clean_addr > 0 && sym.kind() == SymbolKind::Unknown) {
+                functions.push(ElfFunctionRange {
+                    name: name.to_string(),
+                    start: clean_addr,
+                    end: clean_addr.saturating_add(sz),
+                });
+            }
+        }
+        top_symbols.sort_by(|a, b| b.2.cmp(&a.2));
+        top_symbols.truncate(200);
+        functions.sort_by_key(|f| f.start);
+        functions.dedup_by(|a, b| a.start == b.start && a.name == b.name);
+
+        Ok(Self {
+            path,
+            mtime,
+            file_len,
+            watch_summary,
+            sections,
+            flash_used_bytes,
+            ram_used_bytes,
+            top_symbols,
+            functions,
+            raw_bytes: Arc::from(raw.into_boxed_slice()),
+        })
+    }
+
+    /// O(log N) function symbol lookup for PC sampling profiler.
+    pub fn lookup_function(&self, pc: u64) -> Option<&ElfFunctionRange> {
+        let clean_pc = pc & !1u64;
+        let idx = self.functions.partition_point(|f| f.start <= clean_pc);
+        if idx == 0 {
+            return None;
+        }
+        self.functions[..idx]
+            .iter()
+            .rev()
+            .take(4)
+            .find(|f| clean_pc >= f.start && clean_pc < f.end)
+    }
+
+    pub fn resolve_address(&self, address: u64) -> Result<ElfAddressLocation, String> {
+        resolve_elf_address_from_bytes(&self.raw_bytes, address)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,5 +1362,15 @@ mod tests {
         assert!(WatchVarType::U32Le.encode(-5.0).is_err());
         assert!(WatchVarType::U8.encode(255.0).is_ok());
         assert!(WatchVarType::I8.encode(-128.0).is_ok());
+
+        // Lossless 64-bit integer roundtrip via WatchValue (above f64 2^53 precision limit!)
+        let exact_u64 = 0x1122_3344_5566_7789u64;
+        let parsed = WatchValue::parse_text("0x1122334455667789", WatchVarType::U64Le).unwrap();
+        assert_eq!(parsed, WatchValue::Unsigned(exact_u64));
+        let encoded = WatchVarType::U64Le.encode_typed(parsed).unwrap();
+        let decoded = WatchVarType::U64Le.decode_typed(&encoded).unwrap();
+        assert_eq!(decoded, WatchValue::Unsigned(exact_u64));
+        assert_eq!(decoded.format_adaptive(true), "0x1122334455667789");
+        assert_eq!(WatchValue::Float(0.0005).format_adaptive(false), "5.0000e-4");
     }
 }

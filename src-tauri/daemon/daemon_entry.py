@@ -742,6 +742,40 @@ class PyOCDController:
         )
 
     @staticmethod
+    def write_memory_16(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        if not 0 <= address <= 0xFFFFFFFE or (address % 2) != 0 or not 0 <= value <= 0xFFFF:
+            raise ValueError('16-bit write requires a 2-byte aligned address and uint16 value')
+
+        def _do_write_16(target):
+            target.write16(address, value & 0xFFFF)
+            return {"address": f"0x{address:08X}", "value": f"0x{value & 0xFFFF:04X}", "status": "success"}
+
+        return _PersistentProbePool.execute_with_session(
+            probe_id, target_override, frequency, pack_path, _do_write_16, retryable=False
+        )
+
+    @staticmethod
+    def write_memory_64(address: int, value: int, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
+        if not 0 <= address <= 0xFFFFFFF8 or (address % 4) != 0 or not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+            raise ValueError('64-bit write requires a 4-byte aligned address and uint64 value')
+
+        def _do_write_64(target):
+            lo = value & 0xFFFFFFFF
+            hi = (value >> 32) & 0xFFFFFFFF
+            target.write_memory_block32(address, [lo, hi])
+            return {"address": f"0x{address:08X}", "value": f"0x{value:016X}", "status": "success"}
+
+        return _PersistentProbePool.execute_with_session(
+            probe_id, target_override, frequency, pack_path, _do_write_64, retryable=False
+        )
+
+    @staticmethod
+    def release_probe_pool() -> Dict[str, Any]:
+        prev_probe = _PersistentProbePool.active_probe_id()
+        _PersistentProbePool.release_all()
+        return {"status": "released", "released_probe_id": prev_probe}
+
+    @staticmethod
     def dump_memory_to_file(address: int, count: int, file_path: str, probe_id: Optional[str] = None, target_override: Optional[str] = None, frequency: Optional[int] = None, pack_path: Optional[str] = None) -> Dict[str, Any]:
         if count <= 0 or count > 64 * 1024 * 1024:
             raise ValueError("dump_memory_to_file count must be between 1 and 64 MiB")
@@ -4333,6 +4367,9 @@ DIRECT_TOOL_METHODS = [
     "read_memory",
     "write_memory",
     "write_memory_byte",
+    "write_memory_16",
+    "write_memory_64",
+    "release_probe_pool",
     "dump_memory_to_file",
     "load_file_to_memory",
     "flash_firmware",
@@ -4439,8 +4476,10 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
     if name=='acknowledge_flash_recovery':
         from flash_control import acknowledge_recovery
         return acknowledge_recovery(arguments['probe_id'],arguments.get('confirmation'))
+    if name == "release_probe_pool":
+        return PyOCDController.release_probe_pool()
     if name in (
-        'write_memory', 'write_memory_byte', 'load_file_to_memory', 'flash_firmware',
+        'write_memory', 'write_memory_byte', 'write_memory_16', 'write_memory_64', 'load_file_to_memory', 'flash_firmware',
         'erase_flash', 'reset_target', 'halt_target', 'resume_target', 'step_target',
         'set_breakpoint', 'clear_breakpoint', 'svd_write_register', 'svd_write_field'
     ):
@@ -4454,6 +4493,7 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
             require_recovered(selected)
     hardware_methods = {
         'read_core_registers', 'read_memory', 'write_memory', 'write_memory_byte',
+        'write_memory_16', 'write_memory_64',
         'dump_memory_to_file', 'load_file_to_memory', 'flash_firmware', 'verify_flash',
         'erase_flash', 'reset_target', 'halt_target', 'resume_target', 'step_target',
         'set_breakpoint', 'clear_breakpoint', 'backtrace', 'diagnose_hardfault',
@@ -4652,6 +4692,30 @@ def dispatch_tool(name: str, arguments: Dict[str, Any]) -> Any:
         address = parse_int_flexible(arguments["address"])
         value = parse_int_flexible(arguments["value"])
         return PyOCDController.write_memory_byte(
+            address,
+            value,
+            probe_id,
+            target_override,
+            frequency=arguments.get('frequency'),
+            pack_path=arguments.get('pack_path'),
+        )
+    elif name == "write_memory_16":
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
+        value = parse_int_flexible(arguments["value"])
+        return PyOCDController.write_memory_16(
+            address,
+            value,
+            probe_id,
+            target_override,
+            frequency=arguments.get('frequency'),
+            pack_path=arguments.get('pack_path'),
+        )
+    elif name == "write_memory_64":
+        from mcp_ai_tools import parse_int_flexible
+        address = parse_int_flexible(arguments["address"])
+        value = parse_int_flexible(arguments["value"])
+        return PyOCDController.write_memory_64(
             address,
             value,
             probe_id,

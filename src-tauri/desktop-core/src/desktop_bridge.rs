@@ -12,7 +12,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BRIDGE_FILE: &str = "ai-hil-serial-bridge.json";
 const MAX_BRIDGE_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONCURRENT_BRIDGE_CONNECTIONS: usize = 32;
+const MAX_CLIENT_CURSORS: usize = 256;
+const DEFAULT_SWD_LEASE_TTL_MS: u64 = 45_000;
+
+#[derive(Debug, Clone)]
+struct BridgeSwdLease {
+    #[allow(dead_code)]
+    label: String,
+    expires_at: Instant,
+    implicit_legacy: bool,
+}
 
 /// Authenticated local loopback TCP bridge enabling external MCP agents (Claude Code / Codex /
 /// Antigravity) to share active GPUI serial sessions and coordinate SWD probe ownership
@@ -34,8 +44,12 @@ pub struct DesktopBridgeServer {
     port: Mutex<Option<u16>>,
     token: String,
     reg_path: PathBuf,
-    read_cursors: Arc<Mutex<HashMap<String, u64>>>,
+    /// Per-client isolated serial RX cursors keyed by `(client_id, port_key)`.
+    read_cursors: Arc<Mutex<HashMap<(String, String), u64>>>,
     mcp_owned_ports: Arc<Mutex<HashMap<String, u64>>>,
+    /// Active external SWD exclusive leases keyed by `lease_id` with bounded TTL.
+    swd_leases: Arc<Mutex<HashMap<String, BridgeSwdLease>>>,
+    lease_seq: AtomicU64,
     thread_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -102,8 +116,23 @@ impl DesktopBridgeServer {
             reg_path,
             read_cursors: Arc::new(Mutex::new(HashMap::new())),
             mcp_owned_ports: Arc::new(Mutex::new(HashMap::new())),
+            swd_leases: Arc::new(Mutex::new(HashMap::new())),
+            lease_seq: AtomicU64::new(1),
             thread_handle: Mutex::new(None),
         })
+    }
+
+    fn reap_expired_swd_leases(&self) {
+        let now = Instant::now();
+        let expired_count = {
+            let mut guard = self.swd_leases.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.len();
+            guard.retain(|_, lease| lease.expires_at > now);
+            before.saturating_sub(guard.len())
+        };
+        for _ in 0..expired_count {
+            self.debug_probe.resume_live_watch();
+        }
     }
 
     pub fn set_mcp_shared(&self, shared: bool) {
@@ -164,7 +193,12 @@ impl DesktopBridgeServer {
         let handle = thread::Builder::new()
             .name("ai-hil-desktop-bridge".into())
             .spawn(move || {
+                let mut tick: u32 = 0;
                 while srv.running.load(Ordering::Acquire) {
+                    tick = tick.wrapping_add(1);
+                    if tick % 20 == 0 {
+                        srv.reap_expired_swd_leases();
+                    }
                     match listener.accept() {
                         Ok((stream, _addr)) => {
                             if srv.active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_BRIDGE_CONNECTIONS {
@@ -211,6 +245,16 @@ impl DesktopBridgeServer {
         {
             let _ = handle.join();
         }
+        // Release any active external SWD leases cleanly on bridge shutdown
+        let remaining = {
+            let mut guard = self.swd_leases.lock().unwrap_or_else(|e| e.into_inner());
+            let n = guard.len();
+            guard.clear();
+            n
+        };
+        for _ in 0..remaining {
+            self.debug_probe.resume_live_watch();
+        }
         *self.port.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Only remove registration file if it still points to this exact process/token.
         if let Ok(raw) = std::fs::read_to_string(&self.reg_path) {
@@ -222,35 +266,45 @@ impl DesktopBridgeServer {
         }
     }
 
-    fn handle_connection(&self, mut stream: TcpStream) {
+    fn handle_connection(&self, stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-        let mut raw = Vec::new();
-        {
-            let mut reader = BufReader::new(&stream).take((MAX_BRIDGE_REQUEST_BYTES + 1) as u64);
-            if reader.read_until(b'\n', &mut raw).is_err() || raw.is_empty() {
-                return;
+        let Ok(mut writer) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        // Support both single-shot and persistent keep-alive JSONL requests over one TCP socket
+        while self.running.load(Ordering::Acquire) {
+            let mut raw = Vec::new();
+            if (&mut reader)
+                .take((MAX_BRIDGE_REQUEST_BYTES + 1) as u64)
+                .read_until(b'\n', &mut raw)
+                .is_err()
+                || raw.is_empty()
+            {
+                break;
+            }
+            if raw.len() > MAX_BRIDGE_REQUEST_BYTES {
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({ "status": "error", "message": "Bridge request exceeded 2 MiB limit" })
+                );
+                let _ = writer.flush();
+                break;
+            }
+            let line = String::from_utf8_lossy(&raw);
+            if line.trim().is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<Value>(line.trim()) {
+                Ok(req) => self.handle_request(&req),
+                Err(e) => json!({ "status": "error", "message": format!("Invalid JSON: {}", e) }),
+            };
+            if writeln!(writer, "{}", response).is_err() || writer.flush().is_err() {
+                break;
             }
         }
-        if raw.len() > MAX_BRIDGE_REQUEST_BYTES {
-            let _ = writeln!(
-                stream,
-                "{}",
-                json!({ "status": "error", "message": "Bridge request exceeded 2 MiB limit" })
-            );
-            let _ = stream.flush();
-            return;
-        }
-        let line = String::from_utf8_lossy(&raw);
-        if line.trim().is_empty() {
-            return;
-        }
-        let response = match serde_json::from_str::<Value>(line.trim()) {
-            Ok(req) => self.handle_request(&req),
-            Err(e) => json!({ "status": "error", "message": format!("Invalid JSON: {}", e) }),
-        };
-        let _ = writeln!(stream, "{}", response);
-        let _ = stream.flush();
     }
 
     fn require_shared_control(&self, resource: &str) -> Result<(), Value> {
@@ -570,9 +624,15 @@ impl DesktopBridgeServer {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0)
                     .clamp(0.0, 2.2);
+                let client_id = get_str("client_id")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_string();
+                let cursor_key = (client_id.clone(), port_key.clone());
                 let after = {
                     let guard = self.read_cursors.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard.get(&port_key).unwrap_or(&0)
+                    *guard.get(&cursor_key).unwrap_or(&0)
                 };
                 let page_limit = 256usize;
                 let deadline = Instant::now() + Duration::from_secs_f64(wait_secs);
@@ -632,10 +692,13 @@ impl DesktopBridgeServer {
                     page.latest_seq
                 };
                 if clear_buffer && new_cursor > after {
-                    self.read_cursors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(port_key.clone(), new_cursor);
+                    let mut guard = self.read_cursors.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= MAX_CLIENT_CURSORS && !guard.contains_key(&cursor_key) {
+                        if let Some(first_k) = guard.keys().next().cloned() {
+                            guard.remove(&first_k);
+                        }
+                    }
+                    guard.insert(cursor_key, new_cursor);
                 }
                 let data_out = if format_mode == "hex" { hex.clone() } else { text.clone() };
                 json!({
@@ -805,20 +868,76 @@ impl DesktopBridgeServer {
                 }
             }
             "swd_pause_live_watch" => {
+                self.reap_expired_swd_leases();
                 if let Err(busy) = self.require_shared_control("swd-probe") {
                     return busy;
                 }
                 let label = get_str("label").unwrap_or("外部 AI MCP SWD 操作中");
-                self.debug_probe.pause_live_watch(label);
-                self.events.emit(BackendEvent::Toast {
-                    level: ToastLevel::Info,
-                    message: format!("🤖 {}", label),
-                });
-                json!({ "status": "paused", "label": label })
+                let ttl_ms = get_u64("ttl_ms")
+                    .unwrap_or(DEFAULT_SWD_LEASE_TTL_MS)
+                    .clamp(50, 300_000);
+                let explicit_id = get_str("lease_id").map(str::trim).filter(|s| !s.is_empty());
+                let (lease_id, implicit_legacy) = match explicit_id {
+                    Some(id) => (id.to_string(), false),
+                    None => {
+                        let seq = self.lease_seq.fetch_add(1, Ordering::Relaxed);
+                        (format!("swd-lease-{}-{}", std::process::id(), seq), true)
+                    }
+                };
+                let mut guard = self.swd_leases.lock().unwrap_or_else(|e| e.into_inner());
+                let is_new = !guard.contains_key(&lease_id);
+                guard.insert(
+                    lease_id.clone(),
+                    BridgeSwdLease {
+                        label: label.to_string(),
+                        expires_at: Instant::now() + Duration::from_millis(ttl_ms),
+                        implicit_legacy,
+                    },
+                );
+                drop(guard);
+                if is_new {
+                    self.debug_probe.pause_live_watch(label);
+                    self.events.emit(BackendEvent::Toast {
+                        level: ToastLevel::Info,
+                        message: format!("🤖 {}", label),
+                    });
+                }
+                json!({
+                    "status": "paused",
+                    "label": label,
+                    "lease_id": lease_id,
+                    "ttl_ms": ttl_ms
+                })
             }
             "swd_resume_live_watch" => {
-                self.debug_probe.resume_live_watch();
-                json!({ "status": "resumed" })
+                self.reap_expired_swd_leases();
+                let explicit_id = get_str("lease_id").map(str::trim).filter(|s| !s.is_empty());
+                let mut guard = self.swd_leases.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = if let Some(id) = explicit_id {
+                    guard.remove(id).is_some()
+                } else if let Some(legacy_key) = guard
+                    .iter()
+                    .find(|(_, v)| v.implicit_legacy)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&legacy_key).is_some()
+                } else {
+                    false
+                };
+                let active_remaining = guard.len();
+                drop(guard);
+                if removed {
+                    self.debug_probe.resume_live_watch();
+                    json!({ "status": "resumed", "active_leases": active_remaining })
+                } else if explicit_id.is_some() {
+                    json!({
+                        "status": "error",
+                        "message": "Unknown or already expired SWD lease_id",
+                        "active_leases": active_remaining
+                    })
+                } else {
+                    json!({ "status": "resumed", "active_leases": active_remaining })
+                }
             }
             other => json!({ "status": "error", "message": format!("Unknown desktop bridge action: {}", other) }),
         }
@@ -864,11 +983,34 @@ mod tests {
 
         let paused = call_bridge(json!({"action": "swd_pause_live_watch", "token": token, "label": "MCP Flash"}));
         assert_eq!(paused["status"], "paused");
+        let lease_a = paused["lease_id"].as_str().unwrap().to_string();
         assert!(probe.is_live_watch_paused());
 
-        let resumed = call_bridge(json!({"action": "swd_resume_live_watch", "token": token}));
+        // Wrong lease_id from another client must NOT release active lease_a!
+        let wrong_resume = call_bridge(json!({"action": "swd_resume_live_watch", "token": token, "lease_id": "forged-other-client"}));
+        assert_eq!(wrong_resume["status"], "error");
+        assert!(probe.is_live_watch_paused());
+
+        let resumed = call_bridge(json!({"action": "swd_resume_live_watch", "token": token, "lease_id": lease_a}));
         assert_eq!(resumed["status"], "resumed");
         assert!(!probe.is_live_watch_paused());
+
+        // TTL lease auto-expiry prevents wedging Live Watch when an external MCP client crashes
+        let short_lease = call_bridge(json!({"action": "swd_pause_live_watch", "token": token, "label": "Crash Test", "ttl_ms": 60}));
+        assert_eq!(short_lease["status"], "paused");
+        assert!(probe.is_live_watch_paused());
+        thread::sleep(Duration::from_millis(90));
+        srv.reap_expired_swd_leases();
+        assert!(!probe.is_live_watch_paused());
+
+        // Per-client isolated serial RX cursors (`client_id`)
+        serial.open("VCOM1", 115200, false).unwrap();
+        serial.send("VCOM1", b"HELLO_ISOLATED\r\n").unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let r_c1 = call_bridge(json!({"action": "read_serial_data", "token": token, "port_name": "VCOM0", "client_id": "agent-1", "clear_buffer": true}));
+        let r_c2 = call_bridge(json!({"action": "read_serial_data", "token": token, "port_name": "VCOM0", "client_id": "agent-2", "clear_buffer": true}));
+        assert!(r_c1["text"].as_str().unwrap_or("").contains("HELLO_ISOLATED"));
+        assert!(r_c2["text"].as_str().unwrap_or("").contains("HELLO_ISOLATED"));
 
         // 3. Locked mode rejects external writes with structured resource_busy
         srv.set_mcp_shared(false);

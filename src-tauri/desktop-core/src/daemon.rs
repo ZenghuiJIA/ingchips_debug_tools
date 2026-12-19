@@ -1,13 +1,16 @@
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RPC_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STDERR_RING_LINES: usize = 120;
+const MAX_STDERR_LINE_CHARS: usize = 512;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LONG_RPC_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -96,17 +99,19 @@ fn terminate_process_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+type StdinWriteReq = (String, SyncSender<Result<(), String>>);
+
 struct DaemonProcess {
     child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin_tx: SyncSender<StdinWriteReq>,
     stdout_rx: Receiver<Result<Value, String>>,
     #[cfg(windows)]
     _job: Option<WinJobGuard>,
 }
 
 /// Thread-safe, timeout-bounded JSON-RPC 2.0 client for `hil-daemon` / `hil-python-worker`.
-/// Uses a dedicated stdout reader thread and lock-free termination path so `stop()`
-/// can never deadlock behind a wedged USB/SWD RPC call.
+/// Uses dedicated persistent stdin-writer, stdout-reader, and stderr-ring threads so high-rate
+/// RPCs never churn OS threads and `stop()` never deadlocks behind a wedged USB/SWD call.
 pub struct DaemonClient {
     /// Serializes RPC request-response turns so concurrent callers don't interleave stdout lines.
     rpc_gate: Mutex<()>,
@@ -114,6 +119,8 @@ pub struct DaemonClient {
     proc: Mutex<Option<DaemonProcess>>,
     req_id: AtomicU64,
     child_pid: Mutex<Option<u32>>,
+    stderr_ring: Arc<Mutex<VecDeque<String>>>,
+    restart_generation: AtomicU64,
 }
 
 impl Default for DaemonClient {
@@ -129,11 +136,51 @@ impl DaemonClient {
             proc: Mutex::new(None),
             req_id: AtomicU64::new(1),
             child_pid: Mutex::new(None),
+            stderr_ring: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_RING_LINES))),
+            restart_generation: AtomicU64::new(0),
         }
     }
 
     pub fn pid(&self) -> Option<u32> {
         *self.child_pid.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_running(&self) -> bool {
+        let mut guard = self.proc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dp) = guard.as_mut() {
+            match dp.child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    *guard = None;
+                    *self.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn restart_generation(&self) -> u64 {
+        self.restart_generation.load(Ordering::Acquire)
+    }
+
+    /// Return recent daemon stderr diagnostic lines (preserved in a bounded ring buffer).
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn tail_stderr_summary(&self, max_lines: usize) -> String {
+        let ring = self.stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_empty() {
+            return String::new();
+        }
+        let skip = ring.len().saturating_sub(max_lines);
+        let joined: Vec<String> = ring.iter().skip(skip).cloned().collect();
+        format!(" [stderr: {}]", joined.join(" | "))
     }
 
     fn find_daemon_command() -> Option<Command> {
@@ -185,8 +232,13 @@ impl DaemonClient {
             .parent()
             .map(|p| p.join("daemon").join("daemon_entry.py"));
         if let Some(script) = dev_script.filter(|p| p.is_file()) {
-            let py = std::env::var("HIL_PYTHON")
-                .unwrap_or_else(|_| if cfg!(windows) { "python".into() } else { "python3".into() });
+            let py = std::env::var("HIL_PYTHON").unwrap_or_else(|_| {
+                if cfg!(windows) {
+                    "python".into()
+                } else {
+                    "python3".into()
+                }
+            });
             let mut cmd = Command::new(py);
             cmd.arg(script)
                 .arg("--parent-pid")
@@ -196,7 +248,7 @@ impl DaemonClient {
         None
     }
 
-    fn spawn_daemon() -> Result<(DaemonProcess, u32), String> {
+    fn spawn_daemon(stderr_ring: Arc<Mutex<VecDeque<String>>>) -> Result<(DaemonProcess, u32), String> {
         let mut cmd = Self::find_daemon_command().ok_or_else(|| {
             "未找到 hil-daemon / hil-python-worker 可执行文件（请确认 bin/ 或 binaries/ 目录完整）"
                 .to_string()
@@ -204,7 +256,7 @@ impl DaemonClient {
         cmd.env("PYINSTALLER_RESET_ENVIRONMENT", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -217,7 +269,7 @@ impl DaemonClient {
         let pid = child.id();
         #[cfg(windows)]
         let _job = WinJobGuard::create_and_assign(pid);
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| "daemon stdin 不可用".to_string())?;
@@ -225,7 +277,58 @@ impl DaemonClient {
             .stdout
             .take()
             .ok_or_else(|| "daemon stdout 不可用".to_string())?;
+        let stderr_opt = child.stderr.take();
 
+        // 1. Persistent stdin writer thread (eliminates per-RPC OS thread creation churn)
+        let (stdin_tx, stdin_rx) = sync_channel::<StdinWriteReq>(8);
+        std::thread::Builder::new()
+            .name("hil-daemon-stdin".into())
+            .spawn(move || {
+                while let Ok((line, ack)) = stdin_rx.recv() {
+                    let res = stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|_| stdin.flush())
+                        .map_err(|e| e.to_string());
+                    let is_err = res.is_err();
+                    let _ = ack.try_send(res);
+                    if is_err {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        // 2. Bounded stderr diagnostic ring collector
+        if let Some(stderr) = stderr_opt {
+            std::thread::Builder::new()
+                .name("hil-daemon-stderr".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let capped: String =
+                                    trimmed.chars().take(MAX_STDERR_LINE_CHARS).collect();
+                                let mut ring =
+                                    stderr_ring.lock().unwrap_or_else(|e| e.into_inner());
+                                if ring.len() >= MAX_STDERR_RING_LINES {
+                                    ring.pop_front();
+                                }
+                                ring.push_back(capped);
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // 3. Persistent stdout JSON-RPC reader thread
         let (tx, rx) = sync_channel(16);
         std::thread::Builder::new()
             .name("hil-daemon-stdout".into())
@@ -270,7 +373,7 @@ impl DaemonClient {
         Ok((
             DaemonProcess {
                 child,
-                stdin: Arc::new(Mutex::new(stdin)),
+                stdin_tx,
                 stdout_rx: rx,
                 #[cfg(windows)]
                 _job,
@@ -348,7 +451,7 @@ impl DaemonClient {
         timeout: Duration,
     ) -> Result<Value, String> {
         let _rpc_guard = self.rpc_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let (stdin_arc, id) = {
+        let (stdin_tx, id) = {
             let mut guard = self.proc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(dp) = guard.as_mut() {
                 if let Ok(Some(_)) = dp.child.try_wait() {
@@ -357,13 +460,14 @@ impl DaemonClient {
                 }
             }
             if guard.is_none() {
-                let (dp, pid) = Self::spawn_daemon()?;
+                let (dp, pid) = Self::spawn_daemon(Arc::clone(&self.stderr_ring))?;
                 *self.child_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+                self.restart_generation.fetch_add(1, Ordering::AcqRel);
                 *guard = Some(dp);
             }
             let dp = guard.as_ref().unwrap();
             (
-                Arc::clone(&dp.stdin),
+                dp.stdin_tx.clone(),
                 self.req_id.fetch_add(1, Ordering::SeqCst),
             )
         };
@@ -379,26 +483,20 @@ impl DaemonClient {
         });
         let line = serde_json::to_string(&req).map_err(|e| e.to_string())? + "\n";
 
-        // Bounded write via worker thread so a stalled pipe never hangs indefinitely
-        let (w_tx, w_rx) = sync_channel(1);
-        std::thread::spawn(move || {
-            let res = stdin_arc
-                .lock()
-                .map_err(|_| "daemon stdin 锁异常".to_string())
-                .and_then(|mut s| {
-                    s.write_all(line.as_bytes())
-                        .and_then(|_| s.flush())
-                        .map_err(|e| e.to_string())
-                });
-            let _ = w_tx.send(res);
-        });
-        let write_res = w_rx
-            .recv_timeout(timeout.min(Duration::from_secs(5)))
-            .map_err(|_| "写入 daemon 管道超时".to_string())
-            .and_then(|r| r);
+        let (ack_tx, ack_rx) = sync_channel(1);
+        let write_timeout = timeout.min(Duration::from_secs(5));
+        let write_res = stdin_tx
+            .send((line, ack_tx))
+            .map_err(|_| "daemon stdin 队列已断开".to_string())
+            .and_then(|_| {
+                ack_rx
+                    .recv_timeout(write_timeout)
+                    .map_err(|_| "写入 daemon 管道超时".to_string())?
+            });
         if let Err(e) = write_res {
+            let diag = self.tail_stderr_summary(3);
             self.kill_current_process();
-            return Err(format!("写入 daemon 失败 (已重置连接): {}", e));
+            return Err(format!("写入 daemon 失败 (已重置连接): {}{}", e, diag));
         }
 
         // Wait for matching response ID with strict deadline, releasing `self.proc` lock while waiting!
@@ -406,11 +504,13 @@ impl DaemonClient {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                let diag = self.tail_stderr_summary(3);
                 self.kill_current_process();
                 return Err(format!(
-                    "调用 {} 超时（{}s），已重置后台进程；硬件状态可能未知",
+                    "调用 {} 超时（{}s），已重置后台进程；硬件状态可能未知{}",
                     tool_name,
-                    timeout.as_secs()
+                    timeout.as_secs(),
+                    diag
                 ));
             }
             let slice_wait = remaining.min(Duration::from_millis(200));
@@ -423,8 +523,9 @@ impl DaemonClient {
             };
             match recv_outcome {
                 Ok(Ok(parsed)) => {
-                    // Ignore server-initiated JSON-RPC notifications (no `id` or `id: null`) instead of killing the worker.
-                    if parsed.get("id").map_or(true, |v| v.is_null()) && parsed.get("method").is_some() {
+                    if parsed.get("id").map_or(true, |v| v.is_null())
+                        && parsed.get("method").is_some()
+                    {
                         continue;
                     }
                     let res = Self::unwrap_rpc_response(parsed, Some(id));
@@ -436,13 +537,18 @@ impl DaemonClient {
                     return res;
                 }
                 Ok(Err(e)) => {
+                    let diag = self.tail_stderr_summary(3);
                     self.kill_current_process();
-                    return Err(e);
+                    return Err(format!("{}{}", e, diag));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let diag = self.tail_stderr_summary(3);
                     self.kill_current_process();
-                    return Err("hil-daemon 通道断开，下次调用将自动重启".into());
+                    return Err(format!(
+                        "hil-daemon 通道断开，下次调用将自动重启{}",
+                        diag
+                    ));
                 }
             }
         }
@@ -460,10 +566,12 @@ impl DaemonClient {
         let dp_opt = self.proc.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut dp) = dp_opt {
             // Ask daemon to release USB probe locks cleanly before forced tree termination
-            if let Ok(mut stdin) = dp.stdin.try_lock() {
-                let shutdown_req = r#"{"jsonrpc":"2.0","id":0,"method":"shutdown","params":{}}"#;
-                let _ = writeln!(stdin, "{}", shutdown_req);
-                let _ = stdin.flush();
+            let (ack_tx, ack_rx) = sync_channel(1);
+            let shutdown_req =
+                "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"shutdown\",\"params\":{}}\n"
+                    .to_string();
+            if dp.stdin_tx.try_send((shutdown_req, ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_millis(120));
             }
             let wait_deadline = Instant::now() + Duration::from_millis(350);
             while Instant::now() < wait_deadline {
@@ -501,7 +609,6 @@ mod tests {
         let val = DaemonClient::unwrap_rpc_response(ok_mcp, Some(1)).unwrap();
         assert_eq!(val["bytes_b64"], "AQID");
 
-        // Mismatched response ID must be rejected
         let wrong_id = json!({
             "jsonrpc": "2.0",
             "id": 99,

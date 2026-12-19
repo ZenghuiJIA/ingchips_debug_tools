@@ -8,12 +8,12 @@ use std::sync::{Mutex, OnceLock};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn config_io_lock() -> &'static Mutex<()> {
+pub(crate) fn config_io_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
     }
@@ -32,22 +32,43 @@ fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
     };
     #[cfg(not(unix))]
     let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {}", e))?;
-    f.write_all(data).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    f.write_all(data)
+        .map_err(|e| format!("写入临时文件失败: {}", e))?;
     let _ = f.sync_all();
     drop(f);
-    fs::rename(&tmp, path).or_else(|_| {
-        // Fallback if target is temporarily locked on Windows
-        let res = fs::copy(&tmp, path).map(|_| ());
-        let _ = fs::remove_file(&tmp);
-        res
-    }).map_err(|e| format!("原子替换文件失败: {}", e))
+    fs::rename(&tmp, path)
+        .or_else(|_| {
+            // Fallback if target is temporarily locked on Windows
+            let res = fs::copy(&tmp, path).map(|_| ());
+            let _ = fs::remove_file(&tmp);
+            res
+        })
+        .map_err(|e| format!("原子替换文件失败: {}", e))
 }
 
+fn default_ui_scale_percent() -> u16 {
+    100
+}
+fn default_ui_font_family() -> String {
+    ".SystemUIFont".into()
+}
+fn default_mono_font_family() -> String {
+    "JetBrains Mono".into()
+}
+fn default_mono_font_size_px() -> f32 {
+    13.0
+}
+fn default_appearance_mode() -> String {
+    "Dark".into()
+}
 fn default_window_width() -> f32 {
     1440.0
 }
 fn default_window_height() -> f32 {
     900.0
+}
+fn default_window_state() -> String {
+    "Windowed".into()
 }
 fn default_last_tab() -> String {
     "serial".into()
@@ -75,6 +96,18 @@ fn default_data_bits() -> u8 {
 fn default_flow_control() -> String {
     "None".into()
 }
+fn default_serial_split_mode() -> String {
+    "Single".into()
+}
+fn default_serial_split_ratio() -> f32 {
+    0.5
+}
+fn default_serial_drawer() -> String {
+    "None".into()
+}
+fn default_serial_drawer_width() -> f32 {
+    270.0
+}
 fn default_proto_header() -> String {
     "AA 55".into()
 }
@@ -83,6 +116,12 @@ fn default_proto_tail() -> String {
 }
 fn default_proto_checksum() -> String {
     "Sum8".into()
+}
+fn default_target_mcu() -> String {
+    "ing9188xx".into()
+}
+fn default_swd_clock_khz() -> u32 {
+    4000
 }
 
 pub fn default_highlight_rules() -> Vec<PersistedHighlightRule> {
@@ -158,7 +197,7 @@ pub struct PersistedProtoField {
 pub struct PersistedWatchVar {
     pub name: String,
     pub address: u64,
-    /// "U8" | "I8" | "U16Le" | "I16Le" | "U32Le" | "I32Le" | "F32Le"
+    /// "U8" | "I8" | "U16Le" | "I16Le" | "U32Le" | "I32Le" | "F32Le" | "U64Le" | "I64Le" | "F64Le"
     pub var_type: String,
     pub channel_name: String,
     pub enabled: bool,
@@ -184,16 +223,56 @@ pub struct AppConfig {
     pub locale_id: String,
     pub font_size_px: u8,
     pub debug_backend: DebugBackendMode,
+    // Dual-track HiDPI / UI Zoom & Independent Fonts (Option A)
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
+    #[serde(default = "default_ui_font_family")]
+    pub ui_font_family: String,
+    #[serde(default = "default_mono_font_family")]
+    pub mono_font_family: String,
+    #[serde(default = "default_mono_font_size_px")]
+    pub mono_font_size_px: f32,
+    // Skinning & Terminal Appearance (Option A)
+    #[serde(default = "default_appearance_mode")]
+    pub appearance_mode: String,
+    #[serde(default)]
+    pub custom_accent_hex: Option<u32>,
+    #[serde(default)]
+    pub force_dark_terminal: bool,
+    // Complete Multi-Monitor Window & Layout Memory (Option A)
+    #[serde(default)]
+    pub window_x: Option<f32>,
+    #[serde(default)]
+    pub window_y: Option<f32>,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_window_height")]
     pub window_height: f32,
+    #[serde(default = "default_window_state")]
+    pub window_state: String,
+    #[serde(default)]
+    pub window_display_uuid: Option<String>,
     #[serde(default = "default_last_tab")]
     pub last_tab: String,
     #[serde(default = "default_pinned_tabs")]
     pub pinned_tabs: Vec<String>,
+    #[serde(default)]
+    pub auto_connect_on_startup: bool,
+    #[serde(default = "default_serial_split_mode")]
+    pub serial_split_mode: String,
+    #[serde(default = "default_serial_split_ratio")]
+    pub serial_split_ratio: f32,
+    #[serde(default = "default_serial_drawer")]
+    pub serial_drawer: String,
+    #[serde(default = "default_serial_drawer_width")]
+    pub serial_drawer_width: f32,
+    #[serde(default)]
+    pub serial_show_mini_wave: bool,
+    #[serde(default)]
+    pub memory_show_live_watch: bool,
     #[serde(default = "default_true")]
     pub silent_update_check: bool,
+    // Serial & Protocol Preferences
     #[serde(default = "default_baud")]
     pub serial_default_baud: u32,
     #[serde(default = "default_framing")]
@@ -229,6 +308,17 @@ pub struct AppConfig {
     #[serde(default)]
     pub custom_protocol_rx_decode: bool,
     #[serde(default)]
+    pub custom_protocol_include_header_crc: bool,
+    // Shared Board / SWD Workspace Defaults (Option A)
+    #[serde(default = "default_target_mcu")]
+    pub default_target_mcu: String,
+    #[serde(default = "default_swd_clock_khz")]
+    pub default_swd_clock_khz: u32,
+    #[serde(default)]
+    pub last_elf_path: Option<String>,
+    #[serde(default)]
+    pub last_pack_path: Option<String>,
+    #[serde(default)]
     pub live_watch_vars: Vec<PersistedWatchVar>,
     /// Local-only optional LLM API settings (NEVER exported into shared .hilproj.json)
     #[serde(default)]
@@ -246,10 +336,28 @@ impl Default for AppConfig {
             locale_id: "zh-CN".into(),
             font_size_px: 13,
             debug_backend: DebugBackendMode::PyOcd,
+            ui_scale_percent: default_ui_scale_percent(),
+            ui_font_family: default_ui_font_family(),
+            mono_font_family: default_mono_font_family(),
+            mono_font_size_px: default_mono_font_size_px(),
+            appearance_mode: default_appearance_mode(),
+            custom_accent_hex: None,
+            force_dark_terminal: false,
+            window_x: None,
+            window_y: None,
             window_width: default_window_width(),
             window_height: default_window_height(),
+            window_state: default_window_state(),
+            window_display_uuid: None,
             last_tab: default_last_tab(),
             pinned_tabs: default_pinned_tabs(),
+            auto_connect_on_startup: false,
+            serial_split_mode: default_serial_split_mode(),
+            serial_split_ratio: default_serial_split_ratio(),
+            serial_drawer: default_serial_drawer(),
+            serial_drawer_width: default_serial_drawer_width(),
+            serial_show_mini_wave: false,
+            memory_show_live_watch: false,
             silent_update_check: true,
             serial_default_baud: default_baud(),
             serial_default_framing: default_framing(),
@@ -268,6 +376,11 @@ impl Default for AppConfig {
             custom_protocol_checksum: default_proto_checksum(),
             custom_protocol_fields: Vec::new(),
             custom_protocol_rx_decode: false,
+            custom_protocol_include_header_crc: false,
+            default_target_mcu: default_target_mcu(),
+            default_swd_clock_khz: default_swd_clock_khz(),
+            last_elf_path: None,
+            last_pack_path: None,
             live_watch_vars: Vec::new(),
             ai_api_base_url: String::new(),
             ai_api_model: String::new(),
@@ -277,7 +390,7 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn config_path() -> Option<PathBuf> {
+    pub fn config_dir() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         let base = std::env::var_os("APPDATA").map(PathBuf::from);
         #[cfg(not(target_os = "windows"))]
@@ -285,27 +398,62 @@ impl AppConfig {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
 
-        base.map(|dir| dir.join("ai-hil-debugger").join("config.json"))
+        base.map(|dir| dir.join("ai-hil-debugger"))
     }
 
-    pub fn load() -> Self {
+    pub fn config_path() -> Option<PathBuf> {
+        Self::config_dir().map(|dir| dir.join("config.json"))
+    }
+
+    pub fn themes_dir() -> Option<PathBuf> {
+        Self::config_dir().map(|dir| dir.join("themes"))
+    }
+
+    pub fn clamped_ui_scale_percent(&self) -> u16 {
+        self.ui_scale_percent.clamp(80, 200)
+    }
+
+    pub fn clamped_mono_font_size_px(&self) -> f32 {
+        if self.mono_font_size_px.is_finite() {
+            self.mono_font_size_px.clamp(10.0, 24.0)
+        } else {
+            13.0
+        }
+    }
+
+    pub fn load_from_file(path: &Path) -> Self {
         let _guard = config_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
-        match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<Self>(&raw).unwrap_or_default(),
+        match fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let bak = path.with_extension("json.bak");
+                    let _ = fs::copy(path, &bak);
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
         let _guard = config_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        atomic_write_bytes(path, json.as_bytes())
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        Self::load_from_file(&path)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
         let Some(path) = Self::config_path() else {
             return Err("无法定位用户配置目录".into());
         };
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        atomic_write_bytes(&path, json.as_bytes())
+        self.save_to_file(&path)
     }
 
     /// Atomic locked read-modify-write helper so concurrent view mutations never clobber each other.
@@ -321,7 +469,6 @@ impl AppConfig {
             Ok(raw) => match serde_json::from_str::<Self>(&raw) {
                 Ok(parsed) => parsed,
                 Err(_) => {
-                    // Back up corrupted config.json before resetting so user data is never silently lost
                     let bak = path.with_extension("json.bak");
                     let _ = fs::copy(&path, &bak);
                     Self::default()
@@ -366,6 +513,8 @@ pub struct WorkspaceProfile {
     pub schema_version: u32,
     pub project_name: String,
     pub target_mcu: String,
+    #[serde(default = "default_swd_clock_khz")]
+    pub swd_clock_khz: u32,
     pub serial_baud: u32,
     pub serial_framing: String,
     pub serial_data_bits: u8,
@@ -391,13 +540,21 @@ pub struct WorkspaceProfile {
     #[serde(default)]
     pub custom_protocol_rx_decode: bool,
     #[serde(default)]
+    pub custom_protocol_include_header_crc: bool,
+    #[serde(default)]
+    pub memory_show_live_watch: bool,
+    #[serde(default)]
     pub recent_firmware_files: Vec<String>,
     #[serde(default)]
     pub live_watch_vars: Vec<PersistedWatchVar>,
 }
 
 impl WorkspaceProfile {
-    pub fn from_config(cfg: &AppConfig, project_name: impl Into<String>, target_mcu: impl Into<String>) -> Self {
+    pub fn from_config(
+        cfg: &AppConfig,
+        project_name: impl Into<String>,
+        target_mcu: impl Into<String>,
+    ) -> Self {
         // Strip potentially sensitive local command history entries (passwords/tokens/PSKs)
         // and omit machine-specific local paths from team-shared .hilproj.json files.
         let safe_history: Vec<String> = cfg
@@ -414,10 +571,17 @@ impl WorkspaceProfile {
             })
             .cloned()
             .collect();
+        let mcu: String = target_mcu.into();
+        let eff_mcu = if mcu.trim().is_empty() {
+            cfg.default_target_mcu.clone()
+        } else {
+            mcu
+        };
         Self {
             schema_version: 1,
             project_name: project_name.into(),
-            target_mcu: target_mcu.into(),
+            target_mcu: eff_mcu,
+            swd_clock_khz: cfg.default_swd_clock_khz,
             serial_baud: cfg.serial_default_baud,
             serial_framing: cfg.serial_default_framing.clone(),
             serial_data_bits: cfg.serial_default_data_bits,
@@ -432,12 +596,20 @@ impl WorkspaceProfile {
             custom_protocol_checksum: cfg.custom_protocol_checksum.clone(),
             custom_protocol_fields: cfg.custom_protocol_fields.clone(),
             custom_protocol_rx_decode: cfg.custom_protocol_rx_decode,
+            custom_protocol_include_header_crc: cfg.custom_protocol_include_header_crc,
+            memory_show_live_watch: cfg.memory_show_live_watch,
             recent_firmware_files: Vec::new(),
             live_watch_vars: cfg.live_watch_vars.clone(),
         }
     }
 
     pub fn apply_to_config(&self, cfg: &mut AppConfig) {
+        if !self.target_mcu.trim().is_empty() {
+            cfg.default_target_mcu = self.target_mcu.clone();
+        }
+        if self.swd_clock_khz > 0 {
+            cfg.default_swd_clock_khz = self.swd_clock_khz;
+        }
         cfg.serial_default_baud = self.serial_baud;
         cfg.serial_default_framing = self.serial_framing.clone();
         cfg.serial_default_data_bits = self.serial_data_bits;
@@ -454,6 +626,8 @@ impl WorkspaceProfile {
         cfg.custom_protocol_checksum = self.custom_protocol_checksum.clone();
         cfg.custom_protocol_fields = self.custom_protocol_fields.clone();
         cfg.custom_protocol_rx_decode = self.custom_protocol_rx_decode;
+        cfg.custom_protocol_include_header_crc = self.custom_protocol_include_header_crc;
+        cfg.memory_show_live_watch = self.memory_show_live_watch;
         if !self.recent_firmware_files.is_empty() {
             cfg.recent_firmware_files = self.recent_firmware_files.clone();
         }
@@ -490,6 +664,12 @@ mod tests {
             locale_id: "en".into(),
             font_size_px: 15,
             debug_backend: DebugBackendMode::ProbeRsHybrid,
+            ui_scale_percent: 125,
+            mono_font_size_px: 14.5,
+            window_x: Some(120.0),
+            window_y: Some(80.0),
+            window_state: "Maximized".into(),
+            custom_protocol_include_header_crc: true,
             ..Default::default()
         };
         cfg.push_cmd_history("AT+VER");
@@ -500,6 +680,7 @@ mod tests {
         assert_eq!(parsed, cfg);
         assert_eq!(parsed.cmd_history[0], "PWM=500");
         assert_eq!(parsed.recent_firmware_files[0], "build/app.bin");
+        assert_eq!(parsed.clamped_ui_scale_percent(), 125);
     }
 
     #[test]
@@ -512,11 +693,20 @@ mod tests {
         }"#;
         let parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.font_size_px, 14);
+        assert_eq!(parsed.ui_scale_percent, 100);
+        assert_eq!(parsed.ui_font_family, ".SystemUIFont");
+        assert_eq!(parsed.mono_font_family, "JetBrains Mono");
+        assert!((parsed.mono_font_size_px - 13.0).abs() < 1e-6);
+        assert_eq!(parsed.appearance_mode, "Dark");
+        assert_eq!(parsed.window_state, "Windowed");
+        assert!(!parsed.auto_connect_on_startup);
         assert_eq!(parsed.serial_default_baud, 115200);
         assert_eq!(parsed.serial_default_data_bits, 8);
         assert_eq!(parsed.serial_default_flow_control, "None");
         assert!(!parsed.highlight_rules.is_empty());
         assert_eq!(parsed.window_width, 1440.0);
+        assert_eq!(parsed.default_target_mcu, "ing9188xx");
+        assert_eq!(parsed.default_swd_clock_khz, 4000);
     }
 
     #[test]
@@ -524,6 +714,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.serial_default_baud = 921600;
         cfg.serial_default_flow_control = "RTS/CTS".into();
+        cfg.custom_protocol_include_header_crc = true;
+        cfg.default_swd_clock_khz = 1000;
         cfg.push_cmd_history("BOOT");
         cfg.live_watch_vars.push(PersistedWatchVar {
             name: "g_motor_rpm".into(),
@@ -544,6 +736,8 @@ mod tests {
         loaded.apply_to_config(&mut target_cfg);
         assert_eq!(target_cfg.serial_default_baud, 921600);
         assert_eq!(target_cfg.serial_default_flow_control, "RTS/CTS");
+        assert!(target_cfg.custom_protocol_include_header_crc);
+        assert_eq!(target_cfg.default_swd_clock_khz, 1000);
         assert_eq!(target_cfg.live_watch_vars.len(), 1);
     }
 }
