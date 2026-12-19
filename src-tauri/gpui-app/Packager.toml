@@ -1,7 +1,7 @@
 name = "ai-hil-debugger-gpui"
 product-name = "AI-HIL Debugger"
 identifier = "com.aihil.debugger"
-version = "1.5.1"
+version = "1.5.2"
 description = "Lightweight Native Rust GPUI Embedded HIL Debugger"
 authors = ["zenghuiJIA <zenghui.JIA@ingchips.com>"]
 out-dir = "../../release/installers"

@@ -6,7 +6,9 @@ Cross-platform build & package script for AI-HIL Debugger (GPUI Native Edition):
 - Linux:   builds release binary, portable tar.gz (+sha256), .deb and .AppImage packages
 """
 
+import datetime
 import hashlib
+import json
 import platform
 import shutil
 import subprocess
@@ -20,6 +22,7 @@ SRC_TAURI = ROOT_DIR / "src-tauri"
 GPUI_DIR = SRC_TAURI / "gpui-app"
 RELEASE_DIR = ROOT_DIR / "release"
 IS_WINDOWS = platform.system() == "Windows"
+GITHUB_REPO = "ZenghuiJIA/ingchips_debug_tools"
 
 
 def resolve_version() -> str:
@@ -27,7 +30,7 @@ def resolve_version() -> str:
         if not arg.startswith("-") and arg.strip():
             v = arg.strip()
             return v if v.startswith("v") else f"v{v}"
-    return "v1.5.1"
+    return "v1.5.2"
 
 
 def run(cmd: list[str], cwd: Path):
@@ -35,14 +38,111 @@ def run(cmd: list[str], cwd: Path):
     subprocess.run(cmd, cwd=str(cwd), check=True)
 
 
-def write_sha256(file_path: Path):
+def sha256_file(file_path: Path) -> str:
     h = hashlib.sha256()
     with open(file_path, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
+    return h.hexdigest()
+
+
+def write_sha256(file_path: Path) -> tuple[Path, str]:
+    digest = sha256_file(file_path)
     sha_file = file_path.with_name(f"{file_path.name}.sha256")
-    sha_file.write_text(f"{h.hexdigest()}  {file_path.name}\n", encoding="utf-8")
-    return sha_file
+    sha_file.write_text(f"{digest}  {file_path.name}\n", encoding="utf-8")
+    return sha_file, digest
+
+
+def load_release_notes_excerpt(tag: str, max_chars: int = 800) -> str:
+    candidates = [
+        ROOT_DIR / "docs" / f"RELEASE_NOTES_{tag}.md",
+        ROOT_DIR / "RELEASE_NOTES.md",
+    ]
+    raw = ""
+    for path in candidates:
+        if path.is_file():
+            raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+            break
+    if not raw:
+        return ""
+    lines = []
+    total = 0
+    for line in raw.splitlines():
+        stripped = line.rstrip()
+        if total + len(stripped) + 1 > max_chars:
+            lines.append("...")
+            break
+        lines.append(stripped)
+        total += len(stripped) + 1
+    return "\n".join(lines).strip()
+
+
+def generate_windows_update_manifest(
+    version_tag: str,
+    portable_zip: Path,
+    installers_dir: Path,
+    out_path: Path | None = None,
+) -> Path:
+    """Generate Windows-only zero-rate-limit updater manifest (`latest-windows.json`)
+    and `.sha256` checksum files for NSIS and MSI installers."""
+    tag = version_tag if version_tag.startswith("v") else f"v{version_tag}"
+    ver_num = tag.lstrip("vV")
+    base_dl = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
+
+    def make_asset_entry(path: Path) -> dict:
+        _, digest = write_sha256(path)
+        return {
+            "name": path.name,
+            "url": f"{base_dl}/{path.name}",
+            "sha256": digest,
+            "size": path.stat().st_size,
+        }
+
+    nsis_candidates = sorted(
+        installers_dir.glob(f"*{ver_num}*-setup.exe"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ) or sorted(
+        installers_dir.glob("*-setup.exe"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    msi_candidates = sorted(
+        installers_dir.glob(f"*{ver_num}*.msi"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    ) or sorted(
+        installers_dir.glob("*.msi"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+    assets: dict[str, dict | None] = {
+        "nsis": make_asset_entry(nsis_candidates[0]) if nsis_candidates else None,
+        "msi": make_asset_entry(msi_candidates[0]) if msi_candidates else None,
+        "portable_zip": make_asset_entry(portable_zip) if portable_zip.is_file() else None,
+    }
+
+    manifest = {
+        "schema_version": 1,
+        "version": ver_num,
+        "tag": tag,
+        "published_at": datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases/tag/{tag}",
+        "notes": load_release_notes_excerpt(tag),
+        "assets": assets,
+    }
+
+    target = out_path or (RELEASE_DIR / "latest-windows.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target
 
 
 def assemble_portable(exe_path: Path, version: str) -> tuple[Path, Path]:
@@ -199,6 +299,10 @@ def main():
 
     if IS_WINDOWS:
         run(["cargo", "packager", "--release", "--formats", "nsis,wix"], cwd=GPUI_DIR)
+        manifest_path = generate_windows_update_manifest(
+            version, archive_path, RELEASE_DIR / "installers"
+        )
+        print(f"[OK] Windows update manifest: {manifest_path}")
     else:
         # 1. Build .deb first
         run(["cargo", "packager", "--release", "--formats", "deb"], cwd=GPUI_DIR)

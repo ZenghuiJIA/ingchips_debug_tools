@@ -5,6 +5,8 @@ pub mod skill_installer;
 pub mod tabs;
 pub mod theme;
 pub mod typography;
+#[cfg(target_os = "windows")]
+pub mod updater;
 pub mod views;
 
 #[cfg(test)]

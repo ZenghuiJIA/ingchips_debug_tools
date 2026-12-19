@@ -272,6 +272,10 @@ pub struct AppConfig {
     pub memory_show_live_watch: bool,
     #[serde(default = "default_true")]
     pub silent_update_check: bool,
+    #[serde(default)]
+    pub update_mirror_url: String,
+    #[serde(default)]
+    pub ignored_update_version: String,
     // Serial & Protocol Preferences
     #[serde(default = "default_baud")]
     pub serial_default_baud: u32,
@@ -359,6 +363,8 @@ impl Default for AppConfig {
             serial_show_mini_wave: false,
             memory_show_live_watch: false,
             silent_update_check: true,
+            update_mirror_url: String::new(),
+            ignored_update_version: String::new(),
             serial_default_baud: default_baud(),
             serial_default_framing: default_framing(),
             serial_default_data_bits: default_data_bits(),

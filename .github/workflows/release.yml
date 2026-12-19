@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v1.5.1, optional on manual run)'
+        description: 'Release version tag (e.g. v1.5.2, optional on manual run)'
         required: false
-        default: 'v1.5.1'
+        default: 'v1.5.2'
         type: string
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
             is_tag="true"
           fi
           if [[ -z "$tag" ]]; then
-            tag="v1.5.1"
+            tag="v1.5.2"
           fi
           if [[ ! "$tag" =~ ^v ]]; then
             tag="v${tag}"
@@ -115,8 +115,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
           Copy-Item "release/AI-HIL-Debugger-GPUI-*-windows-x64.zip*" dist-windows/
-          Copy-Item "release/installers/*-setup.exe" dist-windows/
-          Copy-Item "release/installers/*.msi" dist-windows/
+          Copy-Item "release/installers/*-setup.exe*" dist-windows/
+          Copy-Item "release/installers/*.msi*" dist-windows/
+          Copy-Item "release/latest-windows.json" dist-windows/
           Get-ChildItem dist-windows | Format-Table Name, Length -AutoSize
 
       - name: Upload Windows release artifacts

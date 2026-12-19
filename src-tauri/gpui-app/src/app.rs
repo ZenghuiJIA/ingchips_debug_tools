@@ -74,6 +74,31 @@ struct ToastItem {
     created_at: Instant,
 }
 
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+enum WinUpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        latest_tag: String,
+    },
+    Available {
+        manifest: crate::updater::UpdateManifest,
+        install_kind: crate::updater::InstallKind,
+        asset: Option<crate::updater::UpdateAsset>,
+    },
+    Downloading {
+        manifest: crate::updater::UpdateManifest,
+        asset: crate::updater::UpdateAsset,
+        progress: crate::updater::DownloadProgress,
+    },
+    ReadyToInstall {
+        manifest: crate::updater::UpdateManifest,
+        verified: crate::updater::VerifiedDownload,
+    },
+    Error(String),
+}
+
 pub struct MainApp {
     pub backend: DesktopBackend,
     pub current_tab: AppTab,
@@ -101,8 +126,18 @@ pub struct MainApp {
     pub trim_notice: Option<String>,
     skill_install_status: Option<String>,
     skill_installing: bool,
-    update_status: Option<String>,
-    update_checking: bool,
+    #[cfg(target_os = "windows")]
+    win_install_kind: crate::updater::InstallKind,
+    #[cfg(target_os = "windows")]
+    win_update_state: WinUpdateState,
+    #[cfg(target_os = "windows")]
+    win_update_cancel: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    win_update_progress_shared: Arc<Mutex<Option<crate::updater::DownloadProgress>>>,
+    #[cfg(target_os = "windows")]
+    silent_update_check: bool,
+    #[cfg(target_os = "windows")]
+    update_mirror_input: Entity<InputState>,
     font_catalog: FontCatalog,
     ui_font_select: Entity<SelectState<SearchableVec<SharedString>>>,
     mono_font_select: Entity<SelectState<SearchableVec<SharedString>>>,
@@ -246,6 +281,23 @@ impl MainApp {
             }
             st
         });
+
+        #[cfg(target_os = "windows")]
+        let (win_install_kind, silent_update_check, update_mirror_input) = {
+            let kind = crate::updater::detect_install_kind();
+            let silent = cfg.silent_update_check;
+            let init_mirror = cfg.update_mirror_url.clone();
+            let mirror_input = cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder(
+                    "可选 GitHub 镜像前缀 (如 https://ghfast.top/，留空直连 GitHub)",
+                );
+                if !init_mirror.is_empty() {
+                    st.set_value(init_mirror, window, cx);
+                }
+                st
+            });
+            (kind, silent, mirror_input)
+        };
 
         let metrics = backend.collect_metrics();
         let nav_search_input = cx.new(|cx| {
@@ -442,6 +494,18 @@ impl MainApp {
                             app.trim_notice = None;
                             changed = true;
                         }
+                        #[cfg(target_os = "windows")]
+                        {
+                            if let Some(prog) = app.win_update_progress_shared.lock().unwrap().take()
+                            {
+                                if let WinUpdateState::Downloading { progress, .. } =
+                                    &mut app.win_update_state
+                                {
+                                    *progress = prog;
+                                    changed = true;
+                                }
+                            }
+                        }
                         if changed {
                             cx.notify();
                         }
@@ -453,6 +517,29 @@ impl MainApp {
             }
         })
         .detach();
+
+        #[cfg(target_os = "windows")]
+        if !cfg!(test) {
+            // Clean stale temp update downloads in background
+            std::thread::spawn(|| {
+                crate::updater::cleanup_stale_update_cache();
+            });
+            // Optional silent update check 4 seconds after startup (Windows only)
+            if silent_update_check {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(4))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.silent_update_check && matches!(app.win_update_state, WinUpdateState::Idle)
+                        {
+                            app.start_windows_update_check(true, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
 
         Self {
             backend,
@@ -481,8 +568,18 @@ impl MainApp {
             trim_notice: None,
             skill_install_status: None,
             skill_installing: false,
-            update_status: None,
-            update_checking: false,
+            #[cfg(target_os = "windows")]
+            win_install_kind,
+            #[cfg(target_os = "windows")]
+            win_update_state: WinUpdateState::Idle,
+            #[cfg(target_os = "windows")]
+            win_update_cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            win_update_progress_shared: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "windows")]
+            silent_update_check,
+            #[cfg(target_os = "windows")]
+            update_mirror_input,
             font_catalog,
             ui_font_select,
             mono_font_select,
@@ -830,6 +927,210 @@ impl MainApp {
         self.rss_mb = self.backend.collect_metrics().total_rss_mb;
         self.trim_notice = Some("已刷新".into());
         cx.notify();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_windows_update_check(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.win_update_state,
+            WinUpdateState::Checking | WinUpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        let mirror = self.update_mirror_input.read(cx).value().trim().to_string();
+        if !silent {
+            self.win_update_state = WinUpdateState::Checking;
+            cx.notify();
+        }
+        let backend = self.backend.clone();
+        let ignored_ver = backend.config.get().ignored_update_version.clone();
+        cx.spawn(async move |view, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::updater::check_for_updates(&mirror) })
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                match res {
+                    Ok(crate::updater::UpdateCheckOutcome::UpToDate { latest_tag, .. }) => {
+                        if !silent {
+                            app.win_update_state = WinUpdateState::UpToDate {
+                                latest_tag: latest_tag.clone(),
+                            };
+                            backend.notify_success(format!("当前已是最新版本 ({latest_tag})"));
+                        }
+                    }
+                    Ok(crate::updater::UpdateCheckOutcome::Available {
+                        manifest,
+                        install_kind,
+                        asset,
+                        ..
+                    }) => {
+                        let is_ignored =
+                            silent && ignored_ver.eq_ignore_ascii_case(&manifest.version);
+                        if !is_ignored {
+                            let tag = manifest.tag.clone();
+                            app.win_update_state = WinUpdateState::Available {
+                                manifest,
+                                install_kind,
+                                asset,
+                            };
+                            backend.notify_info(format!(
+                                "发现 Windows 新版本 {tag}，可在「设置 → 版本与自动更新」一键下载更新"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            app.win_update_state = WinUpdateState::Error(err.clone());
+                            backend.notify_warn(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_windows_update_download(&mut self, cx: &mut Context<Self>) {
+        let (manifest, install_kind, asset) = match &self.win_update_state {
+            WinUpdateState::Available {
+                manifest,
+                install_kind,
+                asset: Some(asset),
+            } => (manifest.clone(), *install_kind, asset.clone()),
+            _ => return,
+        };
+        let mirror = self.update_mirror_input.read(cx).value().trim().to_string();
+        self.win_update_cancel.store(false, Ordering::Release);
+        *self.win_update_progress_shared.lock().unwrap() = None;
+        self.win_update_state = WinUpdateState::Downloading {
+            manifest: manifest.clone(),
+            asset: asset.clone(),
+            progress: crate::updater::DownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes: asset.size,
+                bytes_per_sec: 0.0,
+            },
+        };
+        cx.notify();
+
+        let cancel_flag = Arc::clone(&self.win_update_cancel);
+        let prog_shared = Arc::clone(&self.win_update_progress_shared);
+        let backend = self.backend.clone();
+        let ver = manifest.version.clone();
+        let asset_clone = asset.clone();
+        cx.spawn(async move |view, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::updater::download_and_verify_asset(
+                        &ver,
+                        install_kind,
+                        &asset_clone,
+                        &mirror,
+                        &cancel_flag,
+                        move |p| {
+                            if let Ok(mut guard) = prog_shared.lock() {
+                                *guard = Some(p);
+                            }
+                        },
+                    )
+                })
+                .await;
+            let _ = view.update(cx, |app, cx| {
+                match res {
+                    Ok(verified) => {
+                        let tag = manifest.tag.clone();
+                        app.win_update_state = WinUpdateState::ReadyToInstall {
+                            manifest,
+                            verified,
+                        };
+                        backend.notify_success(format!(
+                            "更新包 {tag} 下载并 SHA-256 校验通过，点击「立即退出并安装更新」即可升级"
+                        ));
+                    }
+                    Err(err) => {
+                        if err == "已取消下载" {
+                            app.win_update_state = WinUpdateState::Available {
+                                manifest,
+                                install_kind,
+                                asset: Some(asset),
+                            };
+                            backend.notify_info("已取消更新包下载");
+                        } else {
+                            app.win_update_state = WinUpdateState::Error(err.clone());
+                            backend.notify_warn(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn install_windows_verified_update(&mut self, cx: &mut Context<Self>) {
+        let verified = match &self.win_update_state {
+            WinUpdateState::ReadyToInstall { verified, .. } => verified.clone(),
+            _ => return,
+        };
+        // Flush config, close serial/SWD connections, and terminate sidecar daemons so no EXE is locked.
+        self.backend.shutdown();
+        match crate::updater::launch_verified_update(&verified) {
+            Ok(()) => {
+                cx.quit();
+            }
+            Err(err) => {
+                self.win_update_state = WinUpdateState::Error(err.clone());
+                self.backend.notify_warn(err);
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_header_update_badge(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let sem = SemanticColors::for_theme(cx.theme().mode.is_dark());
+        let label = match &self.win_update_state {
+            WinUpdateState::Available { manifest, .. } => format!("↑ {}", manifest.tag),
+            WinUpdateState::Downloading { progress, .. } => {
+                format!("↓ {:.0}%", progress.fraction() * 100.0)
+            }
+            WinUpdateState::ReadyToInstall { manifest, .. } => {
+                format!("安装 {}", manifest.tag)
+            }
+            _ => return None,
+        };
+        Some(
+            div()
+                .id("hdr-win-update-badge")
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(sem.success.opacity(0.16))
+                .border_1()
+                .border_color(sem.success.opacity(0.5))
+                .hover(|s| s.bg(sem.success.opacity(0.26)))
+                .text_size(rem_px(11.))
+                .font_semibold()
+                .text_color(sem.success)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_settings = true;
+                    this.show_quick_nav = false;
+                    cx.notify();
+                }))
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn render_header_update_badge(&self, _cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        None
     }
 
     fn is_active_theme_dark(&self, cx: &App) -> bool {
@@ -1241,6 +1542,9 @@ impl MainApp {
                             .text_color(theme.muted_foreground)
                             .child("无活动连接")
                             .into_any_element()
+                    })
+                    .when_some(self.render_header_update_badge(cx), |this, badge| {
+                        this.child(badge)
                     })
                     .child(
                         Button::new("hdr-zoom")
@@ -2949,134 +3253,456 @@ impl MainApp {
                             ),
                     ),
             )
-            // About & Update Checker
+            // About & (Windows-only) Auto-Updater
+            .child(self.render_settings_about_and_update_card(cx))
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline(never)]
+    fn render_settings_about_and_update_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let sem = SemanticColors::for_theme(theme.mode.is_dark());
+        let active_hw = self
+            .terminal
+            .read(cx)
+            .active_connection_count()
+            .max(self.backend.serial.active_ports().len() + self.backend.network.active_count())
+            > 0
+            || self.backend.debug_probe.active_exclusive_operation().is_some();
+
+        let status_summary: String = match &self.win_update_state {
+            WinUpdateState::Idle => format!(
+                "当前形态：{} · 支持自动下载与 SHA-256 校验更新",
+                self.win_install_kind.label_zh()
+            ),
+            WinUpdateState::Checking => "正在检查 GitHub 最新 Windows Release...".into(),
+            WinUpdateState::UpToDate { latest_tag } => {
+                format!("当前已是最新版本 ({latest_tag}) · {}", self.win_install_kind.label_zh())
+            }
+            WinUpdateState::Available {
+                manifest,
+                install_kind,
+                asset,
+            } => match asset {
+                Some(a) => format!(
+                    "发现新版本 {} · 匹配 {} ({})",
+                    manifest.tag,
+                    install_kind.label_zh(),
+                    crate::updater::format_bytes(a.size)
+                ),
+                None => format!(
+                    "发现新版本 {} (该版本未附带自动更新清单，请打开 Release 页面手动下载)",
+                    manifest.tag
+                ),
+            },
+            WinUpdateState::Downloading {
+                manifest,
+                asset,
+                progress,
+                ..
+            } => {
+                let speed = crate::updater::format_bytes(progress.bytes_per_sec as u64);
+                format!(
+                    "正在下载 {} ({}) · {} / {} · {:.0}% ({}/s)",
+                    manifest.tag,
+                    asset.name,
+                    crate::updater::format_bytes(progress.downloaded_bytes),
+                    crate::updater::format_bytes(progress.total_bytes.max(asset.size)),
+                    progress.fraction() * 100.0,
+                    speed
+                )
+            }
+            WinUpdateState::ReadyToInstall { manifest, verified } => format!(
+                "已就绪：{} ({}) · SHA-256 校验通过 ({}...)",
+                manifest.tag,
+                verified.install_kind.label_zh(),
+                &verified.sha256[..12.min(verified.sha256.len())]
+            ),
+            WinUpdateState::Error(err) => err.clone(),
+        };
+
+        let is_checking = matches!(self.win_update_state, WinUpdateState::Checking);
+        let is_downloading = matches!(self.win_update_state, WinUpdateState::Downloading { .. });
+        let download_fraction = match &self.win_update_state {
+            WinUpdateState::Downloading { progress, .. } => Some(progress.fraction()),
+            _ => None,
+        };
+        let available_notes: Option<String> = match &self.win_update_state {
+            WinUpdateState::Available { manifest, .. }
+            | WinUpdateState::ReadyToInstall { manifest, .. }
+                if !manifest.notes.trim().is_empty() =>
+            {
+                Some(manifest.notes.clone())
+            }
+            _ => None,
+        };
+        let can_download = matches!(
+            &self.win_update_state,
+            WinUpdateState::Available { asset: Some(_), .. }
+        );
+        let can_install = matches!(&self.win_update_state, WinUpdateState::ReadyToInstall { .. });
+        let available_ver_to_skip: Option<String> = match &self.win_update_state {
+            WinUpdateState::Available { manifest, .. } => Some(manifest.version.clone()),
+            _ => None,
+        };
+
+        v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(if can_install {
+                sem.success.opacity(0.6)
+            } else {
+                theme.border
+            })
+            .bg(theme.background)
             .child(
-                v_flex()
+                h_flex()
+                    .justify_between()
+                    .items_center()
                     .gap_2()
-                    .p_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_0p5()
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .gap_0p5()
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
                                     .child(
                                         div()
-                                            .w_full()
                                             .text_xs()
                                             .font_bold()
                                             .child(format!(
-                                                "{} (v{} · Native GPUI)",
+                                                "{} (v{} · Windows)",
                                                 loc_text(
-                                                    "关于与版本更新",
-                                                    "關於與版本更新",
-                                                    "About & Updates"
+                                                    "版本与自动更新",
+                                                    "版本與自動更新",
+                                                    "Updates (Windows)"
                                                 ),
                                                 env!("CARGO_PKG_VERSION")
                                             )),
                                     )
                                     .child(
                                         div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_size(rem_px(10.5))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(theme.secondary)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(rem_px(10.))
                                             .text_color(theme.muted_foreground)
-                                            .child(self.update_status.clone().unwrap_or_else(
-                                                || "GitHub: ZenghuiJIA/ingchips_debug_tools".into(),
-                                            )),
+                                            .child(self.win_install_kind.label_zh()),
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        Button::new("settings-check-upd")
-                                            .xsmall()
-                                            .primary()
-                                            .disabled(self.update_checking)
-                                            .label(if self.update_checking {
-                                                loc_text("检查中...", "檢查中...", "Checking...")
-                                            } else {
-                                                loc_text("检查更新", "檢查更新", "Check Updates")
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.update_checking {
-                                                    return;
-                                                }
-                                                this.update_checking = true;
-                                                this.update_status = Some(
-                                                    "正在检查 GitHub 最新 Release...".into(),
-                                                );
-                                                let backend = this.backend.clone();
-                                                cx.notify();
-                                                cx.spawn(async move |view, cx| {
-                                                    let result: Result<String, String> = cx
-                                                        .background_executor()
-                                                        .spawn(async move {
-                                                            check_github_latest_release()
-                                                        })
-                                                        .await;
-                                                    let _ = view.update(cx, |app, cx| {
-                                                        app.update_checking = false;
-                                                        match result {
-                                                            Ok(msg) => {
-                                                                app.update_status =
-                                                                    Some(msg.clone());
-                                                                backend.notify_success(msg);
-                                                            }
-                                                            Err(err) => {
-                                                                app.update_status =
-                                                                    Some(err.clone());
-                                                                backend.notify_warn(err);
-                                                            }
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .detach();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("settings-open-release")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(loc_text(
-                                                "打开发布页",
-                                                "開啟發布頁",
-                                                "Open Releases",
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                let url = "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases/latest";
-                                                open_external_url(url);
-                                                this.backend.notify_info(
-                                                    "正在浏览器中打开 GitHub Release 页面",
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("settings-copy-repo")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(loc_text("复制仓库", "複製倉庫", "Copy URL"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(
-                                                        "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases"
-                                                            .into(),
-                                                    ),
-                                                );
-                                                this.backend
-                                                    .notify_info("已复制 GitHub Release 地址");
-                                            })),
-                                    ),
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(rem_px(10.5))
+                                    .text_color(match &self.win_update_state {
+                                        WinUpdateState::Error(_) => sem.danger,
+                                        WinUpdateState::ReadyToInstall { .. }
+                                        | WinUpdateState::Available { .. } => sem.success,
+                                        _ => theme.muted_foreground,
+                                    })
+                                    .child(status_summary),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .when(!is_downloading && !can_install, |this| {
+                                this.child(
+                                    Button::new("settings-check-upd")
+                                        .xsmall()
+                                        .primary()
+                                        .disabled(is_checking)
+                                        .label(if is_checking {
+                                            loc_text("检查中...", "檢查中...", "Checking...")
+                                        } else {
+                                            loc_text("检查更新", "檢查更新", "Check Updates")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_windows_update_check(false, cx);
+                                        })),
+                                )
+                            })
+                            .when(can_download, |this| {
+                                this.child(
+                                    Button::new("settings-download-upd")
+                                        .xsmall()
+                                        .primary()
+                                        .label(loc_text(
+                                            "下载更新包",
+                                            "下載更新包",
+                                            "Download Update",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_windows_update_download(cx);
+                                        })),
+                                )
+                            })
+                            .when(is_downloading, |this| {
+                                this.child(
+                                    Button::new("settings-cancel-upd")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(loc_text("取消下载", "取消下載", "Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.win_update_cancel.store(true, Ordering::Release);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(can_install, |this| {
+                                this.child(
+                                    Button::new("settings-install-upd")
+                                        .xsmall()
+                                        .primary()
+                                        .label(loc_text(
+                                            "立即退出并安装更新",
+                                            "立即退出並安裝更新",
+                                            "Restart & Install",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_windows_verified_update(cx);
+                                        })),
+                                )
+                            })
+                            .when_some(available_ver_to_skip, |this, ver| {
+                                this.child(
+                                    Button::new("settings-skip-upd")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(loc_text("跳过此版本", "略過此版本", "Skip"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let v = ver.clone();
+                                            this.backend.config.update(|cfg| {
+                                                cfg.ignored_update_version = v.clone();
+                                            });
+                                            this.win_update_state = WinUpdateState::Idle;
+                                            this.backend
+                                                .notify_info(format!("已跳过静默提醒 v{ver}"));
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("settings-open-release")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(loc_text("发布页", "發布頁", "Releases"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        open_external_url(crate::updater::GITHUB_RELEASES_URL);
+                                        this.backend
+                                            .notify_info("正在浏览器中打开 GitHub Release 页面");
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-copy-repo")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(loc_text("复制链接", "複製連結", "Copy URL"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases"
+                                                .into(),
+                                        ));
+                                        this.backend.notify_info("已复制 GitHub Release 地址");
+                                    })),
+                            ),
+                    ),
+            )
+            // Download progress bar
+            .when_some(download_fraction, |this, frac| {
+                this.child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(theme.secondary)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(frac.clamp(0.02, 1.0)))
+                                .bg(sem.success)
+                                .rounded_full(),
+                        ),
+                )
+            })
+            // Hardware busy warning before installing
+            .when(can_install && active_hw, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(sem.warning.opacity(0.14))
+                        .border_1()
+                        .border_color(sem.warning.opacity(0.45))
+                        .text_size(rem_px(10.5))
+                        .text_color(sem.warning)
+                        .child("提示：检测到活动串口或 SWD 会话，点击安装后将先安全断开硬件并退出当前进程。"),
+                )
+            })
+            // Release notes preview
+            .when_some(available_notes, |this, notes| {
+                this.child(
+                    div()
+                        .w_full()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(rem_px(10.5))
+                        .text_color(theme.foreground)
+                        .child(notes),
+                )
+            })
+            // Silent check toggle + Optional GitHub download mirror prefix
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("settings-toggle-silent-upd")
+                            .xsmall()
+                            .ghost()
+                            .label(if self.silent_update_check {
+                                "✓ 启动静默检查"
+                            } else {
+                                "○ 启动静默检查"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.silent_update_check = !this.silent_update_check;
+                                let enabled = this.silent_update_check;
+                                this.backend.config.update(|cfg| {
+                                    cfg.silent_update_check = enabled;
+                                });
+                                this.last_seen_cfg_rev = this.backend.config.revision();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.update_mirror_input).xsmall()),
+                    )
+                    .child(
+                        Button::new("settings-save-mirror")
+                            .xsmall()
+                            .ghost()
+                            .label(loc_text("保存镜像", "儲存鏡像", "Save Mirror"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let raw = this
+                                    .update_mirror_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if let Err(err) = crate::updater::apply_mirror_prefix(
+                                    crate::updater::MANIFEST_URL,
+                                    &raw,
+                                ) {
+                                    this.backend.notify_warn(err);
+                                    return;
+                                }
+                                this.backend.config.update(|cfg| {
+                                    cfg.update_mirror_url = raw.clone();
+                                });
+                                this.last_seen_cfg_rev = this.backend.config.revision();
+                                if raw.is_empty() {
+                                    this.backend
+                                        .notify_success("已恢复为官方直连 GitHub (遵循系统代理)");
+                                } else {
+                                    this.backend.notify_success(format!(
+                                        "已保存下载镜像前缀: {raw}"
+                                    ));
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[inline(never)]
+    fn render_settings_about_and_update_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .font_bold()
+                                    .child(format!(
+                                        "{} (v{} · Native GPUI)",
+                                        loc_text("关于", "關於", "About"),
+                                        env!("CARGO_PKG_VERSION")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(rem_px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child("GitHub: ZenghuiJIA/ingchips_debug_tools · Linux 版本通过系统包管理器 (.deb) / AppImage 独立分发"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("settings-open-release")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(loc_text("打开发布页", "開啟發布頁", "Open Releases"))
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let url = "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases/latest";
+                                        open_external_url(url);
+                                        this.backend.notify_info(
+                                            "正在浏览器中打开 GitHub Release 页面",
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("settings-copy-repo")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(loc_text("复制仓库", "複製倉庫", "Copy URL"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            "https://github.com/ZenghuiJIA/ingchips_debug_tools/releases"
+                                                .into(),
+                                        ));
+                                        this.backend.notify_info("已复制 GitHub Release 地址");
+                                    })),
                             ),
                     ),
             )
@@ -3559,71 +4185,4 @@ fn open_external_url(url: &str) {
     {
         let _ = std::process::Command::new("open").arg(url).spawn();
     }
-}
-
-fn check_github_latest_release() -> Result<String, String> {
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = std::process::Command::new(curl_bin);
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "5",
-        "-H",
-        "User-Agent: ai-hil-debugger",
-        "https://api.github.com/repos/ZenghuiJIA/ingchips_debug_tools/releases/latest",
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output();
-    let current_ver = env!("CARGO_PKG_VERSION");
-    match out {
-        Ok(o) if o.status.success() => {
-            let body = String::from_utf8_lossy(&o.stdout);
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                if let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) {
-                    match (parse_semver_tuple(tag), parse_semver_tuple(current_ver)) {
-                        (Some(remote), Some(local)) if remote > local => {
-                            return Ok(format!(
-                                "发现新版本: {} (当前 v{})",
-                                tag, current_ver
-                            ));
-                        }
-                        (Some(remote), Some(local)) if remote == local => {
-                            return Ok(format!("当前已是最新版本 ({})", tag));
-                        }
-                        (Some(remote), Some(local)) if remote < local => {
-                            return Ok(format!(
-                                "当前版本 v{} 已领先于远端发布 ({})",
-                                current_ver, tag
-                            ));
-                        }
-                        _ => {
-                            if tag.trim_start_matches('v') == current_ver {
-                                return Ok(format!("当前已是最新版本 ({})", tag));
-                            }
-                            return Ok(format!(
-                                "远端发布版本: {} (当前 v{})",
-                                tag, current_ver
-                            ));
-                        }
-                    }
-                }
-            }
-            Ok(format!("当前版本 v{} (未发布更新标签)", current_ver))
-        }
-        _ => Err("无法连接 GitHub API，请检查网络或手动访问仓库 Release".into()),
-    }
-}
-
-fn parse_semver_tuple(raw: &str) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
-    Some((major, minor, patch))
 }
