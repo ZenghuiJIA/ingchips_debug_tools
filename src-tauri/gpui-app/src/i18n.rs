@@ -271,6 +271,14 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
         (Locale::ZhTw, "close") => "完成",
         (Locale::En, "close") => "Done",
 
+        (Locale::ZhCn, "load_elf") => "载入 ELF",
+        (Locale::ZhTw, "load_elf") => "載入 ELF",
+        (Locale::En, "load_elf") => "Load ELF",
+
+        (Locale::ZhCn, "appearance_auto") => "跟随系统",
+        (Locale::ZhTw, "appearance_auto") => "跟隨系統",
+        (Locale::En, "appearance_auto") => "Auto",
+
         _ => key,
     }
 }

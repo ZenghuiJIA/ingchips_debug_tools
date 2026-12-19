@@ -27,6 +27,8 @@ resources = [
   { src = "../daemon/mcp-tools-compact.json", target = "bin/mcp-tools-compact.json" },
   { src = "../../mcp", target = "mcp" },
   { src = "../../skills", target = "skills" },
+  { src = "../../scripts/install-skills.cmd", target = "install-skills.cmd" },
+  { src = "../../scripts/install-skills.sh", target = "install-skills.sh" },
   { src = "../../LICENSE", target = "LICENSE" }
 ]
 

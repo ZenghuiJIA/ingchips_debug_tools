@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use ai_hil_debugger_gpui::app::MainApp;
-use gpui::{
-    px, size, AppContext as _, Application, AssetSource, Bounds, Result, SharedString,
-    TitlebarOptions, WindowBounds, WindowOptions,
+use ai_hil_debugger_gpui::{
+    app::{init_app_keys, MainApp},
+    skill_installer::try_handle_cli_args,
+    typography::{build_startup_window_options, register_bundled_fonts},
 };
+use gpui::{AppContext as _, Application, AssetSource, Result, SharedString};
 use gpui_component::Root;
-use hil_desktop_core::{AppConfig, DesktopBackend};
+use hil_desktop_core::DesktopBackend;
 use std::borrow::Cow;
 
 static BRAND_LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
@@ -27,6 +28,11 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(exit_code) = try_handle_cli_args(&cli_args) {
+        std::process::exit(exit_code);
+    }
+
     let backend = DesktopBackend::new();
     let backend_for_window = backend.clone();
 
@@ -34,22 +40,15 @@ fn main() {
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_component::init(cx);
+            register_bundled_fonts(cx);
+            init_app_keys(cx);
 
-            let cfg = AppConfig::load();
-            let win_w = cfg.window_width.clamp(960.0, 2560.0);
-            let win_h = cfg.window_height.clamp(640.0, 1600.0);
-            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("AI-HIL Debugger — 嵌入式硬件在环调试系统".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let cfg = backend_for_window.config.get();
+            let options = build_startup_window_options(&cfg, cx);
 
             cx.open_window(options, move |window, cx| {
-                let main_view = cx.new(|cx| MainApp::new(backend_for_window.clone(), window, cx));
+                let main_view =
+                    cx.new(|cx| MainApp::new(backend_for_window.clone(), window, cx));
                 cx.new(|cx| Root::new(main_view, window, cx))
             })
             .expect("Failed to open AI-HIL GPUI window");

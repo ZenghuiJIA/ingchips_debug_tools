@@ -533,6 +533,12 @@ def dispatch_compact_tool(
             return legacy_dispatch("write_memory", args)
         if action == "write_byte":
             return legacy_dispatch("write_memory_byte", args)
+        if action == "write_16":
+            return legacy_dispatch("write_memory_16", args)
+        if action == "write_64":
+            return legacy_dispatch("write_memory_64", args)
+        if action in ("release_pool", "release"):
+            return legacy_dispatch("release_probe_pool", args)
         if action == "dump":
             return legacy_dispatch("dump_memory_to_file", args)
         if action == "load":
