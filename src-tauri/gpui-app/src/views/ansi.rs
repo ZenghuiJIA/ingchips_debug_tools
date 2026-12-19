@@ -1,5 +1,144 @@
 use gpui::{rgb, Hsla};
 
+/// Supported character encodings for incoming serial / network / RTT byte streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8 = 0,
+    Gbk = 1,
+    Latin1 = 2,
+}
+
+impl TextEncoding {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Gbk,
+            2 => Self::Latin1,
+            _ => Self::Utf8,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Gbk => "GBK",
+            Self::Latin1 => "Latin-1",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Utf8 => Self::Gbk,
+            Self::Gbk => Self::Latin1,
+            Self::Latin1 => Self::Utf8,
+        }
+    }
+
+    pub fn decode_bytes(self, data: &[u8]) -> String {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(data).into_owned(),
+            Self::Gbk => encoding_rs::GBK.decode(data).0.into_owned(),
+            Self::Latin1 => data.iter().map(|&b| char::from(b)).collect(),
+        }
+    }
+}
+
+/// Stateful multi-byte text stream decoder supporting UTF-8 (2..=4B), GBK (2B), and Latin-1 (1B)
+/// without corrupting characters split across OS `read()` / TCP / RTT chunk boundaries.
+#[derive(Debug, Clone)]
+pub struct StreamTextDecoder {
+    carry: Vec<u8>,
+    last_encoding: TextEncoding,
+}
+
+impl Default for StreamTextDecoder {
+    fn default() -> Self {
+        Self {
+            carry: Vec::new(),
+            last_encoding: TextEncoding::Utf8,
+        }
+    }
+}
+
+impl StreamTextDecoder {
+    pub fn clear(&mut self) {
+        self.carry.clear();
+    }
+
+    pub fn decode_chunk(&mut self, data: &[u8], enc: TextEncoding) -> String {
+        if enc != self.last_encoding {
+            self.carry.clear();
+            self.last_encoding = enc;
+        }
+        if data.is_empty() {
+            return String::new();
+        }
+        let combined: Vec<u8>;
+        let bytes: &[u8] = if self.carry.is_empty() {
+            data
+        } else {
+            combined = [self.carry.as_slice(), data].concat();
+            self.carry.clear();
+            &combined
+        };
+
+        match enc {
+            TextEncoding::Latin1 => bytes.iter().map(|&b| char::from(b)).collect(),
+            TextEncoding::Utf8 => {
+                let mut decoded = String::with_capacity(bytes.len());
+                let mut idx = 0usize;
+                while idx < bytes.len() {
+                    match std::str::from_utf8(&bytes[idx..]) {
+                        Ok(valid) => {
+                            decoded.push_str(valid);
+                            break;
+                        }
+                        Err(e) => {
+                            let vlen = e.valid_up_to();
+                            if vlen > 0 {
+                                if let Ok(s) = std::str::from_utf8(&bytes[idx..idx + vlen]) {
+                                    decoded.push_str(s);
+                                }
+                            }
+                            idx += vlen;
+                            if let Some(elen) = e.error_len() {
+                                decoded.push('\u{FFFD}');
+                                idx += elen;
+                            } else {
+                                self.carry.extend_from_slice(&bytes[idx..]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                decoded
+            }
+            TextEncoding::Gbk => {
+                // Walk byte stream to locate any trailing lone GBK lead byte (0x81..=0xFE)
+                let mut idx = 0usize;
+                while idx < bytes.len() {
+                    let b = bytes[idx];
+                    if (0x81..=0xFE).contains(&b) {
+                        if idx + 1 < bytes.len() {
+                            idx += 2;
+                        } else {
+                            // Trailing lone GBK lead byte at end of chunk: carry to next read()
+                            self.carry.push(b);
+                            break;
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if idx == 0 {
+                    String::new()
+                } else {
+                    encoding_rs::GBK.decode(&bytes[..idx]).0.into_owned()
+                }
+            }
+        }
+    }
+}
+
 /// A styled text span parsed from ANSI SGR escape sequences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnsiSpan {
@@ -41,7 +180,7 @@ fn sgr_color_themed(code: u8, bright: bool, is_dark: bool) -> Hsla {
     } else {
         match (code, bright) {
             (0, false) => 0x0f172a, // black
-            (1, false) => 0xb91c1c, // dark red
+            (1, false) => 0xb91c1c, // dark red (WCAG AA on light)
             (2, false) => 0x15803d, // dark green
             (3, false) => 0xa16207, // amber/ochre for light bg
             (4, false) => 0x1d4ed8, // dark blue
@@ -90,7 +229,6 @@ pub fn parse_ansi_spans_themed(input: &str, is_dark: bool) -> Vec<AnsiSpan> {
                 break;
             }
             if bytes[i + 1] == b'[' {
-                // Flush current text segment
                 if !buf.is_empty() {
                     spans.push(AnsiSpan {
                         text: std::mem::take(&mut buf),
@@ -115,7 +253,6 @@ pub fn parse_ansi_spans_themed(input: &str, is_dark: bool) -> Vec<AnsiSpan> {
                 }
                 continue;
             } else if bytes[i + 1] == b']' {
-                // Strip OSC sequence: \x1b] ... (\x07 | \x1b\\)
                 i += 2;
                 while i < bytes.len() {
                     if bytes[i] == 0x07 {
@@ -130,16 +267,13 @@ pub fn parse_ansi_spans_themed(input: &str, is_dark: bool) -> Vec<AnsiSpan> {
                 }
                 continue;
             } else if matches!(bytes[i + 1], b'(' | b')' | b'*' | b'+') && i + 2 < bytes.len() {
-                // Character set designation e.g. \x1b(B
                 i += 3;
                 continue;
             } else {
-                // 2-byte ESC sequence (e.g. \x1b7, \x1b8, \x1b=, \x1b>)
                 i += 2;
                 continue;
             }
         }
-        // Advance one UTF-8 character safely
         if let Some(ch) = input[i..].chars().next() {
             if ch != '\r' {
                 buf.push(ch);
@@ -241,15 +375,16 @@ fn apply_sgr_params(params: &str, style: &mut AnsiStyle, is_dark: bool) {
 
 /// Lightweight VT100/Linux TTY line buffer that handles:
 /// - `\n` new line
-/// - `\r` carriage return (overwrite current line in-place for progress bars!)
+/// - `\r` carriage return (overwrite current line in-place for progress bars)
 /// - `\x08` / `\x7f` backspace
 /// - `\x1b[2J` clear screen
-/// - preserves ANSI SGR color sequences for live color rendering
+/// - full 32KB+ chunks without truncation
+/// - stateful UTF-8, GBK, and Latin-1 multi-byte decoding across chunk boundaries
 pub struct TtyScreenBuffer {
     pub lines: Vec<String>,
     max_lines: usize,
     cursor_at_line_start: bool,
-    utf8_carry: Vec<u8>,
+    decoder: StreamTextDecoder,
     esc_carry: String,
 }
 
@@ -259,7 +394,7 @@ impl TtyScreenBuffer {
             lines: vec![String::new()],
             max_lines: max_lines.max(64),
             cursor_at_line_start: false,
-            utf8_carry: Vec::new(),
+            decoder: StreamTextDecoder::default(),
             esc_carry: String::new(),
         }
     }
@@ -268,48 +403,19 @@ impl TtyScreenBuffer {
         self.lines.clear();
         self.lines.push(String::new());
         self.cursor_at_line_start = false;
-        self.utf8_carry.clear();
+        self.decoder.clear();
         self.esc_carry.clear();
     }
 
     pub fn feed_bytes(&mut self, data: &[u8]) {
-        let mut combined;
-        let bytes: &[u8] = if self.utf8_carry.is_empty() {
-            data
-        } else {
-            combined = Vec::with_capacity(self.utf8_carry.len() + data.len());
-            combined.extend_from_slice(&self.utf8_carry);
-            combined.extend_from_slice(data);
-            self.utf8_carry.clear();
-            &combined
-        };
-        let mut decoded = String::with_capacity(bytes.len());
-        let mut idx = 0usize;
-        while idx < bytes.len() {
-            match std::str::from_utf8(&bytes[idx..]) {
-                Ok(valid) => {
-                    decoded.push_str(valid);
-                    break;
-                }
-                Err(e) => {
-                    let vlen = e.valid_up_to();
-                    if vlen > 0 {
-                        if let Ok(s) = std::str::from_utf8(&bytes[idx..idx + vlen]) {
-                            decoded.push_str(s);
-                        }
-                    }
-                    idx += vlen;
-                    if let Some(elen) = e.error_len() {
-                        decoded.push('\u{FFFD}');
-                        idx += elen;
-                    } else {
-                        self.utf8_carry.extend_from_slice(&bytes[idx..]);
-                        break;
-                    }
-                }
-            }
+        self.feed_bytes_with_encoding(data, TextEncoding::Utf8);
+    }
+
+    pub fn feed_bytes_with_encoding(&mut self, data: &[u8], enc: TextEncoding) {
+        let decoded = self.decoder.decode_chunk(data, enc);
+        if !decoded.is_empty() {
+            self.feed_str(&decoded);
         }
-        self.feed_str(&decoded);
     }
 
     pub fn feed_str(&mut self, incoming: &str) {
@@ -327,7 +433,6 @@ impl TtyScreenBuffer {
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            // Handle ANSI CSI (`\x1b[...`) and OSC (`\x1b]...BEL|ST`) sequences across chunks
             if bytes[i] == 0x1B {
                 if i + 1 >= bytes.len() {
                     self.esc_carry.push('\x1b');
@@ -340,7 +445,6 @@ impl TtyScreenBuffer {
                         j += 1;
                     }
                     if j >= bytes.len() {
-                        // Incomplete CSI sequence split across USB chunks: carry over (capped at 64B)
                         if bytes.len() - seq_start <= 64 {
                             self.esc_carry.push_str(&text[seq_start..]);
                             break;
@@ -356,7 +460,9 @@ impl TtyScreenBuffer {
                             self.clear();
                         }
                         b'K' => {
-                            if params == "2" || (params.is_empty() || params == "0") && self.cursor_at_line_start {
+                            if params == "2"
+                                || (params.is_empty() || params == "0") && self.cursor_at_line_start
+                            {
                                 if let Some(cur) = self.lines.last_mut() {
                                     cur.clear();
                                 }
@@ -383,7 +489,6 @@ impl TtyScreenBuffer {
                     }
                     continue;
                 } else if bytes[i + 1] == b']' {
-                    // OSC sequence (e.g. window title `\x1b]0;...\x07` or `\x1b\\`): strip silently
                     let seq_start = i;
                     let mut j = i + 2;
                     let mut found_end = None;
@@ -434,12 +539,16 @@ impl TtyScreenBuffer {
                 }
                 '\x08' | '\x7f' => {
                     if let Some(cur) = self.lines.last_mut() {
-                        // Pop the last visible character without corrupting trailing ANSI SGR codes
                         let mut trailing_sgr = String::new();
                         while cur.ends_with('m') {
                             if let Some(esc_pos) = cur.rfind("\x1b[") {
                                 let seq = &cur[esc_pos..];
-                                if seq.bytes().skip(2).take(seq.len().saturating_sub(3)).all(|b| b.is_ascii_digit() || b == b';') {
+                                if seq
+                                    .bytes()
+                                    .skip(2)
+                                    .take(seq.len().saturating_sub(3))
+                                    .all(|b| b.is_ascii_digit() || b == b';')
+                                {
                                     trailing_sgr.insert_str(0, seq);
                                     cur.truncate(esc_pos);
                                     continue;
@@ -530,7 +639,6 @@ mod tests {
     #[test]
     fn tty_buffer_reconstructs_split_csi_osc_and_utf8_across_chunks() {
         let mut tty = TtyScreenBuffer::new(100);
-        // Split Chinese UTF-8 ("中文") + split CSI green SGR + OSC window title across chunks
         let zh = "中文".as_bytes();
         tty.feed_bytes(&zh[..2]);
         tty.feed_bytes(&zh[2..]);
@@ -540,6 +648,27 @@ mod tests {
         assert_eq!(tty.lines.len(), 1);
         assert_eq!(strip_ansi(&tty.lines[0]), "中文OK");
         assert!(tty.lines[0].contains("\x1b[32m"));
+    }
+
+    #[test]
+    fn tty_buffer_decodes_split_gbk_and_large_32kb_chunks_without_truncation() {
+        let mut tty = TtyScreenBuffer::new(500);
+        // "中文" in GBK is [0xD6, 0xD0, 0xCE, 0xC4] — split right between 0xD6 and 0xD0
+        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
+        tty.feed_bytes_with_encoding(&gbk[..1], TextEncoding::Gbk);
+        tty.feed_bytes_with_encoding(&gbk[1..3], TextEncoding::Gbk);
+        tty.feed_bytes_with_encoding(&gbk[3..], TextEncoding::Gbk);
+        assert_eq!(strip_ansi(&tty.lines[0]), "中文");
+
+        // Feed >16KB (100 lines x 180B = 18000B) in a single chunk: must NOT truncate at 4096B
+        tty.clear();
+        let mut big = Vec::new();
+        for idx in 0..100 {
+            big.extend_from_slice(format!("LINE_{:03}_{}\n", idx, "X".repeat(165)).as_bytes());
+        }
+        assert!(big.len() > 16_384);
+        tty.feed_bytes_with_encoding(&big, TextEncoding::Utf8);
+        assert!(tty.lines.iter().any(|l| l.starts_with("LINE_099_")));
     }
 
     #[test]
