@@ -35,8 +35,271 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 20_000;
+const MAX_SINGLE_LINE_BYTES: usize = 4096;
+const RX_TIMEOUT_FRAME_MS: u64 = 30;
 const MINI_WAVE_COLORS: [u32; 4] = [0x10b981, 0x06b6d4, 0xf59e0b, 0xf43f5e];
 const MINI_WAVE_POINTS: usize = 160;
+
+/// Orthogonal Dimension 1: How raw incoming OS `read()` chunks are assembled into logical lines.
+/// Completely decoupled from Word Wrap (UI rendering), Timestamp display, and ASCII/HEX encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxFramingMode {
+    /// Split logical lines ONLY on `\n` (handles `\r\n` and split `\r` + `\n`).
+    /// Single-byte or fragmented OS read() chunks without `\n` stay on the SAME line.
+    ByNewline = 0,
+    /// Merge fragments arriving within 30ms into one frame; start a new line after >30ms silence.
+    ByTimeout30ms = 1,
+    /// Never split on `\n` or timeout (pure continuous stream; soft-capped at 4096B for safety).
+    Continuous = 2,
+}
+
+impl RxFramingMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ByTimeout30ms,
+            2 => Self::Continuous,
+            _ => Self::ByNewline,
+        }
+    }
+
+    pub fn from_label(s: &str) -> Self {
+        match s {
+            "分帧: 超时30ms" => Self::ByTimeout30ms,
+            "分帧: 连续流" => Self::Continuous,
+            _ => Self::ByNewline,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ByNewline => "分帧: 按\\n",
+            Self::ByTimeout30ms => "分帧: 超时30ms",
+            Self::Continuous => "分帧: 连续流",
+        }
+    }
+}
+
+#[derive(Default)]
+struct RxStreamState {
+    open_raw: Vec<u8>,
+    last_rx_ts_ms: u64,
+}
+
+fn decode_rx_line_text(raw: &[u8], enc: TextEncoding, strip_eol: bool) -> String {
+    let slice = if strip_eol {
+        let mut end = raw.len();
+        if end > 0 && raw[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > 0 && raw[end - 1] == b'\r' {
+            end -= 1;
+        }
+        &raw[..end]
+    } else if raw.ends_with(b"\r") {
+        // Hide trailing lone `\r` while open in case `\n` arrives in the very next chunk
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    enc.decode_bytes(slice)
+}
+
+fn close_open_rx_line(
+    logs: &mut VecDeque<Arc<LogEntry>>,
+    state: &mut RxStreamState,
+    enc: TextEncoding,
+) -> Option<(String, u64)> {
+    if let Some(last) = logs.back_mut() {
+        if last.direction == "RX" && !last.closed {
+            let text = decode_rx_line_text(&state.open_raw, enc, true);
+            let ts = last.timestamp_ms;
+            let delta_ms = last.delta_ms;
+            let raw: Arc<[u8]> = Arc::from(state.open_raw.as_slice());
+            *last = Arc::new(LogEntry {
+                direction: "RX",
+                text: text.clone().into(),
+                raw,
+                timestamp_ms: ts,
+                delta_ms,
+                closed: true,
+            });
+            state.open_raw.clear();
+            return Some((text, ts));
+        }
+    }
+    state.open_raw.clear();
+    None
+}
+
+/// Stream-assemble arbitrary OS read() byte chunks into logical `LogEntry` rows according to `mode`.
+/// Returns newly completed `(text, timestamp_ms)` lines for trigger matching & AutoLogger persistence.
+fn ingest_rx_bytes(
+    logs: &mut VecDeque<Arc<LogEntry>>,
+    state: &mut RxStreamState,
+    mode: RxFramingMode,
+    enc: TextEncoding,
+    data: &[u8],
+    ts_ms: u64,
+    last_line_ts: &AtomicU64,
+) -> Vec<(String, u64)> {
+    let mut completed = Vec::new();
+    if data.is_empty() {
+        return completed;
+    }
+
+    let append_to_open_or_new =
+        |logs: &mut VecDeque<Arc<LogEntry>>,
+         state: &mut RxStreamState,
+         chunk: &[u8],
+         close_after: bool,
+         ts: u64,
+         completed: &mut Vec<(String, u64)>| {
+            let has_open_rx = logs
+                .back()
+                .map(|e| e.direction == "RX" && !e.closed)
+                .unwrap_or(false);
+
+            if has_open_rx && state.open_raw.len() + chunk.len() > MAX_SINGLE_LINE_BYTES {
+                if let Some(done) = close_open_rx_line(logs, state, enc) {
+                    completed.push(done);
+                }
+            }
+
+            let still_open = logs
+                .back()
+                .map(|e| e.direction == "RX" && !e.closed)
+                .unwrap_or(false);
+
+            if still_open {
+                state.open_raw.extend_from_slice(chunk);
+                let text = decode_rx_line_text(&state.open_raw, enc, close_after);
+                let raw: Arc<[u8]> = Arc::from(state.open_raw.as_slice());
+                if let Some(last) = logs.back_mut() {
+                    let first_ts = last.timestamp_ms;
+                    let first_delta = last.delta_ms;
+                    *last = Arc::new(LogEntry {
+                        direction: "RX",
+                        text: text.clone().into(),
+                        raw,
+                        timestamp_ms: first_ts,
+                        delta_ms: first_delta,
+                        closed: close_after,
+                    });
+                    if close_after {
+                        completed.push((text, first_ts));
+                        state.open_raw.clear();
+                    }
+                }
+            } else {
+                state.open_raw.clear();
+                state.open_raw.extend_from_slice(chunk);
+                let prev_ts = last_line_ts.swap(ts, Ordering::Relaxed);
+                let delta_ms = if prev_ts > 0 && ts >= prev_ts {
+                    Some(ts - prev_ts)
+                } else {
+                    None
+                };
+                let text = decode_rx_line_text(&state.open_raw, enc, close_after);
+                let raw: Arc<[u8]> = Arc::from(state.open_raw.as_slice());
+                if logs.len() >= MAX_LOG_LINES {
+                    logs.pop_front();
+                }
+                logs.push_back(Arc::new(LogEntry {
+                    direction: "RX",
+                    text: text.clone().into(),
+                    raw,
+                    timestamp_ms: ts,
+                    delta_ms,
+                    closed: close_after,
+                }));
+                if close_after {
+                    completed.push((text, ts));
+                    state.open_raw.clear();
+                }
+            }
+        };
+
+    match mode {
+        RxFramingMode::ByNewline => {
+            let mut cursor = 0usize;
+            while cursor < data.len() {
+                if let Some(rel_nl) = data[cursor..].iter().position(|&b| b == b'\n') {
+                    let seg_end = cursor + rel_nl + 1;
+                    append_to_open_or_new(
+                        logs,
+                        state,
+                        &data[cursor..seg_end],
+                        true,
+                        ts_ms,
+                        &mut completed,
+                    );
+                    cursor = seg_end;
+                } else {
+                    let mut rem = &data[cursor..];
+                    while rem.len() > MAX_SINGLE_LINE_BYTES {
+                        append_to_open_or_new(
+                            logs,
+                            state,
+                            &rem[..MAX_SINGLE_LINE_BYTES],
+                            true,
+                            ts_ms,
+                            &mut completed,
+                        );
+                        rem = &rem[MAX_SINGLE_LINE_BYTES..];
+                    }
+                    if !rem.is_empty() {
+                        append_to_open_or_new(logs, state, rem, false, ts_ms, &mut completed);
+                    }
+                    break;
+                }
+            }
+        }
+        RxFramingMode::ByTimeout30ms => {
+            if state.last_rx_ts_ms > 0
+                && ts_ms.saturating_sub(state.last_rx_ts_ms) > RX_TIMEOUT_FRAME_MS
+            {
+                if let Some(done) = close_open_rx_line(logs, state, enc) {
+                    completed.push(done);
+                }
+            }
+            let mut rem = data;
+            while rem.len() > MAX_SINGLE_LINE_BYTES {
+                append_to_open_or_new(
+                    logs,
+                    state,
+                    &rem[..MAX_SINGLE_LINE_BYTES],
+                    true,
+                    ts_ms,
+                    &mut completed,
+                );
+                rem = &rem[MAX_SINGLE_LINE_BYTES..];
+            }
+            if !rem.is_empty() {
+                append_to_open_or_new(logs, state, rem, false, ts_ms, &mut completed);
+            }
+        }
+        RxFramingMode::Continuous => {
+            let mut rem = data;
+            while rem.len() > MAX_SINGLE_LINE_BYTES {
+                append_to_open_or_new(
+                    logs,
+                    state,
+                    &rem[..MAX_SINGLE_LINE_BYTES],
+                    true,
+                    ts_ms,
+                    &mut completed,
+                );
+                rem = &rem[MAX_SINGLE_LINE_BYTES..];
+            }
+            if !rem.is_empty() {
+                append_to_open_or_new(logs, state, rem, false, ts_ms, &mut completed);
+            }
+        }
+    }
+
+    state.last_rx_ts_ms = ts_ms;
+    completed
+}
 
 fn now_ms_u64() -> u64 {
     SystemTime::now()
@@ -392,6 +655,7 @@ pub struct LogEntry {
     pub raw: Arc<[u8]>,
     pub timestamp_ms: u64,
     pub delta_ms: Option<u64>,
+    pub closed: bool,
 }
 
 // ============================================================================
@@ -436,6 +700,9 @@ pub struct SerialSessionPane {
     context_menu_row: Option<usize>,
     word_wrap: bool,
     wrap_scroll_handle: ScrollHandle,
+    rx_framing_mode: Arc<AtomicU8>,
+    rx_framing_select: Entity<SelectState<Vec<String>>>,
+    rx_stream_state: Arc<Mutex<RxStreamState>>,
     text_encoding: Arc<AtomicU8>,
     log_focus: FocusHandle,
     cached_filter_key: Mutex<(usize, String, bool, bool)>,
@@ -692,16 +959,32 @@ impl SerialSessionPane {
         let initial_port_name = ports.get(selected_port_idx).map(|p| p.port_name.clone());
         let active_port_filter = Arc::new(Mutex::new(initial_port_name));
 
+        let rx_framing_mode = Arc::new(AtomicU8::new(RxFramingMode::ByNewline as u8));
+        let rx_framing_select = cx.new(|cx| {
+            SelectState::new(
+                vec![
+                    RxFramingMode::ByNewline.label().into(),
+                    RxFramingMode::ByTimeout30ms.label().into(),
+                    RxFramingMode::Continuous.label().into(),
+                ],
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let rx_stream_state = Arc::new(Mutex::new(RxStreamState::default()));
+
         logs.lock().unwrap().push_back(Arc::new(LogEntry {
             direction: "SYS",
             text: format!(
-                "会话 #{} 就绪 — GPUI 虚拟滚动终端，支持多标签并发与分屏监控",
+                "会话 #{} 就绪 — 流式分行 / 自动换行 / 时间戳 / ASCII·HEX 已完全解耦",
                 tab_id
             )
             .into(),
             raw: Arc::from(&[][..]),
             timestamp_ms: 0,
             delta_ms: None,
+            closed: true,
         }));
 
         let rx_bytes = Arc::new(AtomicUsize::new(0));
@@ -730,6 +1013,8 @@ impl SerialSessionPane {
         let backend_trig = backend.clone();
         let auto_logger = Arc::new(Mutex::new(AutoLogger::new()));
         let auto_logger_ref = Arc::clone(&auto_logger);
+        let rx_framing_ref = Arc::clone(&rx_framing_mode);
+        let rx_state_ref = Arc::clone(&rx_stream_state);
         let mini_wave: Arc<Mutex<Vec<(String, Hsla, VecDeque<f64>)>>> = Arc::new(Mutex::new(Vec::new()));
         let mini_wave_ref = Arc::clone(&mini_wave);
         let sim_port_tag = format!("SIM{}", tab_id);
@@ -780,99 +1065,92 @@ impl SerialSessionPane {
                         return;
                     }
                     rx_bytes_ref.fetch_add(rx.data.len(), Ordering::Relaxed);
-                    // Cap single-chunk TTY feed & log preview length to prevent UI layout stall under binary floods
+                    // Cap single-chunk TTY feed to prevent UI layout stall under binary floods
                     let tty_slice = if rx.data.len() > 4096 { &rx.data[..4096] } else { &rx.data };
                     tty_ref.lock().unwrap().feed_bytes(tty_slice);
                     let enc = TextEncoding::from_u8(text_encoding_ref.load(Ordering::Relaxed));
-                    let full_text = enc.decode_bytes(&rx.data);
-                    let text_owned = if rx.data.len() > 512 {
-                        let preview = enc.decode_bytes(&rx.data[..512]);
-                        format!("{} ... (+{} B)", preview, rx.data.len() - 512)
-                    } else {
-                        full_text.clone()
-                    };
-                    let prev_ts = last_rx_ts_ref.swap(rx.timestamp_ms, Ordering::Relaxed);
-                    let delta_ms = if prev_ts > 0 && rx.timestamp_ms >= prev_ts {
-                        Some(rx.timestamp_ms - prev_ts)
-                    } else {
-                        None
-                    };
+                    let mode = RxFramingMode::from_u8(rx_framing_ref.load(Ordering::Relaxed));
+
                     let mut q = logs_ref.lock().unwrap();
-                    if q.len() >= MAX_LOG_LINES {
-                        q.pop_front();
-                    }
-                    let stored_raw: Arc<[u8]> = if rx.data.len() > 4096 {
-                        Arc::from(&rx.data[..4096])
-                    } else {
-                        Arc::clone(&rx.data)
+                    let completed_lines = {
+                        let mut st = rx_state_ref.lock().unwrap();
+                        ingest_rx_bytes(
+                            &mut q,
+                            &mut st,
+                            mode,
+                            enc,
+                            &rx.data,
+                            rx.timestamp_ms,
+                            &last_rx_ts_ref,
+                        )
                     };
-                    q.push_back(Arc::new(LogEntry {
-                        direction: "RX",
-                        text: text_owned.clone().into(),
-                        raw: stored_raw,
-                        timestamp_ms: rx.timestamp_ms,
-                        delta_ms,
-                    }));
+                    // Increment log_seq on every RX update (including in-place append) so filter cache refreshes immediately
                     log_seq_ref.fetch_add(1, Ordering::Relaxed);
-                    // Pass full untruncated RX text to AutoLogger!
-                    {
-                        let mut logger = auto_logger_ref.lock().unwrap();
-                        if logger.is_active() {
-                            logger.write_entry(
-                                &format!("{}ms", rx.timestamp_ms % 100_000),
-                                "RX",
-                                full_text.trim_end(),
-                            );
-                        }
-                    }
+
                     let mut auto_sends: Vec<(String, Vec<u8>)> = Vec::new();
-                    if trig1_ref.load(Ordering::Relaxed) && full_text.contains("READY") {
-                        q.push_back(Arc::new(LogEntry {
-                            direction: "SYS",
-                            text: "[Trigger #1] 命中 READY → 自动回复 AT+START".into(),
-                            raw: Arc::from(&[][..]),
-                            timestamp_ms: rx.timestamp_ms,
-                            delta_ms: None,
-                        }));
-                        if let Some(ref p) = target_port {
-                            auto_sends.push((p.clone(), b"AT+START\r\n".to_vec()));
-                        }
-                    }
-                    if trig2_ref.load(Ordering::Relaxed) && full_text.contains("ERR:") {
-                        q.push_back(Arc::new(LogEntry {
-                            direction: "ERR",
-                            text: format!("[Trigger #2] 捕获异常帧: {}", text_owned.trim()).into(),
-                            raw: Arc::from(&[][..]),
-                            timestamp_ms: rx.timestamp_ms,
-                            delta_ms: None,
-                        }));
-                    }
-                    let matched_replies: Vec<(String, String)> = {
-                        let rules = custom_trigs_ref.lock().unwrap();
-                        rules
-                            .iter()
-                            .filter(|r| r.enabled && !r.keyword.is_empty() && full_text.contains(&r.keyword))
-                            .map(|r| (r.keyword.clone(), r.reply.clone()))
-                            .collect()
-                    };
-                    for (kw, reply) in matched_replies {
-                        q.push_back(Arc::new(LogEntry {
-                            direction: "SYS",
-                            text: if reply.is_empty() {
-                                format!("[自定义触发] 命中关键词 \"{}\"", kw)
-                            } else {
-                                format!("[自定义触发] 命中 \"{}\" → 自动回复: {}", kw, reply)
+                    for (line_text, line_ts) in completed_lines {
+                        // Pass full completed logical line to AutoLogger
+                        {
+                            let mut logger = auto_logger_ref.lock().unwrap();
+                            if logger.is_active() {
+                                logger.write_entry(
+                                    &format_hms_ms(line_ts),
+                                    "RX",
+                                    line_text.trim_end(),
+                                );
                             }
-                            .into(),
-                            raw: Arc::from(&[][..]),
-                            timestamp_ms: rx.timestamp_ms,
-                            delta_ms: None,
-                        }));
-                        if !reply.is_empty() {
+                        }
+                        if trig1_ref.load(Ordering::Relaxed) && line_text.contains("READY") {
+                            q.push_back(Arc::new(LogEntry {
+                                direction: "SYS",
+                                text: "[Trigger #1] 命中 READY → 自动回复 AT+START".into(),
+                                raw: Arc::from(&[][..]),
+                                timestamp_ms: line_ts,
+                                delta_ms: None,
+                                closed: true,
+                            }));
                             if let Some(ref p) = target_port {
-                                let mut bytes = reply.into_bytes();
-                                bytes.extend_from_slice(b"\r\n");
-                                auto_sends.push((p.clone(), bytes));
+                                auto_sends.push((p.clone(), b"AT+START\r\n".to_vec()));
+                            }
+                        }
+                        if trig2_ref.load(Ordering::Relaxed) && line_text.contains("ERR:") {
+                            q.push_back(Arc::new(LogEntry {
+                                direction: "ERR",
+                                text: format!("[Trigger #2] 捕获异常帧: {}", line_text.trim()).into(),
+                                raw: Arc::from(&[][..]),
+                                timestamp_ms: line_ts,
+                                delta_ms: None,
+                                closed: true,
+                            }));
+                        }
+                        let matched_replies: Vec<(String, String)> = {
+                            let rules = custom_trigs_ref.lock().unwrap();
+                            rules
+                                .iter()
+                                .filter(|r| r.enabled && !r.keyword.is_empty() && line_text.contains(&r.keyword))
+                                .map(|r| (r.keyword.clone(), r.reply.clone()))
+                                .collect()
+                        };
+                        for (kw, reply) in matched_replies {
+                            q.push_back(Arc::new(LogEntry {
+                                direction: "SYS",
+                                text: if reply.is_empty() {
+                                    format!("[自定义触发] 命中关键词 \"{}\"", kw)
+                                } else {
+                                    format!("[自定义触发] 命中 \"{}\" → 自动回复: {}", kw, reply)
+                                }
+                                .into(),
+                                raw: Arc::from(&[][..]),
+                                timestamp_ms: line_ts,
+                                delta_ms: None,
+                                closed: true,
+                            }));
+                            if !reply.is_empty() {
+                                if let Some(ref p) = target_port {
+                                    let mut bytes = reply.into_bytes();
+                                    bytes.extend_from_slice(b"\r\n");
+                                    auto_sends.push((p.clone(), bytes));
+                                }
                             }
                         }
                     }
@@ -1144,6 +1422,13 @@ impl SerialSessionPane {
                 cx.notify();
             }
         });
+        let rx_framing_sub = cx.subscribe_in(&rx_framing_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            if let SelectEvent::Confirm(Some(chosen)) = ev {
+                let mode = RxFramingMode::from_label(chosen);
+                this.rx_framing_mode.store(mode as u8, Ordering::Relaxed);
+                cx.notify();
+            }
+        });
         let crc_sub = cx.subscribe_in(&crc_select, window, |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
             if let SelectEvent::Confirm(Some(chosen)) = ev {
                 this.checksum_algo = match chosen.as_str() {
@@ -1197,6 +1482,9 @@ impl SerialSessionPane {
             context_menu_row: None,
             word_wrap: false,
             wrap_scroll_handle: ScrollHandle::new(),
+            rx_framing_mode,
+            rx_framing_select,
+            rx_stream_state,
             text_encoding,
             log_focus: cx.focus_handle(),
             cached_filter_key: Mutex::new((usize::MAX, String::new(), false, false)),
@@ -1378,6 +1666,7 @@ impl SerialSessionPane {
                 framing_sub,
                 data_bits_sub,
                 flow_sub,
+                rx_framing_sub,
                 eol_sub,
                 crc_sub,
             ],
@@ -1865,6 +2154,11 @@ impl SerialSessionPane {
 
     pub fn push_sys_log(&mut self, msg: impl Into<String>) {
         let mut q = self.logs.lock().unwrap();
+        {
+            let mut st = self.rx_stream_state.lock().unwrap();
+            let enc = TextEncoding::from_u8(self.text_encoding.load(Ordering::Relaxed));
+            let _ = close_open_rx_line(&mut q, &mut st, enc);
+        }
         if q.len() >= MAX_LOG_LINES {
             q.pop_front();
         }
@@ -1874,6 +2168,7 @@ impl SerialSessionPane {
             raw: Arc::from(&[][..]),
             timestamp_ms: now_ms_u64(),
             delta_ms: None,
+            closed: true,
         }));
         self.log_seq.fetch_add(1, Ordering::Relaxed);
     }
@@ -1941,6 +2236,11 @@ impl SerialSessionPane {
                 }
                 self.tx_bytes += bytes.len();
                 let mut q = self.logs.lock().unwrap();
+                {
+                    let mut st = self.rx_stream_state.lock().unwrap();
+                    let enc = TextEncoding::from_u8(self.text_encoding.load(Ordering::Relaxed));
+                    let _ = close_open_rx_line(&mut q, &mut st, enc);
+                }
                 if q.len() >= MAX_LOG_LINES {
                     q.pop_front();
                 }
@@ -1956,6 +2256,7 @@ impl SerialSessionPane {
                     raw: Arc::from(bytes.into_boxed_slice()),
                     timestamp_ms: now_ms_u64(),
                     delta_ms: None,
+                    closed: true,
                 }));
                 self.log_seq.fetch_add(1, Ordering::Relaxed);
                 {
@@ -2799,6 +3100,11 @@ impl SerialSessionPane {
                     Ok(()) => {
                         if this.clear_on_open {
                             this.logs.lock().unwrap().clear();
+                            {
+                                let mut st = this.rx_stream_state.lock().unwrap();
+                                st.open_raw.clear();
+                                st.last_rx_ts_ms = 0;
+                            }
                             this.frozen_logs.clear();
                             this.tty_buffer.lock().unwrap().clear();
                             this.rx_bytes.store(0, Ordering::Relaxed);
@@ -2876,6 +3182,7 @@ impl SerialSessionPane {
                         raw: Arc::from(raw.into_boxed_slice()),
                         timestamp_ms: ts,
                         delta_ms: delta,
+                        closed: true,
                     }));
                     log_seq_ref.fetch_add(1, Ordering::Relaxed);
                     rx_dirty.store(true, Ordering::Release);
@@ -3017,6 +3324,7 @@ impl SerialSessionPane {
                         raw: Arc::from(raw.into_boxed_slice()),
                         timestamp_ms: ts,
                         delta_ms: delta,
+                        closed: true,
                     }));
                     log_seq_ref.fetch_add(1, Ordering::Relaxed);
                     rx_dirty.store(true, Ordering::Release);
@@ -4268,6 +4576,7 @@ impl SerialSessionPane {
                                                         raw: Arc::from(&[][..]),
                                                         timestamp_ms: now_ms_u64(),
                                                         delta_ms: None,
+                                                        closed: true,
                                                     }));
                                                     seq_arc.fetch_add(1, Ordering::Relaxed);
                                                     dirty_arc.store(true, Ordering::Release);
@@ -4853,6 +5162,7 @@ impl SerialSessionPane {
                                 })),
                         )
                     })
+                    .child(div().w(px(122.)).child(Select::new(&self.rx_framing_select).xsmall()))
                     .child({
                         let b = Button::new(("wrap-tog", id_base))
                             .xsmall()
@@ -5219,6 +5529,11 @@ impl SerialSessionPane {
                             .label(tr(self.locale, "clear"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.logs.lock().unwrap().clear();
+                                {
+                                    let mut st = this.rx_stream_state.lock().unwrap();
+                                    st.open_raw.clear();
+                                    st.last_rx_ts_ms = 0;
+                                }
                                 this.frozen_logs.clear();
                                 this.tty_buffer.lock().unwrap().clear();
                                 this.selected_range = None;
@@ -6117,5 +6432,93 @@ impl SerialTerminalView {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod serial_rx_framing_tests {
+    use super::*;
+
+    #[test]
+    fn rx_by_newline_never_breaks_single_byte_chunks_without_lf() {
+        let mut logs = VecDeque::new();
+        let mut st = RxStreamState::default();
+        let last_ts = AtomicU64::new(0);
+        for (i, ch) in [b"1", b"2", b"3", b"4"].iter().enumerate() {
+            let done = ingest_rx_bytes(
+                &mut logs,
+                &mut st,
+                RxFramingMode::ByNewline,
+                TextEncoding::Utf8,
+                *ch,
+                1000 + i as u64 * 10,
+                &last_ts,
+            );
+            assert!(done.is_empty());
+        }
+        assert_eq!(logs.len(), 1, "Must remain 1 single line when no \\n received");
+        assert_eq!(logs[0].text.as_ref(), "1234");
+        assert_eq!(logs[0].raw.as_ref(), b"1234");
+        assert_eq!(logs[0].timestamp_ms, 1000, "Must keep first-byte timestamp");
+        assert!(!logs[0].closed);
+
+        // Split \r and \n across two chunks, followed by another line
+        let d1 = ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByNewline, TextEncoding::Utf8, b"\r", 1050, &last_ts);
+        assert!(d1.is_empty());
+        assert_eq!(logs.len(), 1);
+        let d2 = ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByNewline, TextEncoding::Utf8, b"\nOK\n", 1060, &last_ts);
+        assert_eq!(d2.len(), 2);
+        assert_eq!(d2[0].0, "1234");
+        assert_eq!(d2[1].0, "OK");
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0].closed);
+        assert!(logs[1].closed);
+        assert_eq!(logs[0].raw.as_ref(), b"1234\r\n");
+    }
+
+    #[test]
+    fn rx_by_newline_reassembles_split_utf8_and_multiline_chunks() {
+        let mut logs = VecDeque::new();
+        let mut st = RxStreamState::default();
+        let last_ts = AtomicU64::new(0);
+        let cn = "中文测试\r\n第二行".as_bytes();
+        // Split right inside 3-byte UTF-8 sequence of '中'
+        ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByNewline, TextEncoding::Utf8, &cn[..2], 2000, &last_ts);
+        let done = ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByNewline, TextEncoding::Utf8, &cn[2..], 2005, &last_ts);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, "中文测试");
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].text.as_ref(), "中文测试");
+        assert_eq!(logs[1].text.as_ref(), "第二行");
+        assert!(!logs[1].closed);
+    }
+
+    #[test]
+    fn rx_by_timeout_merges_fast_fragments_and_splits_after_gap() {
+        let mut logs = VecDeque::new();
+        let mut st = RxStreamState::default();
+        let last_ts = AtomicU64::new(0);
+        ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByTimeout30ms, TextEncoding::Utf8, &[0xAA, 0x55], 100, &last_ts);
+        ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByTimeout30ms, TextEncoding::Utf8, &[0x01, 0x02], 112, &last_ts);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].raw.as_ref(), &[0xAA, 0x55, 0x01, 0x02]);
+
+        let done = ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::ByTimeout30ms, TextEncoding::Utf8, &[0xBB, 0x66], 200, &last_ts);
+        assert_eq!(done.len(), 1);
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0].closed);
+        assert_eq!(logs[1].raw.as_ref(), &[0xBB, 0x66]);
+    }
+
+    #[test]
+    fn rx_continuous_never_splits_on_lf_or_timeout() {
+        let mut logs = VecDeque::new();
+        let mut st = RxStreamState::default();
+        let last_ts = AtomicU64::new(0);
+        ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::Continuous, TextEncoding::Utf8, b"A\nB", 100, &last_ts);
+        ingest_rx_bytes(&mut logs, &mut st, RxFramingMode::Continuous, TextEncoding::Utf8, b"C\r\nD", 500, &last_ts);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].raw.as_ref(), b"A\nBC\r\nD");
+        assert!(!logs[0].closed);
     }
 }
