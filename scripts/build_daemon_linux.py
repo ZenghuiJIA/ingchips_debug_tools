@@ -168,12 +168,13 @@ def verify_mcp_protocol(exe_path: Path):
     if process.returncode:
         raise RuntimeError(err)
     responses = [json.loads(line) for line in out.splitlines() if line.strip().startswith("{")]
-    assert [r["id"] for r in responses] == [1, 2, 3, 4, 5], responses
+    by_id = {r["id"]: r for r in responses if "id" in r}
+    assert set(by_id.keys()) == {1, 2, 3, 4, 5} and len(responses) == 5, responses
     expected_version = _read_workspace_version()
-    assert responses[0]["result"]["serverInfo"]["version"] == expected_version
-    assert len(responses[1]["result"]["tools"]) >= 7
-    assert responses[2]["result"]["isError"] is True
-    assert responses[3]["result"] == {}
+    assert by_id[1]["result"]["serverInfo"]["version"] == expected_version
+    assert len(by_id[2]["result"]["tools"]) >= 7
+    assert by_id[3]["result"]["isError"] is True
+    assert by_id[4]["result"] == {}
     print(f"[PASS] Frozen MCP initialize/notification/tools/error/ping/shutdown ({exe_path.name})")
 
 
