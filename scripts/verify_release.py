@@ -29,13 +29,14 @@ if archive.suffix.lower() == ".zip":
         "bin/mcp-tools-compact.json",
         "mcp/README.md",
         "skills/embedded-hil-debugger/SKILL.md",
+        "install-skills.cmd",
     ]
     kind = "ZIP"
 elif archive.name.endswith(".tar.gz") or archive.suffix.lower() == ".tgz":
     with tarfile.open(archive, "r:gz") as tf:
         names = set(tf.getnames())
     required_entries = [
-        "ai-hil-debugger-gpui",
+        "ai-hil-debugger",
         "bin/hil-native",
         "bin/hil-protocol",
         "bin/hil-python-worker",
@@ -43,6 +44,7 @@ elif archive.name.endswith(".tar.gz") or archive.suffix.lower() == ".tgz":
         "bin/mcp-tools-compact.json",
         "mcp/README.md",
         "skills/embedded-hil-debugger/SKILL.md",
+        "install-skills.sh",
     ]
     kind = "TAR.GZ"
 else:

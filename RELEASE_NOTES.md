@@ -1,47 +1,38 @@
-# Release Notes: v1.4.0 (Native GPUI Edition)
+# Release Notes: v1.5.1 (Native GPUI Edition)
 
-## AI-HIL Debugger v1.4.0 大版本发布说明
+## AI-HIL Debugger v1.5.1 正式发布说明
 
-`v1.4.0` 是 AI-HIL Debugger 里程碑式的大版本重构：**彻底告别 WebView2 / Vue / Tauri，全面迁移至纯 Rust 原生 GPU 渲染架构（GPUI + gpui-component）**，带来极致的启动速度、内存占用（< 100 MB）、高吞吐串口与实时示波器体验，以及专为 AI Agent 打造的 8 合 1 Compact MCP 协议升级。
+`v1.5.1` 是继 `v1.4.0` 原生 GPUI 架构重构后的重大体验、稳定性与模块化升级版本：修复了 Windows 下文件选择框静默失效的重大问题（Fixes #1），落地了客户免 Python 一键安装 AI Skills & MCP 方案，并全面完成了高分屏缩放、深度换肤、字体系统、多屏安全窗口记忆、内核硬件仲裁与全视图模块化重构。
 
 ---
 
-### 1. 纯 Rust GPUI 原生架构重构（净删 44,988 行 Vue/Tauri 代码）
-- **零 WebView2、原生 GPU 渲染**：15 个核心工作区全部采用 `gpui 0.2.2` + `gpui-component 0.5.1` 原生重构，彻底移除 `src/` Vue 前端、Node/Vite 构建链及 `tauri` 全部依赖，`src-tauri/Cargo.toml` 升级为纯净 Virtual Workspace。
-- **全新品牌 Logo & 9 套深浅色主题**：支持 3 种语言（简体中文 / 繁體中文 / English）、基础字号调节、配置持久化（JSON 自动读写）、全局悬浮 Toast 通知、Ctrl+K 快捷导航弹窗与可拖拽缩放的高级设置弹窗。
-- **全量原生下拉框 (`Select`) & 边界防溢出**：串口（端口、波特率、帧格式、行尾、校验）、波形（帧率、窗口、协议）、SWD 烧录器（目标 MCU、时钟）全面升级为原生下拉框；统一修复所有卡片/抽屉/弹窗文字越界问题。
+### 1. 重大修复：Windows 文件对话框 COM MTA/STA 冲突（Fixes #1）
+- **根治任意导入/导出按钮无反应问题**：`gpui 0.2.2` Windows `background_executor()` 运行在 WinRT MTA 线程池，导致同步 `rfd::FileDialog` 调用 `CoInitializeEx(STA)` 返回 `RPC_E_CHANGED_MODE` 并被静默吞掉。
+- **全仓 32 / 32 处调用统一迁移**：新增 `file_dialog.rs`（独立 STA OS 线程 + 零轮询 `Waker` 异步等待），覆盖工程档案、串口日志/脚本、固件烧录/合并、SVD/ELF/Pack、波形 CSV/JSON/FFT、HIL YAML 与文件夹选择全部入口。
 
-### 2. 串口终端深度进化：多标签分屏 + VOFA+ 控件 + ANSI 彩色 + Linux TTY
-- **VS Code 级多标签 + 拖拽分屏**：支持单屏 / 左右分屏 / 上下分屏（拖拽调节比例）、标签重命名、独立 RX 路由与虚拟滚动；新增 **TCP Client / TCP Server / UDP / SWD RTT** 会话标签。
-- **完整 1200–8M 波特率 + 自定义波特率**：下拉框内置 13 档常用波特率（`1200` ~ `8M`）+ `自定义...`（支持 `74880`、`1.5M`、`3M` 等简写），以及 `8N1 / 8E1 / 8O1 / 8N2` 帧格式。
-- **VOFA+ 控件发指令 & 自定义二进制协议抽屉**：
-  - 新增右侧抽屉一键展开/收起收口把手（`◀ / ▶`）；
-  - 新增 **VOFA+ 控件面板**（开关 / 带进度条滑块 / 数值 / 点动按钮 + `{{val}}` 模板 + 修改即发 + 自定义新增）；
-  - 新增 **自定义二进制协议帧构造器**（帧头 + `u8/u16/i16/f32/bool` 字段 + `SUM8/XOR8/CRC16-Modbus` 校验 + 帧尾 + 实时 HEX 预览）；
-  - 新增 **INGChips UART ISP 烧录抽屉**、**自定义关键词自动回复触发器**、**定时循环发送（100ms–1s）**、**冻结画面**、**USB 复位断线自动重连**与**串口发送文件**。
-- **ANSI SGR 彩色渲染 & Linux 交互式 TTY 终端**：
-  - 规范 `ASCII` / `HEX` 显示模式命名，支持 16 色 / 亮色 / 加粗 / 背景色实时渲染；
-  - 一键切换 **`日志模式 ↔ TTY 终端`**，支持逐键透传、`Ctrl+C/D/Z/L`、`Tab`、`Esc`、`↑↓←→`、`\r` 原地进度条覆盖与本地回显。
-- **高吞吐安全边界 & 内置虚拟串口对 (`VCOM0 ↔ VCOM1`)**：
-  - 32 KB 物理读缓冲、4 KB 分块发送、无换行符二进制洪水自动保护与单行预览截断防 UI 卡死；
-  - 内置零驱动 `VCOM0 ↔ VCOM1` 虚拟回环串口（支持彩色 Linux Shell 仿真与分屏全双工互发测试）。
-- **多格式导出与选择复制收口**：串口支持 `TXT / CSV / BIN` 导出、单行点击复制、全部复制与 TTY 屏幕复制；SWD/HardFault/BLE/HIL 视图统一补齐复制按钮。
+### 2. 免 Python 客户一键安装 AI Skills & MCP
+- **二进制内嵌保底 + 安装包全量附带**：编译期内嵌 canonical `embedded-hil-debugger/SKILL.md`（优先读取安装目录 `skills/`，单 `.exe` / `.AppImage` 永不丢失）。
+- **GUI 一键部署（设置弹窗）**：新增「一键安装到本机 AI 工具」（自动写入 `.agents` / `.claude` / `.codex` / `.cursor` / `.gemini` Skills 目录，并自动探测 `hil-native` / `hil-daemon` 路径带 `.bak` 备份合并 MCP 配置）与「部署到指定工程目录...」双按钮。
+- **CLI 无头模式与双击脚本**：主程序支持 `--install-skills [--workspace <dir>]`；Windows 与 Linux 安装包/便携包同步附带 `install-skills.cmd` 与 `install-skills.sh`。
 
-### 3. 实时波形示波器：20Hz–无限制可调帧率 + Radix-2 FFT + Min-Max 降采样
-- **可调刷新率**：下拉直选 `20Hz / 30Hz / 50Hz / 60Hz / 120Hz / 240Hz / 无限制`，窗口支持 `100 ~ 3000 pts`（单通道 4000 点有界缓冲）。
-- **Min-Max 峰值保留降采样 & Cooley-Tukey Radix-2 FFT**：大数据流高刷不卡死，支持时域波形与 FFT 频谱柱状图一键切换、原生支持 **VOFA+ JustFloat** 二进制浮点流。
-- **多格式导出与摘要复制**：支持 `导出 CSV`、`导出 JSON`（含 KPI）、`导出 FFT` 频谱 CSV 以及一键 `复制摘要`（Markdown 表格）。
+### 3. 高分屏缩放、深度换肤、字体系统与多屏安全窗口记忆
+- **双轨缩放（`80%~200%` 全局缩放 + 独立终端等宽字号）**：恢复 `1rem = 16px` 标准基准，全仓 76 处硬编码字号与固定像素宽全面迁移至 `rem_px`；支持 `Ctrl+=` / `Ctrl+-` / `Ctrl+0` 全局缩放，终端/Hex 等宽字号（`10~24px`）独立调节不撑大顶栏。
+- **内嵌开源 `JetBrains Mono` + 本机字体可搜索下拉框**：内嵌 Regular & Bold 保底确保 Hex/终端完美对齐，同时原生枚举本机系统字体支持打字检索切换。
+- **无死角换肤与浅色高对比度**：新增 `SemanticColors` 修复浅色主题对比度（WCAG AA `>= 5.0:1`），补齐 85+ 语义色槽；支持跟随系统深浅色（`Auto`）、`#RRGGBB` 自定义强调色与外部 `themes/*.json` 皮肤加载，并根治换肤重置字号问题。
+- **完整多屏安全窗口与布局记忆**：基于 `cx.displays()` + `display_id` + `WindowBounds` 精确恢复还原态坐标、大小、最大化/全屏状态与所在显示器（外接屏拔除自动安全居中回退主屏）；关闭瞬间同步落盘，完整记忆 `last_tab`、分屏比例与抽屉宽度。
 
-### 4. 双 Debug 探针后端与性能全面跃迁
-- **PyOCD 常驻 Session 池 + `read_memory_block32`**：解决连续读内存 1s/次慢的问题，将热读取延迟压至毫秒级；同步接入写内存、读核心寄存器、LCD 抓屏与内存 Dump。
-- **原生 Rust `probe-rs` 混合兼容模式**：高级设置可一键切换 `PyOCD` 或 `probe-rs Hybrid`（原生 SWD MEM-AP 直连高速读写 + 15s 空闲自动释放 USB 句柄；Flash 烧录自动回退 PyOCD）。
-- **SWD / 固件工具闭环**：新增 32-bit 在线写内存、Snapshot A/B Diff、`.bin` 导出、SVD 搜索与实时 SWD 读取、LCD GPU 画布渲染、真实多段 BIN 固件合并器、BLE RF HCI 串口直发与 Wireshark PCAP（LinkType 201）导出、HIL 动态步骤编排与 AI Copilot 可编辑 JSON 参数对话流。
+### 4. 内核底座治理与 SWD/串口硬件仲裁
+- **`ConfigStore` 单一真源**：内存快照 + 单常驻防抖原子写盘，彻底消灭多视图并发覆盖 `config.json`（Lost-Update）。
+- **`WorkspaceContext` 全局板级上下文与单例 ELF 缓存**：顶栏共享目标 MCU、SWD 时钟、Pack 与 `.elf` 符号/段缓存，一处载入全模块复用。
+- **SWD 双后端防死锁仲裁**：打通 Rust `probe-rs` 与 Python `PyOCD` 跨进程文件锁协同与 `release_probe_pool` 双向释放，消除锁外 TOCTOU 竞态；独占操作期间返回 `SWD_PAUSED_TRANSIENT` 使 Live Watch / 内存监控自动挂起并在结束后无缝恢复；停止监控不再误杀原生 SWD RTT；补齐 `u16/u32/u64` 对齐原子读写。
+- **异步非阻塞 `EventBus` & `DaemonClient` / `DesktopBridge` 加固**：硬件串口读取线程不再被 UI 回调阻塞；常驻单写线程 + `stderr` 诊断环缓冲；多 MCP 客户端独立串口游标与带 TTL 的 SWD 租约。
 
-### 5. AI 友好型 MCP 服务大升级（省 ~69% Token）
-- **8 合 1 Compact 工具集（默认启用）**：将 54 个扁平工具聚合为 8 个带 `annotations` 的路由工具（`hil_probe`、`hil_diagnose`、`hil_serial`、`hil_flash`、`hil_svd`、`hil_test`、`hil_analyze`、`hil_stream`），Schema 体积从 ~6,300 Tokens 降至 ~2,088 Tokens；同时 100% 兼容 54 个旧工具名（支持 `--mcp-profile=full`）。
-- **单轮复合原子动作**：新增 `hil_diagnose`（一键板级体检）、`batch_read_mem`（多地址单次批读 + 紧凑 hexdump）、`send_and_expect`（串口发指令+正则等待回复，将 3–4 轮压缩为 1 轮）。
-- **稳定性与防爆仓**：修复 `DaemonClient` 临时 `BufReader` 丢字节、MCP 信封解包、`bin/` 路径查找与 `--parent-pid` 孤儿进程问题；新增 `max_chars=8000` 自动溢写落盘保护与带 `hint` 的自引导错误；同步更新 `embedded-hil-debugger` SKILL 文档。
-
-### 6. 跨平台打包升级（cargo-packager）
-- **Windows**：便携绿色版 ZIP + NSIS 双模式安装包（支持 **仅为当前用户 / 为所有用户** 安装及简/繁/英安装向导）+ WiX `.msi` 安装包。
-- **Linux**：便携 `tar.gz` + `.deb` + `.AppImage`（GitHub Actions 全自动双平台出包）。
+### 5. 串口、示波器、固件与 SWD 全模块拆分解耦与缺陷清零
+- **串口与多通道终端（`views/serial/*`）**：
+  - 流式分帧（`按\n` / `超时30ms` / `连续流`）彻底与自动换行、时间戳、ASCII/HEX 解码解耦；
+  - 发送编码（`ASCII | HEX`）与行尾符（`+CRLF / +LF / +CR / 无`）正交解耦，杜绝底部切 HEX 导致快捷胶囊与 VOFA+ 控件报错；
+  - TCP/UDP/RTT 统一接入流式分帧、静默超时封口与触发器；物理串口独占租约杜绝未连接标签幽灵串流；在线改参走 `reconfigure` 无损热更新；
+  - `#seq_id` 单调行锚定防过滤/滑窗淘汰错位、32KB 无截断 GBK/UTF-8 TTY + 强制深色终端开关、二级栏收纳减负、真拖拽小数 VOFA+ 滑块、持久化含帧头校验自定义协议与 Per-Port 遥测隔离。
+- **实时波形（`views/waveform/*`）**：滚轮缩放 X/Y 轴、拖拽平移、十字准星与 A/B 双游标测量（`Δt`/`ΔY`/`1/Δt`）、边沿/单次触发锁存、分图模式、VOFA+ 快捷调参条、多源通道 `PORT:CH` 前缀隔离、统一导出量纲与独立 1024 点 FFT 窗口。
+- **固件与射频（`views/firmware/*`）**：SWD 烧录器自动烧录 500ms 文件稳定防抖、独占回读校验、全片擦除确认、可配地址/长度读出与最近固件历史；BLE HCI H4 补齐 ISO `0x05` 与单调微秒 PCAP；固件合并器修复 HEX 偏移与稀疏重叠检测；资源分析器按 ELF 段属性精准统计 Flash/SRAM。
+- **SWD 调试、RTOS、自动化与计算器（`views/{swd, automation}/*`）**：SVD 单遍解析与多位位域累积编辑；HardFault 兼容 ARMv7-M/v8-M（Cortex-M23/M33/ING20xx）并完整解码 SCB；内存 HEX/ASCII 搜索、Live Watch 无损 64-bit 数值与自适应格式；原生分辨率连续刷新 LCD 镜像（支持 SSD1306 页寻址与 PNG 导出）；Profiler 十六进制 PC 修复；新增 **FreeRTOS & RT-Thread 在线 SWD 栈水位追踪**；标准 YAML HIL 编排器；双模本地 MCP + OpenAI 兼容 LLM Copilot（写/烧录/复位强制人工审批确认栏）；32/64-bit 程序员计算器与 IEEE-754 浮点反查。
