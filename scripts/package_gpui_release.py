@@ -76,6 +76,15 @@ def assemble_portable(exe_path: Path, version: str) -> tuple[Path, Path]:
         if src_dir.is_dir():
             shutil.copytree(src_dir, target_dir / folder, dirs_exist_ok=True)
 
+    # Bundle zero-Python 1-click AI Skills & MCP installer helper scripts
+    installer_script = "install-skills.cmd" if IS_WINDOWS else "install-skills.sh"
+    src_installer = ROOT_DIR / "scripts" / installer_script
+    if src_installer.is_file():
+        dst_installer = target_dir / installer_script
+        shutil.copy2(src_installer, dst_installer)
+        if not IS_WINDOWS:
+            dst_installer.chmod(0o755)
+
     # Copy sidecar binaries (native runtime, protocol codec, python worker & MCP tool catalogs)
     bin_dst = target_dir / "bin"
     sidecars = (

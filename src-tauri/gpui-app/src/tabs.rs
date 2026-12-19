@@ -68,6 +68,47 @@ impl AppTab {
         Self::ALL.get(idx).copied().unwrap_or(Self::Terminal)
     }
 
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Terminal => "serial",
+            Self::Plotter => "waveform",
+            Self::BleRf => "ble_rf",
+            Self::Flasher => "flasher",
+            Self::Merger => "merger",
+            Self::Analyzer => "analyzer",
+            Self::Svd => "svd",
+            Self::Rtos => "rtos",
+            Self::Lcd => "lcd",
+            Self::HardFault => "hardfault",
+            Self::Memory => "memory",
+            Self::Profiler => "profiler",
+            Self::Sequencer => "sequencer",
+            Self::Calculator => "calculator",
+            Self::Ai => "ai",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "serial" | "terminal" => Self::Terminal,
+            "waveform" | "plotter" => Self::Plotter,
+            "ble_rf" | "blerf" | "ble" => Self::BleRf,
+            "flasher" => Self::Flasher,
+            "merger" => Self::Merger,
+            "analyzer" => Self::Analyzer,
+            "svd" => Self::Svd,
+            "rtos" => Self::Rtos,
+            "lcd" => Self::Lcd,
+            "hardfault" => Self::HardFault,
+            "memory" => Self::Memory,
+            "profiler" => Self::Profiler,
+            "sequencer" => Self::Sequencer,
+            "calculator" | "radix" => Self::Calculator,
+            "ai" | "copilot" => Self::Ai,
+            _ => Self::Terminal,
+        }
+    }
+
     pub fn title_key(self) -> &'static str {
         match self {
             Self::Terminal => "tab_terminal",
@@ -142,18 +183,37 @@ impl AppTab {
         }
     }
 
-    pub fn accent_color(self) -> Hsla {
-        let hex = match self {
-            Self::Terminal | Self::Merger | Self::Memory | Self::Calculator => 0x10b981,
-            Self::Plotter | Self::Lcd => 0x06b6d4,
-            Self::BleRf | Self::Sequencer => 0x3b82f6,
-            Self::Flasher | Self::Profiler => 0xf59e0b,
-            Self::Analyzer => 0x14b8a6,
-            Self::Svd => 0x6366f1,
-            Self::Rtos => 0xa855f7,
-            Self::HardFault => 0xf43f5e,
-            Self::Ai => 0xd946ef,
+    /// Theme-aware tab accent color guaranteeing WCAG AA >= 4.5:1 contrast on light surfaces.
+    pub fn accent_color_themed(self, is_dark: bool) -> Hsla {
+        let hex = if is_dark {
+            match self {
+                Self::Terminal | Self::Merger | Self::Memory | Self::Calculator => 0x10b981,
+                Self::Plotter | Self::Lcd => 0x06b6d4,
+                Self::BleRf | Self::Sequencer => 0x3b82f6,
+                Self::Flasher | Self::Profiler => 0xf59e0b,
+                Self::Analyzer => 0x14b8a6,
+                Self::Svd => 0x6366f1,
+                Self::Rtos => 0xa855f7,
+                Self::HardFault => 0xf43f5e,
+                Self::Ai => 0xd946ef,
+            }
+        } else {
+            match self {
+                Self::Terminal | Self::Merger | Self::Memory | Self::Calculator => 0x047857,
+                Self::Plotter | Self::Lcd => 0x0e7490,
+                Self::BleRf | Self::Sequencer => 0x1d4ed8,
+                Self::Flasher | Self::Profiler => 0xb45309,
+                Self::Analyzer => 0x0f766e,
+                Self::Svd => 0x4338ca,
+                Self::Rtos => 0x7e22ce,
+                Self::HardFault => 0xbe123c,
+                Self::Ai => 0xa21caf,
+            }
         };
         rgb(hex).into()
+    }
+
+    pub fn accent_color(self) -> Hsla {
+        self.accent_color_themed(true)
     }
 }
