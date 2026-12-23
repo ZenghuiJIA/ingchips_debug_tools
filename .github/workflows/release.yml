@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v1.5.3-rc.1, optional on manual run)'
+        description: 'Release version tag (e.g. v1.6.0, optional on manual run)'
         required: false
-        default: 'v1.5.3-rc.1'
+        default: 'v1.6.0'
         type: string
 
 permissions:
@@ -39,7 +39,7 @@ jobs:
             is_tag="true"
           fi
           if [[ -z "$tag" ]]; then
-            tag="v1.5.3-rc.1"
+            tag="v1.6.0"
           fi
           if [[ ! "$tag" =~ ^v ]]; then
             tag="v${tag}"

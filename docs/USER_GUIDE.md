@@ -1,6 +1,6 @@
 # AI-HIL Debugger 使用指南（User Guide）
 
-> 适用版本：**v1.5.3+（GPUI Native 原生桌面版 + 纯 Rust 8 合 1 Compact MCP）**  
+> 适用版本：**v1.6.0+（GPUI Native 原生桌面版 + 纯 Rust 9 合 1 Compact MCP）**  
 > 本指南系统介绍 AI-HIL Debugger 的全局操作、15 个专业嵌入式调试工作区、AI Agent MCP 协同以及常见问题排查。
 
 ---
@@ -206,9 +206,9 @@
   - 未配 API Key 时，直接作为 **原生 MCP JSON-RPC 调试台** 使用，可点选工具并传入 JSON 参数立即调试硬件；
   - 点击右上角 **`API 设置`** 填入 OpenAI / DeepSeek / 本地 Ollama 接口后激活智能诊断：只读取证自动执行，任何写内存/烧录/复位/改串口动作均强制进入 **人工确认审批栏**，绝不私自改动硬件。
   - 点击 **`复制 MCP 配置`** 可一键复制指向本机 `bin/hil-native.exe` 的标准 JSON 配置。
-- **外部 AI Coding Agent 接入（纯 Rust 8 合 1 Compact MCP）**：
+- **外部 AI Coding Agent 接入（纯 Rust 9 合 1 Compact MCP）**：
   - 入口：`bin/hil-native --mode stdio-mcp`（常驻内存仅 **~11.7 MB**，日常 0 Python 子进程，仅回退 PyOCD 时按需拉起且空闲 60s 自动退出）；
-  - 暴露 **8 个 Compact 工具**（`hil_diagnose`、`hil_probe`、`hil_serial` 含 `ble_dtm`、`hil_flash` 含 `list_targets` 与双轨 `.FLM`、`hil_svd`、`hil_analyze` 含精细资源过滤、`hil_stream`、`hil_test`）、**6 个零副作用 Resources**（`hil://status`、`hil://probes`、`hil://packs`、`hil://ui/state`、`hil://serial/ports`、`hil://capabilities`）与 **5 个内置 Prompts**；
+  - 暴露 **9 个 Compact 工具**（`hil_diagnose`、`hil_probe`、`hil_serial` 含 `ble_dtm`、`hil_flash` 含 `list_targets` 与双轨 `.FLM`、`hil_svd`、`hil_analyze` 含精细资源过滤、`hil_stream`、`hil_test`、`hil_ble` 含离线协议解码与蓝牙 Central/GATT 协同）、**6 个零副作用 Resources**（`hil://status`、`hil://probes`、`hil://packs`、`hil://ui/state`、`hil://serial/ports`、`hil://capabilities`）与 **5 个内置 Prompts**；
   - 完整接入方式与 AI 调用配方见 [`mcp/README.md`](../mcp/README.md) 与 [`skills/embedded-hil-debugger/SKILL.md`](../skills/embedded-hil-debugger/SKILL.md)。
 
 ---

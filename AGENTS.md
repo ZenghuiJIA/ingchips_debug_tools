@@ -2,7 +2,7 @@
 
 本项目为原生 **Rust GPUI** 嵌入式调试与 HIL 上位机，4-crate 工作区位于 `src-tauri/`：
 - `hil-debug-core`：通用协议、校验与调试基础库
-- `hil-runtime`：原生串口/TCP/UDP/RTT、CMSIS-Pack `.FLM` 烧录、纯 Rust 8 合 1 Compact MCP（`hil-native`）
+- `hil-runtime`：原生串口/TCP/UDP/RTT、CMSIS-Pack `.FLM` 烧录、纯 Rust 9 合 1 Compact MCP（`hil-native`）
 - `hil-desktop-core`：桌面会话、多源波形、SWD/ELF Live Watch、Windows 更新器与可选 PyOCD 兼容回退
 - `ai-hil-debugger-gpui`：GPUI 原生界面与交互视图
 

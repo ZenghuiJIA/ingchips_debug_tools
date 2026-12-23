@@ -1,19 +1,19 @@
 ---
 name: embedded-hil-debugger
 description: >-
-  Expert skill for Embedded Hardware-in-the-Loop (HIL) debugging and testing via AI-HIL Debugger's pure-Rust 8-in-1 Compact MCP (`hil-native`).
+  Expert skill for Embedded Hardware-in-the-Loop (HIL) debugging and testing via AI-HIL Debugger's pure-Rust 9-in-1 Compact MCP (`hil-native`).
   Use when interacting with DAPLink/CMSIS-DAP/J-Link hardware probes, diagnosing Cortex-M HardFault crashes,
   reading/writing MCU registers, SRAM or ELF variables, flashing firmware via CMSIS-Pack .FLM/PyOCD/ING UART ISP,
   running BLE 2-Wire DTM / HCI H4 RF tests, analyzing ELF/MAP resources, or coordinating shared UART serial sessions.
 ---
 
-# Embedded HIL Debugger — Pure-Rust 8-in-1 Compact MCP Skill
+# Embedded HIL Debugger — Pure-Rust 9-in-1 Compact MCP Skill
 
 ## 1. 首选调用心法：Compact-First + 零副作用 Resources
 
 MCP 服务默认运行于纯 Rust **`hil-native --mode stdio-mcp`（Compact 模式，常驻内存 ~11.7 MB、日常 0 Python 子进程）**：
 - 日常 **SWD 探针/内存、SVD/CMSIS-Pack、HardFault 诊断、RTT/J-Scope 流、ELF/MAP 分析、串口桥接、BLE DTM 以及纯 Rust `.FLM` 烧录** 均直接由原生 Rust 执行；仅回退 PyOCD 或复杂编排时按需拉起 Python Worker，空闲 **60s 自动回收**。
-- 默认暴露 **8 个高内聚路由工具**（省 ~69% Schema Token，并附带 `annotations` 只读/破坏性提示）；如需传统 68 个扁平工具列表可传 `--mcp-profile=full`，且全部 68 个旧工具名在 `tools/call` 中始终 100% 向后兼容。
+- 默认暴露 **9 个高内聚路由工具**（省 ~69% Schema Token，并附带 `annotations` 只读/破坏性提示）；如需传统 68 个扁平工具列表可传 `--mcp-profile=full`，且全部 68 个旧工具名在 `tools/call` 中始终 100% 向后兼容。
 
 ### 1.1 开局零副作用资源（优先挂载 `resources/read`）
 | Resource URI | 内容 | 适用场景 |
@@ -28,7 +28,7 @@ MCP 服务默认运行于纯 Rust **`hil-native --mode stdio-mcp`（Compact 模�
 ### 1.2 内置工作流模板（`prompts/list`）
 `triage_hardfault` · `flash_and_verify` · `serial_command_test` · `inspect_peripheral_svd` · `live_watch_var_debug`
 
-### 1.3 8 合 1 Compact 工具路由总览
+### 1.3 9 合 1 Compact 工具路由总览
 | 工具 | 关键 `action` 与高频参数 | 推荐用途 |
 | --- | --- | --- |
 | **`hil_diagnose`** | 单轮体检：`probe_id` / `target_override` / `axf_path` / `port_name` / `allow_halt`（默认 `true`，时序敏感目标传 `false`） | 死机/HardFault 一键收集探针 + 串口尾部 + SCB `CFSR`/`HFSR`/`BFAR` + 异常栈回溯 |

@@ -2,11 +2,11 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-GPUI_Native-orange.svg)](src-tauri/Cargo.toml)
-[![MCP](https://img.shields.io/badge/MCP-8--in--1_Compact_Pure_Rust-10b981.svg)](mcp/README.md)
+[![MCP](https://img.shields.io/badge/MCP-9--in--1_Compact_Pure_Rust-10b981.svg)](mcp/README.md)
 
-一款基于 **Rust 原生 GPUI（GPU 加速零 WebView）**、纯 Rust **CMSIS-Pack `.FLM` 原生烧录** 与 **超低内存 8 合 1 Compact MCP** 构建的现代嵌入式调试上位机。提供 **15 个专业嵌入式调试工作区**、跨进程串口/SWD 协同桥接，以及面向 AI Coding Agent 的原生 MCP 工具链。
+一款基于 **Rust 原生 GPUI（GPU 加速零 WebView）**、纯 Rust **CMSIS-Pack `.FLM` 原生烧录**、**5 子页纯 Rust BLE 综合工作台** 与 **超低内存 9 合 1 Compact MCP** 构建的现代嵌入式调试上位机。提供 **15 个专业嵌入式调试工作区**、跨进程串口/SWD/BLE 协同桥接，以及面向 AI Coding Agent 的原生 MCP 工具链。
 
-> 当前版本：**v1.5.3**（纯 Rust GPUI 架构，支持 Windows / Linux 双端构建；Windows 端内置应用内自动更新检测）。  
+> 当前版本：**v1.6.0**（纯 Rust GPUI 架构，支持 Windows / Linux 双端构建；Windows 端内置应用内自动更新检测）。  
 > 📖 **完整 15 模块图文使用指南**：[**`docs/USER_GUIDE.md`**](docs/USER_GUIDE.md) · **MCP 接入文档**：[`mcp/README.md`](mcp/README.md) · **AI Skill 规范**：[`skills/embedded-hil-debugger/SKILL.md`](skills/embedded-hil-debugger/SKILL.md)  
 > *注：真实 MCU 外设烧录、热插拔与射频测试仍需结合具体目标板上板验收。*
 
@@ -56,10 +56,10 @@
 - **原生 `.pack` 解析与 `.FLM` 烧录**：`hil-runtime` 内置通用 ARM CMSIS-Pack 解析器与 `probe-rs` 原生烧录管线，直接从 `.pack` 提取芯片内存布局、`.FLM` 算法与 PDSC `<debug svd=...>` 精确绑定（已离线通过内置 INGChips 全系列 4 款芯片与 4 份 `.FLM` 汇编校验），同时保留 **PyOCD** 作为设置中的可选兼容回退。
 - **DWARF Live Watch & 内存检视**：基于 `gimli` 自动展开 ELF/AXF 结构体与数组，支持合并块读、在线改写与 ELF 热重载。
 - **HardFault 源码溯源**：真实读取 Cortex-M `CFSR`/`HFSR`/`BFAR`/`MMFAR` 与异常堆栈帧，自动结合 `addr2line` 定位崩溃 `file:line`。
-- **完整嵌入式工具集**：SVD 外设寄存器（严守 `WO` / `readAction` 防误清零）、固件资源分析、RTOS 任务追踪、LCD 帧缓冲镜面、多段固件合并与 BLE RF HCI / 2-Wire DTM。
+- **完整嵌入式与无线 BLE 工具集**：SVD 外设寄存器（严守 `WO` / `readAction` 防误清零）、固件资源分析、RTOS 任务追踪、LCD 帧缓冲镜面、多段固件合并，以及 **5 子页纯 Rust BLE 综合工作台**（惰性蓝牙 Central 扫描/GATT、2-Wire DTM/HCI H4 40 信道自动扫频与 PCAP 空口回放、广播包解析/C 数组构造、连接参数吞吐计算、INGChips/通用 FOTA 无线升级）。
 
-### 4. 纯 Rust 8 合 1 Compact MCP（极低内存常驻）
-默认通过 `bin/hil-native --mode stdio-mcp` 暴露 **8 个高内聚 AI 工具**（`hil_probe`、`hil_serial`、`hil_flash`、`hil_svd`、`hil_diagnose`、`hil_stream`、`hil_analyze`、`hil_test`），完全兼容 50+ 旧工具名：
+### 4. 纯 Rust 9 合 1 Compact MCP（极低内存常驻）
+默认通过 `bin/hil-native --mode stdio-mcp` 暴露 **9 个高内聚 AI 工具**（`hil_probe`、`hil_serial`、`hil_flash`、`hil_svd`、`hil_diagnose`、`hil_stream`、`hil_analyze`、`hil_test`、`hil_ble`），完全兼容 68 个旧工具名：
 
 | 指标 | 纯 Rust `hil-native`（当前默认） | 传统常驻 Python MCP Daemon |
 | :--- | :--- | :--- |
@@ -100,7 +100,7 @@ scripts\install_skill.bat
 
 4-crate 纯 Rust 工作区位于 `src-tauri/`：
 - `src-tauri/debug-core`（`hil-debug-core`）：通用协议、校验与调试算法库
-- `src-tauri/runtime`（`hil-runtime` / `hil-native`）：原生串口/TCP/UDP/RTT、CMSIS-Pack `.FLM` 烧录、纯 Rust 8 合 1 MCP 服务
+- `src-tauri/runtime`（`hil-runtime` / `hil-native`）：原生串口/TCP/UDP/RTT、CMSIS-Pack `.FLM` 烧录、纯 Rust 9 合 1 MCP 服务
 - `src-tauri/desktop-core`（`hil-desktop-core`）：桌面会话、多源波形、ELF Live Watch、Windows 更新器与可选 PyOCD 兼容回退
 - `src-tauri/gpui-app`（`ai-hil-debugger-gpui`）：GPUI 原生界面与 15 个调试工作区
 

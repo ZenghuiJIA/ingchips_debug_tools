@@ -1,8 +1,8 @@
-# Embedded HIL Debugger — 纯 Rust 8 合 1 Compact MCP 服务指南
+# Embedded HIL Debugger — 纯 Rust 9 合 1 Compact MCP 服务指南
 
 本服务为大语言模型（LLM）与各类 AI 编码助手（Antigravity、Claude Code、Cursor、Windsurf、Codex、OpenCode、CCSwitch、DeepSeek Harness）提供极速、超低内存的**嵌入式硬件在环（HIL）调试与测试能力**。
 
-默认采用纯 Rust 原生入口 **`bin/hil-native --mode stdio-mcp`**，常驻内存仅 **~11.7 MB RSS（日常 0 Python 子进程）**，提供 **8 合 1 Compact 工具集**（省 ~69% Token，100% 向后兼容全部 68 个旧工具名）、**6 个零副作用 MCP Resources** 与 **5 个实战 Prompt 模板**。
+默认采用纯 Rust 原生入口 **`bin/hil-native --mode stdio-mcp`**，常驻内存仅 **~11.7 MB RSS（日常 0 Python 子进程）**，提供 **9 合 1 Compact 工具集**（省 ~69% Token，100% 向后兼容全部 68 个旧工具名）、**6 个零副作用 MCP Resources** 与 **5 个实战 Prompt 模板**。
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 2. MCP 完整接口能力矩阵
 
-### 2.1 8 合 1 Compact 工具集（默认 `--mcp-profile=compact`，支持 `--mcp-profile=full`）
+### 2.1 9 合 1 Compact 工具集（默认 `--mcp-profile=compact`，支持 `--mcp-profile=full`）
 | Compact 工具 | 核心 `action` 与关键参数 | 典型使用时机 |
 | :--- | :--- | :--- |
 | **`hil_diagnose`** | 一键板级体检（`axf_path`、`port_name`、`allow_halt`） | 单片机死机、HardFault 溯源、开局摸底 |
