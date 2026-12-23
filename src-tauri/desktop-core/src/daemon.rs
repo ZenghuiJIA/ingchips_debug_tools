@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -116,11 +116,15 @@ pub struct DaemonClient {
     /// Serializes RPC request-response turns so concurrent callers don't interleave stdout lines.
     rpc_gate: Mutex<()>,
     /// Holds the live child process; only locked briefly to spawn/inspect/terminate.
-    proc: Mutex<Option<DaemonProcess>>,
+    proc: Arc<Mutex<Option<DaemonProcess>>>,
     req_id: AtomicU64,
-    child_pid: Mutex<Option<u32>>,
+    child_pid: Arc<Mutex<Option<u32>>>,
     stderr_ring: Arc<Mutex<VecDeque<String>>>,
     restart_generation: AtomicU64,
+    last_activity: Arc<Mutex<Instant>>,
+    in_flight: Arc<AtomicBool>,
+    stop_reaper: Arc<AtomicBool>,
+    idle_ttl: Duration,
 }
 
 impl Default for DaemonClient {
@@ -131,14 +135,87 @@ impl Default for DaemonClient {
 
 impl DaemonClient {
     pub fn new() -> Self {
+        let idle_secs = std::env::var("AI_HIL_PYTHON_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .clamp(5, 3600);
+        Self::with_idle_ttl(Duration::from_secs(idle_secs))
+    }
+
+    pub fn with_idle_ttl(idle_ttl: Duration) -> Self {
+        let proc: Arc<Mutex<Option<DaemonProcess>>> = Arc::new(Mutex::new(None));
+        let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let stop_reaper = Arc::new(AtomicBool::new(false));
+
+        if !cfg!(test) {
+            let proc_bg = Arc::clone(&proc);
+            let pid_bg = Arc::clone(&child_pid);
+            let last_bg = Arc::clone(&last_activity);
+            let flight_bg = Arc::clone(&in_flight);
+            let stop_bg = Arc::clone(&stop_reaper);
+            let tick = idle_ttl.min(Duration::from_secs(10)).max(Duration::from_millis(50));
+            let _ = std::thread::Builder::new()
+                .name("hil-daemon-idle-reaper".into())
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Acquire) {
+                        std::thread::sleep(tick);
+                        if stop_bg.load(Ordering::Acquire) || flight_bg.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let elapsed = last_bg.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                        if elapsed >= idle_ttl {
+                            let taken = {
+                                let mut g = proc_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if !flight_bg.load(Ordering::Acquire) {
+                                    g.take()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(mut dp) = taken {
+                                terminate_process_tree(&mut dp.child);
+                                *pid_bg.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            }
+                        }
+                    }
+                });
+        }
+
         Self {
             rpc_gate: Mutex::new(()),
-            proc: Mutex::new(None),
+            proc,
             req_id: AtomicU64::new(1),
-            child_pid: Mutex::new(None),
+            child_pid,
             stderr_ring: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_RING_LINES))),
             restart_generation: AtomicU64::new(0),
+            last_activity,
+            in_flight,
+            stop_reaper,
+            idle_ttl,
         }
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    pub fn reap_if_idle(&self) -> bool {
+        if self.in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        let elapsed = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed();
+        if elapsed >= self.idle_ttl && self.is_running() {
+            self.stop();
+            return true;
+        }
+        false
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -451,6 +528,22 @@ impl DaemonClient {
         timeout: Duration,
     ) -> Result<Value, String> {
         let _rpc_guard = self.rpc_gate.lock().unwrap_or_else(|e| e.into_inner());
+        struct FlightGuard<'a> {
+            in_flight: &'a AtomicBool,
+            last_activity: &'a Mutex<Instant>,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                self.in_flight.store(false, Ordering::Release);
+            }
+        }
+        self.in_flight.store(true, Ordering::Release);
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let _flight = FlightGuard {
+            in_flight: &self.in_flight,
+            last_activity: &self.last_activity,
+        };
         let (stdin_tx, id) = {
             let mut guard = self.proc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(dp) = guard.as_mut() {
@@ -588,6 +681,7 @@ impl DaemonClient {
 
 impl Drop for DaemonClient {
     fn drop(&mut self) {
+        self.stop_reaper.store(true, Ordering::Release);
         self.stop();
     }
 }
@@ -626,5 +720,10 @@ mod tests {
         });
         let err = DaemonClient::unwrap_rpc_response(err_mcp, Some(2)).unwrap_err();
         assert!(err.contains("No probe connected"));
+
+        let dc = DaemonClient::with_idle_ttl(Duration::from_secs(60));
+        assert!(!dc.is_running());
+        assert_eq!(dc.idle_ttl(), Duration::from_secs(60));
+        assert!(!dc.reap_if_idle());
     }
 }

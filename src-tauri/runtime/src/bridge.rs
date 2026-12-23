@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
+    atomic::{AtomicBool, Ordering},
     mpsc::{sync_channel, Receiver},
     Arc, Mutex,
 };
@@ -199,9 +200,139 @@ mod response_tests {
         assert!(validate_response(&json!({"jsonrpc":"2.0","id":1,"result":null}),1).is_err());
         assert!(validate_response(&json!({"jsonrpc":"2.0","id":1,"error":null}),1).is_err());
     }
+
+    #[test]
+    fn idle_reaping_bridge_stays_cold_until_needed() {
+        let b = IdleReapingBridge::new(Duration::from_secs(60));
+        assert!(!b.is_running());
+        assert_eq!(b.idle_ttl(), Duration::from_secs(60));
+        assert!(!b.reap_if_idle());
+    }
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
         terminate(&mut self.child);
+    }
+}
+
+/// Self-reaping wrapper around the fallback Python `Bridge`.
+/// Keeps Python completely unspawned during daily Rust-native MCP usage, and automatically
+/// terminates the worker after `idle_ttl` (default 60s, configurable via `AI_HIL_PYTHON_IDLE_SECS`)
+/// to reclaim 65–130 MB RAM after SWD flash calls finish.
+pub struct IdleReapingBridge {
+    inner: Arc<Mutex<Option<Bridge>>>,
+    last_activity: Arc<Mutex<Instant>>,
+    in_flight: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    idle_ttl: Duration,
+}
+
+impl IdleReapingBridge {
+    pub fn new(idle_ttl: Duration) -> Self {
+        let inner: Arc<Mutex<Option<Bridge>>> = Arc::new(Mutex::new(None));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let inner_bg = Arc::clone(&inner);
+        let last_bg = Arc::clone(&last_activity);
+        let flight_bg = Arc::clone(&in_flight);
+        let stop_bg = Arc::clone(&stop_flag);
+        let check_interval = idle_ttl.min(Duration::from_secs(5)).max(Duration::from_millis(50));
+        let _ = std::thread::Builder::new()
+            .name("hil-py-idle-reaper".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(check_interval);
+                    if stop_bg.load(Ordering::Acquire) || flight_bg.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let elapsed = last_bg.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                    if elapsed >= idle_ttl {
+                        if let Ok(mut guard) = inner_bg.try_lock() {
+                            if guard.is_some() && !flight_bg.load(Ordering::Acquire) {
+                                *guard = None;
+                            }
+                        }
+                    }
+                }
+            });
+
+        Self {
+            inner,
+            last_activity,
+            in_flight,
+            stop_flag,
+            idle_ttl,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let secs = std::env::var("AI_HIL_PYTHON_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .clamp(5, 3600);
+        Self::new(Duration::from_secs(secs))
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    pub fn reap_if_idle(&self) -> bool {
+        if self.in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        let elapsed = self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed();
+        if elapsed >= self.idle_ttl {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                *guard = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn call(&self, method: &str, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.in_flight.store(true, Ordering::Release);
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        let res = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(Bridge::start()?);
+            }
+            let r = guard.as_mut().unwrap().call(method, args, timeout);
+            if let Err(ref err) = r {
+                if err.contains("timeout/disconnect")
+                    || err.contains("write failed")
+                    || err.contains("exited")
+                    || err.contains("ID mismatch")
+                    || err.contains("limit exceeded")
+                {
+                    *guard = None;
+                }
+            }
+            r
+        };
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.in_flight.store(false, Ordering::Release);
+        res
+    }
+}
+
+impl Drop for IdleReapingBridge {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

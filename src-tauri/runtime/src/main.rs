@@ -1,5 +1,5 @@
 use hil_runtime::{
-    bridge::Bridge,
+    bridge::IdleReapingBridge,
     config,
     runner::{remove_active_marker, report_root, Jobs, Worker},
 };
@@ -174,26 +174,15 @@ fn dispatch_compact_serial(args: &Value) -> Result<Value, String> {
 }
 
 fn call_worker_bridge(
-    bridge: &mut Option<Bridge>,
+    bridge: &IdleReapingBridge,
     method: &str,
     args: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    if bridge.is_none() {
-        *bridge = Some(Bridge::start()?);
-    }
-    let res = bridge.as_mut().unwrap().call(method, args, timeout);
-    if let Err(ref err) = res {
-        if err.contains("timeout/disconnect")
-            || err.contains("write failed")
-            || err.contains("exited")
-            || err.contains("ID mismatch")
-            || err.contains("limit exceeded")
-        {
-            *bridge = None;
-        }
-    }
-    res
+    // Release any held native probe-rs USB handle before handing SWD off to Python PyOCD worker
+    hil_runtime::native_stream::stop_all_streams();
+    hil_runtime::native_probe::global().release();
+    bridge.call(method, args, timeout)
 }
 
 fn prune_spill_dir(spill_dir: &std::path::Path) {
@@ -528,12 +517,60 @@ fn dispatch_ing_uart_flash(args: &Value) -> Result<Value, String> {
 
 fn dispatch(
     jobs: &Jobs,
-    bridge: &mut Option<Bridge>,
+    bridge: &IdleReapingBridge,
     method: &str,
     args: &Value,
 ) -> Result<Value, String> {
     match method {
         "hil_serial" => dispatch_compact_serial(args),
+        "hil_probe" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let needs_arb = !matches!(action.as_str(), "list");
+            let arb = if needs_arb {
+                acquire_swd_bridge_arbitration("hil_probe", args)?
+            } else {
+                SwdBridgeArb::NotPaused
+            };
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
+            }
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            hil_runtime::native_probe::dispatch_compact_probe(args)
+        }
+        "hil_svd" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let needs_arb = matches!(action.as_str(), "read" | "read_all" | "write" | "write_field");
+            let arb = if needs_arb {
+                acquire_swd_bridge_arbitration("hil_svd", args)?
+            } else {
+                SwdBridgeArb::NotPaused
+            };
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
+            }
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            hil_runtime::native_svd::dispatch_compact_svd(args)
+        }
+        "hil_stream" => {
+            let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            let needs_arb = matches!(action.as_str(), "start_rtt" | "start_jscope");
+            let arb = if needs_arb {
+                acquire_swd_bridge_arbitration("hil_stream", args)?
+            } else {
+                SwdBridgeArb::NotPaused
+            };
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
+            }
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            hil_runtime::native_stream::dispatch_compact_stream(args)
+        }
         "hil_test" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
             match action.as_str() {
@@ -571,26 +608,70 @@ fn dispatch(
         }
         "hil_analyze" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-            let mut norm = args.as_object().cloned().unwrap_or_default();
-            if action == "rtos" && !norm.contains_key("elf_path") {
-                if let Some(p) = norm.get("file_path").or_else(|| norm.get("axf_path")).cloned() {
-                    norm.insert("elf_path".into(), p);
+            if action == "pc_trace" {
+                let arb = acquire_swd_bridge_arbitration("hil_analyze:pc_trace", args)?;
+                if let SwdBridgeArb::Busy(busy) = arb {
+                    return Ok(busy);
                 }
+                let _guard = SwdBridgeLeaseGuard {
+                    paused: matches!(arb, SwdBridgeArb::Paused),
+                };
+                return hil_runtime::native_analyze::dispatch_compact_analyze(args);
             }
-            if matches!(action.as_str(), "symbols" | "functions") && !norm.contains_key("file_path") {
-                if let Some(p) = norm.get("elf_path").or_else(|| norm.get("axf_path")).cloned() {
-                    norm.insert("file_path".into(), p);
-                }
-            }
-            let norm_val = Value::Object(norm);
-            match action.as_str() {
-                "capabilities" => dispatch(jobs, bridge, "get_debug_capabilities", &norm_val),
-                "symbols" => hil_runtime::symbols::dispatch("parse_axf_symbols", &norm_val),
-                "functions" => hil_runtime::symbols::dispatch("parse_firmware_functions", &norm_val),
-                "rtos" => hil_runtime::symbols::dispatch("detect_rtos_kernel", &norm_val),
-                _ => call_worker_bridge(bridge, "hil_analyze", norm_val, Duration::from_secs(60)),
-            }
+            hil_runtime::native_analyze::dispatch_compact_analyze(args)
         }
+        "list_probes" | "read_memory" | "write_memory" | "write_memory_byte"
+        | "write_memory_16" | "write_memory_64" | "read_core_registers" | "reset_target"
+        | "dump_memory_to_file" | "load_file_to_memory" | "capture_lcd_framebuffer" => {
+            let arb = if method != "list_probes" {
+                acquire_swd_bridge_arbitration(method, args)?
+            } else {
+                SwdBridgeArb::NotPaused
+            };
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
+            }
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            hil_runtime::native_probe::dispatch_legacy_probe(method, args)
+        }
+        "svd_get_devices" | "svd_get_peripherals" | "svd_get_registers" | "svd_read_register"
+        | "svd_read_all_registers" | "svd_write_register" | "svd_write_field"
+        | "svd_import_pack" => {
+            let needs_arb = matches!(
+                method,
+                "svd_read_register" | "svd_read_all_registers" | "svd_write_register" | "svd_write_field"
+            );
+            let arb = if needs_arb {
+                acquire_swd_bridge_arbitration(method, args)?
+            } else {
+                SwdBridgeArb::NotPaused
+            };
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
+            }
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            hil_runtime::native_svd::dispatch_legacy_svd(method, args)
+        }
+        "start_rtt" | "stop_rtt" | "read_rtt" | "send_rtt" | "start_jscope_sampling"
+        | "stop_jscope_sampling" => hil_runtime::native_stream::dispatch_legacy_stream(method, args),
+        "analyze_firmware_resources" => hil_runtime::native_analyze::analyze_firmware_resources(args),
+        "sample_pc_trace" => {
+            let arb = acquire_swd_bridge_arbitration("sample_pc_trace", args)?;
+            if let SwdBridgeArb::Busy(busy) = arb {
+                return Ok(busy);
+            }
+            let _guard = SwdBridgeLeaseGuard {
+                paused: matches!(arb, SwdBridgeArb::Paused),
+            };
+            hil_runtime::native_analyze::sample_pc_trace(args)
+        }
+        "analyze_instrumentation" => hil_runtime::native_analyze::analyze_instrumentation(args),
+        "analyze_crash_bundle" => hil_runtime::native_analyze::analyze_crash_bundle(args),
+        "analyze_power_capture" => hil_runtime::native_analyze::analyze_power_capture(args),
         "ing_uart_flash" => dispatch_ing_uart_flash(args),
         "get_ui_state" => match hil_runtime::ui_bridge::call("get_ui_state", args)? {
             Some(value) => Ok(value),
@@ -651,15 +732,6 @@ fn dispatch(
         "get_debug_capabilities" => Ok(
             json!({"schema_version":1,"hili":{"major":1,"max_payload":1024,"dictionary":1,"modes":["binary","text"]},"offline_analysis":["analyze_instrumentation","analyze_crash_bundle","analyze_power_capture"],"production_instruments":{"power_supply":[],"power_measurement":[]},"instrumentation_control":false,"uart_passive_observation":true,"hardware_verified":false,"limitations":["No power drivers installed","Target ports require board validation"]}),
         ),
-        "capture_lcd_framebuffer" => {
-            let raw = call_worker_bridge(
-                bridge,
-                "read_framebuffer_raw",
-                args.clone(),
-                Duration::from_secs(30),
-            )?;
-            hil_runtime::pixels::render(&raw)
-        }
         "validate_hiltest" => Ok(json!({"valid":true,"plan":config::load_plan(args)?})),
         "run_hiltest" => jobs.start(args),
         "get_hiltest_status" => jobs.status(args["run_id"].as_str().ok_or("run_id required")?),
@@ -670,7 +742,7 @@ fn dispatch(
         ),
         "get_hiltest_report" => jobs.report(args["run_id"].as_str().ok_or("run_id required")?),
         "stop_hiltest" => jobs.stop(args["run_id"].as_str().ok_or("run_id required")?),
-        "hil_diagnose" => {
+        "hil_diagnose" | "diagnose_hardfault" => {
             let arb = acquire_swd_bridge_arbitration("hil_diagnose", args)?;
             if let SwdBridgeArb::Busy(busy) = arb {
                 return Ok(busy);
@@ -678,31 +750,7 @@ fn dispatch(
             let _guard = SwdBridgeLeaseGuard {
                 paused: matches!(arb, SwdBridgeArb::Paused),
             };
-            // In standalone mode, inject native Rust serial tail so Python worker doesn't miss ports opened in serial_api::PORTS.
-            let mut forward = args.clone();
-            let native_serial_tail = if let Some(port) = args["port_name"].as_str() {
-                if matches!(hil_runtime::ui_bridge::call("get_ui_state", &json!({})), Ok(None)) {
-                    hil_runtime::serial_api::dispatch(
-                        "read_serial_data",
-                        &json!({"port_name": port, "clear_buffer": false, "timeout": 0.05}),
-                    )
-                    .ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if native_serial_tail.is_some() {
-                if let Some(obj) = forward.as_object_mut() {
-                    obj.remove("port_name");
-                }
-            }
-            let mut res = call_worker_bridge(bridge, "hil_diagnose", forward, worker_timeout_for("hil_diagnose", args))?;
-            if let (Some(tail), Some(obj)) = (native_serial_tail, res.as_object_mut()) {
-                obj.insert("serial_tail".into(), tail);
-            }
-            Ok(res)
+            hil_runtime::native_diagnose::dispatch_diagnose(args)
         }
         _ => {
             let paused = match acquire_swd_bridge_arbitration(method, args)? {
@@ -908,7 +956,7 @@ fn run() -> Result<(), String> {
         }
     }
     let jobs = Jobs::new(report_root());
-    let mut bridge = None;
+    let bridge = IdleReapingBridge::from_env();
     let stdin = std::io::stdin();
     let mut stdin_lock = stdin.lock();
     let mut stdout = std::io::stdout();
@@ -1006,27 +1054,31 @@ fn run() -> Result<(), String> {
                 let uri = params["uri"].as_str().unwrap_or("");
                 match uri {
                     "hil://status" => {
-                        let ui = dispatch(&jobs, &mut bridge, "get_ui_state", &json!({})).unwrap_or_else(|_| json!({}));
-                        let ports = dispatch(&jobs, &mut bridge, "list_serial_ports", &json!({})).unwrap_or_else(|_| json!([]));
+                        let ui = dispatch(&jobs, &bridge, "get_ui_state", &json!({})).unwrap_or_else(|_| json!({}));
+                        let ports = dispatch(&jobs, &bridge, "list_serial_ports", &json!({})).unwrap_or_else(|_| json!([]));
+                        let streams = dispatch(&jobs, &bridge, "hil_stream", &json!({"action": "status"})).unwrap_or_else(|_| json!({}));
                         let payload = json!({
                             "server": "embedded-hil-debugger",
                             "version": env!("CARGO_PKG_VERSION"),
                             "runtime": "hil-native",
+                            "python_worker_running": bridge.is_running(),
+                            "python_idle_reap_secs": bridge.idle_ttl().as_secs(),
                             "ui_state": ui,
-                            "serial_ports": ports
+                            "serial_ports": ports,
+                            "streams": streams
                         });
                         Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": payload.to_string()}]}))
                     }
                     "hil://capabilities" => {
-                        let val = dispatch(&jobs, &mut bridge, "get_debug_capabilities", &json!({}))?;
+                        let val = dispatch(&jobs, &bridge, "get_debug_capabilities", &json!({}))?;
                         Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": val.to_string()}]}))
                     }
                     "hil://ui/state" => {
-                        let val = dispatch(&jobs, &mut bridge, "get_ui_state", &json!({}))?;
+                        let val = dispatch(&jobs, &bridge, "get_ui_state", &json!({}))?;
                         Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": val.to_string()}]}))
                     }
                     "hil://serial/ports" => {
-                        let val = dispatch(&jobs, &mut bridge, "list_serial_ports", &json!({}))?;
+                        let val = dispatch(&jobs, &bridge, "list_serial_ports", &json!({}))?;
                         let payload = if val.get("ports").map(|p| p.is_array()).unwrap_or(false) {
                             val
                         } else {
@@ -1133,7 +1185,7 @@ fn run() -> Result<(), String> {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).map(|v| v as usize);
-                Ok(match dispatch(&jobs, &mut bridge, name, &args) {
+                Ok(match dispatch(&jobs, &bridge, name, &args) {
                     Ok(value) => {
                         let is_error = matches!(
                             value.get("status").and_then(|v| v.as_str()),
@@ -1163,7 +1215,7 @@ fn run() -> Result<(), String> {
                     }
                 })
             }
-            _ => dispatch(&jobs, &mut bridge, method, &params),
+            _ => dispatch(&jobs, &bridge, method, &params),
         })();
         let response = match result {
             Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -1184,6 +1236,8 @@ fn run() -> Result<(), String> {
             break;
         }
     }
+    hil_runtime::native_stream::stop_all_streams();
+    hil_runtime::native_probe::global().release();
     hil_runtime::serial_api::close_all();
     Ok(())
 }

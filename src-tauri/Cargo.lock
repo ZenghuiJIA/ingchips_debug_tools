@@ -3034,6 +3034,7 @@ dependencies = [
  "fs2",
  "hil-debug-core",
  "object 0.36.7",
+ "probe-rs",
  "regex",
  "roxmltree 0.20.0",
  "serde",
