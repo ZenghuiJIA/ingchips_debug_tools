@@ -21,12 +21,15 @@ use std::time::{Duration, Instant, SystemTime};
 const MAX_VIEW_LOGS: usize = 500;
 const ERASE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) const TARGET_MCUS: [(&str, u32); 5] = [
+pub(crate) const TARGET_MCUS: [(&str, u32); 8] = [
     ("ing9188xx", 0x0200_0000),
     ("ing9168xx", 0x0200_0000),
-    ("cortex_m", 0x0800_0000),
+    ("ing20xx", 0x0200_0000),
+    ("ing926xx", 0x0200_0000),
     ("stm32f4xx", 0x0800_0000),
+    ("stm32g4xx", 0x0800_0000),
     ("nrf52840", 0x0000_0000),
+    ("cortex_m", 0x0800_0000),
 ];
 const SWD_CLOCK_KHZ: [u32; 4] = [100, 1000, 4000, 10000];
 

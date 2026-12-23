@@ -1110,12 +1110,16 @@ impl Render for AiCopilotView {
                                             .ok()
                                             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                                             .unwrap_or_default();
-                                        let candidate = exe_dir.join(bin_name);
-                                        let cmd_path = if candidate.exists() {
-                                            candidate.display().to_string()
-                                        } else {
-                                            bin_name.to_string()
-                                        };
+                                        let candidates = [
+                                            exe_dir.join("bin").join(bin_name),
+                                            exe_dir.join(bin_name),
+                                            exe_dir.parent().map(|p| p.join("bin").join(bin_name)).unwrap_or_default(),
+                                        ];
+                                        let cmd_path = candidates
+                                            .into_iter()
+                                            .find(|p| p.is_file())
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| bin_name.to_string());
                                         let cfg_json = json!({
                                             "mcpServers": {
                                                 "embedded-hil-debugger": {

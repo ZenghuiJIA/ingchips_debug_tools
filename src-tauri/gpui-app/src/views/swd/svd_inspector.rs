@@ -815,6 +815,45 @@ impl SvdRegisterInspectorView {
         Ok((dev_list, chosen_dev, periphs))
     }
 
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |inp, cx| inp.focus(window, cx));
+    }
+
+    fn find_bundled_pack_file() -> Option<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(p) = exe.parent() {
+                dirs.push(p.join("packs"));
+                if let Some(gp) = p.parent() {
+                    dirs.push(gp.join("packs"));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            dirs.push(cwd.join("packs"));
+            if let Some(p) = cwd.parent() {
+                dirs.push(p.join("packs"));
+            }
+        }
+        dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs"));
+        for d in dirs {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("pack"))
+                            .unwrap_or(false)
+                    {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn load_svd_path(&mut self, p: PathBuf, cx: &mut Context<Self>) {
         let fname = p
             .file_name()
@@ -1326,6 +1365,24 @@ impl Render for SvdRegisterInspectorView {
                                 )
                             })
                             .child(Tag::info().small().child(cur_header_tag))
+                            .when(self.loaded_svd_file.is_none(), |row| {
+                                row.child(
+                                    Button::new("svd-load-bundled-pack")
+                                        .small()
+                                        .ghost()
+                                        .label("一键加载内置 Pack")
+                                        .disabled(self.is_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(p) = Self::find_bundled_pack_file() {
+                                                this.load_svd_path(p, cx);
+                                            } else {
+                                                this.backend.notify_warn(
+                                                    "未在 packs/ 目录找到内置 .pack 文件，请手动导入",
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("svd-import")
                                     .small()

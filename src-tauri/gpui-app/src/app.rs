@@ -61,6 +61,7 @@ const BOARD_MCU_PRESETS: &[&str] = &[
     "ing9188xx",
     "ing9168xx",
     "ing20xx",
+    "ing926xx",
     "stm32f4xx",
     "stm32g4xx",
     "nrf52840",
@@ -1371,6 +1372,8 @@ impl MainApp {
         {
             self.terminal
                 .update(cx, |v, cx| v.focus_active_search(window, cx));
+        } else if ctrl && ks.key.eq_ignore_ascii_case("f") && self.current_tab == AppTab::Svd {
+            self.svd.update(cx, |v, cx| v.focus_search(window, cx));
         } else if ctrl && ks.key.len() == 1 && ks.key != "0" {
             if let Some(digit) = ks.key.chars().next().and_then(|c| c.to_digit(10)) {
                 if (1..=9).contains(&digit) {
