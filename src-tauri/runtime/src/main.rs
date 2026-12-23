@@ -594,6 +594,60 @@ fn dispatch(
                 "inspect" => hil_runtime::image::dispatch("inspect_firmware_file", args),
                 "merge_bin" => hil_runtime::image::dispatch("merge_bin_files", args),
                 "merge_hex" => hil_runtime::image::dispatch("merge_hex_files", args),
+                "flash" | "flash_and_verify" | "erase" | "verify" => {
+                    let arb = acquire_swd_bridge_arbitration("hil_flash", args)?;
+                    if let SwdBridgeArb::Busy(busy) = arb {
+                        return Ok(busy);
+                    }
+                    let _guard = SwdBridgeLeaseGuard {
+                        paused: matches!(arb, SwdBridgeArb::Paused),
+                    };
+                    let pref_backend = args["backend"]
+                        .as_str()
+                        .unwrap_or("auto")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let target_name = args["target_override"]
+                        .as_str()
+                        .or(args["target"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let pack_path = args["pack_path"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let can_use_native = pref_backend != "pyocd"
+                        && !target_name.is_empty()
+                        && hil_runtime::native_flash::supports_target(target_name, pack_path)
+                            .is_some();
+                    if can_use_native || pref_backend == "probe-rs" || pref_backend == "native" {
+                        hil_runtime::native_stream::stop_all_streams();
+                        let req = hil_runtime::native_flash::NativeFlashRequest {
+                            file_path: args["file_path"].as_str().map(str::to_string),
+                            target_name: target_name.to_string(),
+                            pack_path: pack_path.map(str::to_string),
+                            probe_id: args["probe_id"].as_str().map(str::to_string),
+                            swd_khz: hil_runtime::native_probe::swd_khz_from_args(args),
+                            base_address: args
+                                .get("base_address")
+                                .or_else(|| args.get("offset"))
+                                .and_then(|v| hil_runtime::native_probe::parse_u64_arg(v).ok()),
+                            verify: action == "flash_and_verify"
+                                || args["verify"].as_bool().unwrap_or(false),
+                            after_flash: args["after_flash"]
+                                .as_str()
+                                .unwrap_or("reset")
+                                .to_string(),
+                        };
+                        match action.as_str() {
+                            "erase" => hil_runtime::native_flash::erase_flash_native(&req),
+                            "verify" => hil_runtime::native_flash::verify_flash_native(&req),
+                            _ => hil_runtime::native_flash::flash_firmware_native(&req),
+                        }
+                    } else {
+                        call_worker_bridge(bridge, "hil_flash", args.clone(), Duration::from_secs(300))
+                    }
+                }
                 _ => {
                     let arb = acquire_swd_bridge_arbitration("hil_flash", args)?;
                     if let SwdBridgeArb::Busy(busy) = arb {

@@ -3059,7 +3059,7 @@ impl MainApp {
                         div()
                             .text_size(rem_px(10.5))
                             .text_color(sem.warning)
-                            .child("跨进程探针租约仲裁已启用 · probe-rs 模式下烧录自动无缝交接 PyOCD"),
+                            .child("跨进程探针租约仲裁已启用 · 双轨并行：probe-rs 模式优先纯 Rust .FLM 烧录，未适配芯片自动回退 PyOCD"),
                     ),
             )
             .child(

@@ -1,9 +1,11 @@
 pub mod bridge;
+pub mod cmsis_pack;
 pub mod config;
 pub mod image;
 pub mod ing;
 pub mod native_analyze;
 pub mod native_diagnose;
+pub mod native_flash;
 pub mod native_probe;
 pub mod native_stream;
 pub mod native_svd;

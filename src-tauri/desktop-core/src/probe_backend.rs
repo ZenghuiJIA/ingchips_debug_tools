@@ -204,7 +204,7 @@ impl DebugBackendMode {
     pub fn description(self) -> &'static str {
         match self {
             Self::PyOcd => "全功能 PyOCD 后端，已启用常驻探针 Session 池与 32-bit 块读取，兼容全部 CMSIS-Pack / Flash 烧录算法",
-            Self::ProbeRsHybrid => "原生 Rust probe-rs 直连 SWD MEM-AP 实现超低延迟连续读内存与免驱动 RTT；Flash 烧录自动让渡并回退 PyOCD",
+            Self::ProbeRsHybrid => "双轨并行：原生 Rust probe-rs 直连 SWD MEM-AP、免驱动 RTT 与 CMSIS-Pack .FLM 原生烧录；未匹配芯片自动回退 PyOCD",
         }
     }
 }
@@ -1135,21 +1135,53 @@ impl DebugProbeManager {
         opts: &SwdFlashOptions,
     ) -> Result<Value, String> {
         let _guard = ExclusiveSwdGuard::acquire(self, "SWD 固件烧录中");
-        let mut args = json!({ "file_path": path });
-        if let Some(pid) = self.effective_probe_id(opts.probe_id.as_deref()) {
-            args["probe_id"] = json!(pid);
-        }
-        if let Some(t) = opts
+        let eff_probe = self.effective_probe_id(opts.probe_id.as_deref());
+        let target_str = opts
             .target_override
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pack_str = opts
+            .pack_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // In ProbeRsHybrid mode, prefer pure-Rust probe-rs + CMSIS-Pack .FLM flashing when supported;
+        // fall back seamlessly to PyOCD daemon if target has no registered FLM or user selects PyOcd mode.
+        if self.mode() == DebugBackendMode::ProbeRsHybrid {
+            if let Some(t) = target_str {
+                if hil_runtime::native_flash::supports_target(t, pack_str).is_some() {
+                    self.drop_native_handle_only();
+                    let req = hil_runtime::native_flash::NativeFlashRequest {
+                        file_path: Some(path.to_string()),
+                        target_name: t.to_string(),
+                        pack_path: pack_str.map(str::to_string),
+                        probe_id: eff_probe,
+                        swd_khz: opts.swd_khz.unwrap_or(4000).clamp(100, 12_000),
+                        base_address: opts.base_address.map(|a| a as u64),
+                        verify: true,
+                        after_flash: opts
+                            .after_flash
+                            .clone()
+                            .unwrap_or_else(|| "reset".into()),
+                    };
+                    return hil_runtime::native_flash::flash_firmware_native(&req);
+                }
+            }
+        }
+
+        let mut args = json!({ "file_path": path });
+        if let Some(pid) = eff_probe {
+            args["probe_id"] = json!(pid);
+        }
+        if let Some(t) = target_str {
             args["target_override"] = json!(t);
         }
         if let Some(khz) = opts.swd_khz.filter(|&k| k > 0) {
             args["frequency"] = json!((khz as u64) * 1000);
         }
-        if let Some(pack) = opts.pack_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(pack) = pack_str {
             args["pack_path"] = json!(pack);
         }
         if let Some(after) = opts.after_flash.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1163,21 +1195,48 @@ impl DebugProbeManager {
 
     pub fn erase_flash(&self, opts: &SwdFlashOptions) -> Result<Value, String> {
         let _guard = ExclusiveSwdGuard::acquire(self, "SWD 全片擦除中");
-        let mut args = json!({});
-        if let Some(pid) = self.effective_probe_id(opts.probe_id.as_deref()) {
-            args["probe_id"] = json!(pid);
-        }
-        if let Some(t) = opts
+        let eff_probe = self.effective_probe_id(opts.probe_id.as_deref());
+        let target_str = opts
             .target_override
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let pack_str = opts
+            .pack_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if self.mode() == DebugBackendMode::ProbeRsHybrid {
+            if let Some(t) = target_str {
+                if hil_runtime::native_flash::supports_target(t, pack_str).is_some() {
+                    self.drop_native_handle_only();
+                    let req = hil_runtime::native_flash::NativeFlashRequest {
+                        file_path: None,
+                        target_name: t.to_string(),
+                        pack_path: pack_str.map(str::to_string),
+                        probe_id: eff_probe,
+                        swd_khz: opts.swd_khz.unwrap_or(4000).clamp(100, 12_000),
+                        base_address: None,
+                        verify: false,
+                        after_flash: "none".into(),
+                    };
+                    return hil_runtime::native_flash::erase_flash_native(&req);
+                }
+            }
+        }
+
+        let mut args = json!({});
+        if let Some(pid) = eff_probe {
+            args["probe_id"] = json!(pid);
+        }
+        if let Some(t) = target_str {
             args["target_override"] = json!(t);
         }
         if let Some(khz) = opts.swd_khz.filter(|&k| k > 0) {
             args["frequency"] = json!((khz as u64) * 1000);
         }
-        if let Some(pack) = opts.pack_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(pack) = pack_str {
             args["pack_path"] = json!(pack);
         }
         self.daemon.call_tool("erase_flash", args)

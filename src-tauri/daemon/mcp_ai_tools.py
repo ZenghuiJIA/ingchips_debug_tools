@@ -163,6 +163,14 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
                 "format": {"type": "string", "enum": ["text", "hex"]},
                 "clear_buffer": {"type": "boolean"},
                 "include_tx": {"type": "boolean"},
+                "tail": {
+                    "type": "boolean",
+                    "description": "Read latest tail events instead of oldest (default true on first read for a client_id)",
+                },
+                "from_start": {
+                    "type": "boolean",
+                    "description": "Force reading from oldest buffered event on first read",
+                },
                 "after": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "dtr": {"type": "boolean"},

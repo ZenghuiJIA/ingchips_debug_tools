@@ -19,6 +19,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 fs2 = "0.4"
 addr2line = "0.24"
 probe-rs = { version = "0.27", default-features = false }
+probe-rs-target = "0.27"
 
 [[bin]]
 name = "hil-native"

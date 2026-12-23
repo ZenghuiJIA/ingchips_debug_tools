@@ -1,5 +1,6 @@
 //! Pure-Rust CMSIS-SVD & Pack Inspector (`hil_svd` + legacy `svd_*` tools) with ZERO Python startup!
 
+use crate::cmsis_pack;
 use crate::native_probe::{self, parse_u32_arg, probe_id_from_args, swd_khz_from_args};
 use crate::svd;
 use serde_json::{json, Value};
@@ -156,6 +157,28 @@ fn load_svd_xml(args: &Value) -> Result<(String, String), String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // First consult exact PDSC `<debug svd=.../>` bindings from registered CMSIS-Packs!
+    if let Some(w) = wanted {
+        if let Some((pack_path, member)) = cmsis_pack::lookup_svd_binding(w) {
+            let cache_key = format!("{}::{}", pack_path.display(), member);
+            let mut cat = catalog().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cat.xml_cache.get(&cache_key) {
+                return Ok((w.to_string(), cached.clone()));
+            }
+            if let Ok(file) = std::fs::File::open(&pack_path) {
+                if let Ok(mut archive) = zip::ZipArchive::new(file) {
+                    if let Ok(mut zf) = archive.by_name(&member) {
+                        let mut buf = String::new();
+                        if zf.read_to_string(&mut buf).is_ok() {
+                            cat.xml_cache.insert(cache_key, buf.clone());
+                            return Ok((w.to_string(), buf));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut cat = catalog().lock().unwrap_or_else(|e| e.into_inner());
     ensure_default_packs_scanned(&mut cat);
 
@@ -241,12 +264,24 @@ pub fn dispatch_compact_svd(args: &Value) -> Result<Value, String> {
                 .or(args["custom_svd_path"].as_str())
                 .or(args["file_path"].as_str())
                 .ok_or("`pack_path` required for import_pack")?;
+            let p = Path::new(path);
+            let flm_chips = if p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pack"))
+                .unwrap_or(false)
+            {
+                cmsis_pack::register_pack_file(p).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut cat = catalog().lock().unwrap_or_else(|e| e.into_inner());
             ensure_default_packs_scanned(&mut cat);
-            let added = index_pack_or_svd(&mut cat, Path::new(path))?;
+            let added = index_pack_or_svd(&mut cat, p)?;
             Ok(json!({
                 "status": "imported",
                 "devices": added,
+                "probe_rs_targets_registered": flm_chips,
                 "count": added.len(),
                 "backend": "rust-native"
             }))
