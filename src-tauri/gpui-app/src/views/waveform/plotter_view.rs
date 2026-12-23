@@ -2344,7 +2344,9 @@ impl Render for WaveformPlotterView {
                 )
             })
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .w_full()
                     .p_3()

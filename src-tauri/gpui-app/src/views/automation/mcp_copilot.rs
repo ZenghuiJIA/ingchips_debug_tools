@@ -134,6 +134,7 @@ pub fn is_mutating_mcp_call(tool: &str, args: &Value) -> bool {
                 action,
                 "open"
                     | "reconfigure"
+                    | "lines"
                     | "set_lines"
                     | "reset"
                     | "send"
@@ -184,14 +185,20 @@ fn openai_compact_tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "hil_serial",
-                "description": "Inspect or interact with active UART serial ports.",
+                "description": "Inspect or interact with active UART serial ports directly via in-process shared bridge (works even when Desktop UI has the port open).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "read", "send", "send_and_expect", "open", "close"] },
-                        "port": { "type": "string" },
+                        "action": { "type": "string", "enum": ["list", "ui_state", "read", "snapshot", "send", "send_and_expect", "open", "close", "reconfigure", "reset", "lines"] },
+                        "port_name": { "type": "string", "description": "Serial port name e.g. COM3 (optional if only one port is open)" },
+                        "baudrate": { "type": "integer" },
                         "data": { "type": "string" },
-                        "expect": { "type": "string" }
+                        "append_crlf": { "type": "boolean" },
+                        "expect": { "type": "string" },
+                        "is_regex": { "type": "boolean" },
+                        "timeout_ms": { "type": "integer" },
+                        "include_tx": { "type": "boolean" },
+                        "tail": { "type": "boolean" }
                     },
                     "required": ["action"]
                 }
@@ -340,6 +347,41 @@ fn call_openai_chat_via_curl(
     Ok(resp)
 }
 
+pub(crate) fn dispatch_copilot_tool(
+    backend: &DesktopBackend,
+    label: String,
+    tool_name: &str,
+    parsed: Value,
+) -> Result<Value, String> {
+    if tool_name == "hil_serial" {
+        return backend.bridge.dispatch_compact_serial_local(&parsed);
+    }
+    if matches!(
+        tool_name,
+        "list_serial_ports"
+            | "open_serial_port"
+            | "close_serial_port"
+            | "send_serial_data"
+            | "read_serial_data"
+            | "get_serial_snapshot"
+            | "set_serial_lines"
+            | "reconfigure_serial"
+            | "reset_serial"
+            | "get_ui_state"
+    ) {
+        let resp = backend.bridge.handle_in_process_action(tool_name, &parsed);
+        if resp.get("status").and_then(|v| v.as_str()) == Some("error") {
+            return Err(resp
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Serial bridge action failed")
+                .to_string());
+        }
+        return Ok(resp);
+    }
+    Arc::clone(&backend.debug_probe).call_daemon_swd_tool(label, tool_name, parsed)
+}
+
 fn run_llm_diagnostic_session(
     backend: DesktopBackend,
     base_url: String,
@@ -461,13 +503,14 @@ fn run_llm_diagnostic_session(
                 });
             }
 
-            // Safe read-only diagnostic call: auto-execute under RAII SWD guard
+            // Safe read-only diagnostic call: auto-execute (in-process for serial, RAII SWD guard for probe)
             steps.push(CopilotMessage {
                 role: "TOOL",
                 title: format!("AI 只读诊断 → {}", fn_name),
                 body: parsed_args.to_string(),
             });
-            let tool_out = match Arc::clone(&backend.debug_probe).call_daemon_swd_tool(
+            let tool_out = match dispatch_copilot_tool(
+                &backend,
                 format!("AI Copilot: {}", fn_name),
                 &fn_name,
                 parsed_args,
@@ -664,7 +707,8 @@ impl AiCopilotView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    Arc::clone(&backend.debug_probe).call_daemon_swd_tool(
+                    dispatch_copilot_tool(
+                        &backend,
                         format!("MCP Console: {}", tool_name),
                         &tool_name,
                         parsed,
@@ -1074,7 +1118,9 @@ impl Render for AiCopilotView {
                 )
             })
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .gap_3()
                     .overflow_hidden()
@@ -1082,6 +1128,8 @@ impl Render for AiCopilotView {
                     .child(
                         v_flex()
                             .w(rem_px(330.))
+                            .h_full()
+                            .flex_shrink_0()
                             .gap_2()
                             .overflow_hidden()
                             .child(
@@ -1220,6 +1268,8 @@ impl Render for AiCopilotView {
                     .child(
                         v_flex()
                             .flex_1()
+                            .h_full()
+                            .min_w_0()
                             .p_3()
                             .gap_2()
                             .rounded_xl()

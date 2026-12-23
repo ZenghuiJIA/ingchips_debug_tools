@@ -1130,4 +1130,97 @@ mod tests {
         });
         cx.run_until_parked();
     }
+
+    #[gpui::test]
+    fn gpui_mcp_serial_bridge_echoes_tx_to_terminal_and_copilot_reads_without_swd_lock(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::hil_and_ai::mcp_copilot::dispatch_copilot_tool;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        let pane_entity = app_entity.read_with(cx, |app, cx| {
+            app.terminal.read(cx).tabs[0].pane.clone()
+        });
+
+        // Simulate user opening VCOM0 inside GPUI Serial Terminal (UI holds the port!)
+        backend.serial.open("VCOM0", 115200, false).unwrap();
+        backend.serial.open("VCOM1", 115200, false).unwrap();
+        pane_entity.update(cx, |pane, cx| {
+            pane.is_connected.store(true, Ordering::Release);
+            *pane.active_port_filter.lock().unwrap() = Some("VCOM0".into());
+            *pane.leased_serial_port.lock().unwrap() = Some("VCOM0".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // AI Copilot calls `hil_serial` with `port` alias while UI holds VCOM0 -> must succeed & NOT touch SWD lock!
+        let send_resp = dispatch_copilot_tool(
+            &backend,
+            "Copilot test".into(),
+            "hil_serial",
+            json!({
+                "action": "send",
+                "port": "VCOM0",
+                "data": "AT+INFO",
+                "append_crlf": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(send_resp["status"], "ok");
+        assert!(!backend.debug_probe.is_live_watch_paused());
+
+        // MCU peer sends reply back to VCOM0
+        backend.serial.send("VCOM1", b"INFO=AI_HIL_READY\r\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        backend.events.flush();
+
+        // 1. GPUI Serial Terminal must show BOTH the MCP TX echo (`[MCP] AT+INFO`) and MCU RX reply!
+        pane_entity.read_with(cx, |pane, _| {
+            let logs = pane.logs.lock().unwrap();
+            assert!(
+                logs.iter()
+                    .any(|e| e.direction == "TX" && e.text.contains("[MCP] AT+INFO")),
+                "Desktop Serial UI must echo MCP TX payload, got {:?}",
+                logs.iter().map(|e| (e.direction, &e.text)).collect::<Vec<_>>()
+            );
+            assert!(
+                logs.iter()
+                    .any(|e| e.direction == "RX" && e.text.contains("INFO=AI_HIL_READY")),
+                "Desktop Serial UI must receive MCU RX reply"
+            );
+        });
+
+        // 2. AI Copilot reads the MCU reply via `hil_serial(action="read")` even while UI owns VCOM0!
+        let read_resp = dispatch_copilot_tool(
+            &backend,
+            "Copilot read".into(),
+            "hil_serial",
+            json!({
+                "action": "read",
+                "port": "VCOM0",
+                "client_id": "copilot-e2e"
+            }),
+        )
+        .unwrap();
+        assert!(
+            read_resp["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("INFO=AI_HIL_READY"),
+            "Copilot must read live MCU data while Desktop UI holds serial port, got {:?}",
+            read_resp
+        );
+
+        backend.serial.close_all();
+    }
 }

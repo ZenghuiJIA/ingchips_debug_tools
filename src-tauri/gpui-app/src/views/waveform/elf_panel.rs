@@ -630,6 +630,7 @@ impl WaveformPlotterView {
         v_flex()
             .flex_1()
             .h_full()
+            .min_w_0()
             .items_center()
             .justify_center()
             .p_6()
@@ -639,14 +640,9 @@ impl WaveformPlotterView {
             .border_color(border)
             .child(
                 v_flex()
-                    .w(rem_px(560.))
-                    .max_w_full()
-                    .p_5()
-                    .gap_3()
-                    .rounded_xl()
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(border)
+                    .w_full()
+                    .max_w(rem_px(900.))
+                    .gap_4()
                     .child(
                         v_flex()
                             .gap_1()
@@ -671,141 +667,161 @@ impl WaveformPlotterView {
                                     )),
                             ),
                     )
-                    // Detected live stream sessions
+                    // Balanced 2-column widescreen cards (no redundant triple box-in-box nesting)
                     .child(
-                        v_flex()
-                            .p_2p5()
-                            .gap_1p5()
-                            .rounded_lg()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
+                        div()
+                            .flex()
+                            .flex_row()
+                            .w_full()
+                            .gap_3()
+                            // Left: Streaming Protocol Sources
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(loc_text(
-                                        "1. 流式协议源（串口 / RTT / TCP / UDP）",
-                                        "1. 串流協定源（序列埠 / RTT / TCP / UDP）",
-                                        "1. Streaming Protocol Sources (Serial / RTT / TCP / UDP)",
-                                    )),
-                            )
-                            .child(if active_stream_sources.is_empty() {
-                                div()
-                                    .text_size(rem_px(11.0))
-                                    .text_color(muted_fg)
-                                    .child(loc_text(
-                                        "当前暂无已连接会话。前往「串口终端」打开串口 / RTT / TCP / UDP 后，数据将自动推送至本页，并可在顶栏按源切换 Auto / FireWater / JustFloat / Custom Binary 协议。",
-                                        "目前暫無已連線會話。前往「序列埠終端」開啟序列埠 / RTT / TCP / UDP 後，資料將自動推送至本頁，並可在頂欄按源切換協定。",
-                                        "No active sessions yet. Open Serial, RTT, TCP, or UDP in Serial Terminal to stream here automatically.",
-                                    ))
-                                    .into_any_element()
-                            } else {
-                                h_flex()
-                                    .gap_1p5()
-                                    .flex_wrap()
-                                    .children(active_stream_sources.iter().map(|s| {
-                                        let kind_lbl = match s.kind {
-                                            TelemetrySourceKind::Serial => "串口",
-                                            TelemetrySourceKind::Rtt => "RTT",
-                                            TelemetrySourceKind::Network => "TCP/UDP",
-                                            TelemetrySourceKind::SwdWatch => "SWD",
-                                            TelemetrySourceKind::Simulated => "SIM",
-                                        };
-                                        Tag::info().xsmall().child(format!(
-                                            "{} [{}] · {:?}",
-                                            s.source_id, kind_lbl, s.mode
-                                        ))
-                                    }))
-                                    .into_any_element()
-                            }),
-                    )
-                    // Zero-protocol ELF Watch card
-                    .child(
-                        v_flex()
-                            .p_2p5()
-                            .gap_1p5()
-                            .rounded_lg()
-                            .bg(sem.success.opacity(0.08))
-                            .border_1()
-                            .border_color(sem.success.opacity(0.4))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_4()
+                                    .gap_2()
+                                    .rounded_xl()
+                                    .bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(border)
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_semibold()
-                                            .text_color(sem.success)
                                             .child(loc_text(
-                                                "2. ELF 变量直采（SWD 内存直读 · 无需任何协议）",
-                                                "2. ELF 變數直採（SWD 記憶體直讀 · 無需任何協定）",
-                                                "2. ELF Variable Direct Watch (SWD RAM Read · Zero Protocol)",
+                                                "1. 流式协议源（串口 / RTT / TCP / UDP）",
+                                                "1. 串流協定源（序列埠 / RTT / TCP / UDP）",
+                                                "1. Streaming Protocol Sources (Serial / RTT / TCP / UDP)",
                                             )),
+                                    )
+                                    .child(if active_stream_sources.is_empty() {
+                                        div()
+                                            .flex_1()
+                                            .text_size(rem_px(11.0))
+                                            .text_color(muted_fg)
+                                            .child(loc_text(
+                                                "当前暂无已连接会话。前往「串口终端」打开串口 / RTT / TCP / UDP 后，数据将自动推送至本页，并可在顶栏按源切换 Auto / FireWater / JustFloat / Custom Binary 协议。",
+                                                "目前暫無已連線會話。前往「序列埠終端」開啟序列埠 / RTT / TCP / UDP 後，資料將自動推送至本頁，並可在頂欄按源切換協定。",
+                                                "No active sessions yet. Open Serial, RTT, TCP, or UDP in Serial Terminal to stream here automatically.",
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .children(active_stream_sources.iter().map(|s| {
+                                                let kind_lbl = match s.kind {
+                                                    TelemetrySourceKind::Serial => "串口",
+                                                    TelemetrySourceKind::Rtt => "RTT",
+                                                    TelemetrySourceKind::Network => "TCP/UDP",
+                                                    TelemetrySourceKind::SwdWatch => "SWD",
+                                                    TelemetrySourceKind::Simulated => "SIM",
+                                                };
+                                                Tag::info().xsmall().child(format!(
+                                                    "{} [{}] · {:?}",
+                                                    s.source_id, kind_lbl, s.mode
+                                                ))
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            )
+                            // Right: Zero-protocol ELF Watch card
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_4()
+                                    .gap_2()
+                                    .rounded_xl()
+                                    .bg(sem.success.opacity(0.08))
+                                    .border_1()
+                                    .border_color(sem.success.opacity(0.4))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(sem.success)
+                                                    .child(loc_text(
+                                                        "2. ELF 变量直采（SWD 内存直读 · 免协议）",
+                                                        "2. ELF 變數直採（SWD 記憶體直讀 · 免協定）",
+                                                        "2. ELF Variable Direct Watch (SWD · Zero Protocol)",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono)
+                                                    .text_size(rem_px(10.5))
+                                                    .text_color(muted_fg)
+                                                    .child(format!("已选 {} 变量", lw_snap.entries.len())),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .font_family(mono)
-                                            .text_size(rem_px(10.5))
+                                            .flex_1()
+                                            .text_size(rem_px(11.0))
                                             .text_color(muted_fg)
-                                            .child(format!("已选 {} 变量", lw_snap.entries.len())),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rem_px(11.0))
-                                    .text_color(muted_fg)
-                                    .child(loc_text(
-                                        "加载编译生成的 .elf 文件后直接勾选全局变量或结构体成员，通过 DAPLink / J-Link 批量合并读取 SRAM，无需修改设备固件代码。",
-                                        "載入編譯生成的 .elf 檔案後直接勾選全域變數或結構體成員，透過 DAPLink / J-Link 批次合併讀取 SRAM，無需修改設備韌體程式碼。",
-                                        "Load your .elf file and pick global/struct variables to sample over SWD without adding any firmware protocol.",
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(
-                                        Button::new("empty-open-elf-panel")
-                                            .small()
-                                            .primary()
-                                            .label(loc_text(
-                                                "打开 ELF 变量直采面板",
-                                                "開啟 ELF 變數直採面板",
-                                                "Open ELF Watch Panel",
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_elf_panel = true;
-                                                cx.notify();
-                                            })),
+                                            .child(loc_text(
+                                                "加载编译生成的 .elf 文件后直接勾选全局变量或结构体成员，通过 DAPLink / J-Link 批量合并读取 SRAM，无需修改设备固件代码。",
+                                                "載入編譯生成的 .elf 檔案後直接勾選全域變數或結構體成員，透過 DAPLink / J-Link 批次合併讀取 SRAM，無需修改設備韌體程式碼。",
+                                                "Load your .elf file and pick global/struct variables to sample over SWD without adding any firmware protocol.",
+                                            )),
                                     )
                                     .child(
-                                        Button::new("empty-load-elf")
-                                            .small()
-                                            .ghost()
-                                            .icon(IconName::FolderOpen)
-                                            .label(loc_text("加载 .elf 文件", "載入 .elf 檔案", "Load .elf"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pick_and_load_elf(cx);
-                                            })),
+                                        h_flex()
+                                            .gap_2()
+                                            .pt_1()
+                                            .child(
+                                                Button::new("empty-open-elf-panel")
+                                                    .small()
+                                                    .primary()
+                                                    .label(loc_text(
+                                                        "打开 ELF 变量直采面板",
+                                                        "開啟 ELF 變數直採面板",
+                                                        "Open ELF Watch Panel",
+                                                    ))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_elf_panel = true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("empty-load-elf")
+                                                    .small()
+                                                    .ghost()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label(loc_text("加载 .elf 文件", "載入 .elf 檔案", "Load .elf"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_and_load_elf(cx);
+                                                    })),
+                                            ),
                                     ),
                             ),
                     )
-                    // Secondary demo button
+                    // Clean footer strip for 50Hz demo
                     .child(
                         h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
                             .justify_between()
                             .items_center()
-                            .pt_1()
+                            .rounded_lg()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(border)
                             .child(
                                 div()
-                                    .text_size(rem_px(10.5))
+                                    .text_size(rem_px(11.))
                                     .text_color(muted_fg)
                                     .child(loc_text(
-                                        "暂未连接硬件？可开启内置 50Hz 演示信号预览示波器与 FFT 功能：",
-                                        "暫未連接硬體？可開啟內建 50Hz 示範訊號預覽示波器與 FFT 功能：",
-                                        "No hardware attached? Preview oscilloscope & FFT with 50Hz demo signal:",
+                                        "暂未连接硬件？可开启内置 50Hz 演示信号预览示波器、触发与 FFT 频谱分析：",
+                                        "暫未連接硬體？可開啟內建 50Hz 示範訊號預覽示波器、觸發與 FFT 頻譜分析：",
+                                        "No hardware attached? Preview oscilloscope, trigger & FFT with 50Hz demo signal:",
                                     )),
                             )
                             .child(

@@ -1611,7 +1611,9 @@ impl Render for HilTestSequencerView {
             )
             // Main split: Steps list + Live execution log
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .gap_3()
                     .overflow_hidden()
@@ -1619,6 +1621,8 @@ impl Render for HilTestSequencerView {
                         div()
                             .id("hil-steps-scroll")
                             .flex_1()
+                            .h_full()
+                            .min_w_0()
                             .p_3()
                             .rounded_xl()
                             .border_1()
@@ -1861,6 +1865,8 @@ impl Render for HilTestSequencerView {
                     .child(
                         v_flex()
                             .w(rem_px(360.))
+                            .h_full()
+                            .flex_shrink_0()
                             .p_3()
                             .gap_2()
                             .rounded_xl()

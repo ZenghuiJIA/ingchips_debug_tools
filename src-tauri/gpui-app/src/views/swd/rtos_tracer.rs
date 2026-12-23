@@ -804,7 +804,9 @@ impl Render for RTOSTracerView {
                     .child(self.status_note.clone()),
             )
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .gap_3()
                     .overflow_hidden()
@@ -812,6 +814,8 @@ impl Render for RTOSTracerView {
                     .child(
                         v_flex()
                             .flex_1()
+                            .h_full()
+                            .min_w_0()
                             .p_3()
                             .gap_2()
                             .rounded_xl()
@@ -983,6 +987,8 @@ impl Render for RTOSTracerView {
                     .child(
                         v_flex()
                             .w(rem_px(250.))
+                            .h_full()
+                            .flex_shrink_0()
                             .p_3()
                             .gap_2()
                             .rounded_xl()

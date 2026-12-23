@@ -15,6 +15,11 @@ fn dispatch_compact_serial(args: &Value) -> Result<Value, String> {
     let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
     let mut norm = args.as_object().cloned().unwrap_or_default();
     norm.remove("action");
+    if !norm.contains_key("port_name") {
+        if let Some(p) = norm.get("port").cloned() {
+            norm.insert("port_name".into(), p);
+        }
+    }
     if action == "open" && !norm.contains_key("access_mode") {
         if let Some(m) = norm.get("mode").cloned() {
             norm.insert("access_mode".into(), m);
@@ -610,9 +615,16 @@ fn dispatch(
             .ok_or_else(|| "Desktop UI bridge is not available; no shared serial snapshot exists".into()),
         "list_serial_ports" | "open_serial_port" | "close_serial_port" | "send_serial_data"
         | "read_serial_data" | "set_serial_lines" | "reconfigure_serial" | "reset_serial" => {
-            match hil_runtime::ui_bridge::call(method, args)? {
+            let mut norm = args.as_object().cloned().unwrap_or_default();
+            if !norm.contains_key("port_name") {
+                if let Some(p) = norm.get("port").cloned() {
+                    norm.insert("port_name".into(), p);
+                }
+            }
+            let norm_val = Value::Object(norm);
+            match hil_runtime::ui_bridge::call(method, &norm_val)? {
                 Some(value) => Ok(value),
-                None => hil_runtime::serial_api::dispatch(method, args),
+                None => hil_runtime::serial_api::dispatch(method, &norm_val),
             }
         }
         "read_memory_image" | "inspect_firmware_file" | "merge_hex_files" | "merge_bin_files" => {

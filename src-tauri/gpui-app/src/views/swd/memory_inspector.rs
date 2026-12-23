@@ -938,7 +938,9 @@ impl Render for MemoryInspectorView {
                     }),
             )
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .w_full()
                     .gap_3()

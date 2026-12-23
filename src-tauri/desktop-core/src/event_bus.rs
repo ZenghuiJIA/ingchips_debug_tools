@@ -15,6 +15,14 @@ pub struct SerialRxEvent {
     pub timestamp_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct SerialTxEvent {
+    pub port: Arc<str>,
+    pub data: Arc<[u8]>,
+    pub timestamp_ms: u64,
+    pub source: Arc<str>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaveformPoint {
     pub channel: String,
@@ -91,6 +99,7 @@ pub enum ToastLevel {
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     SerialRx(SerialRxEvent),
+    SerialTx(SerialTxEvent),
     SerialOpened { port: String, baud_rate: u32 },
     SerialDisconnected { port: String, reason: String },
     WaveformPoints(WaveformPointsEvent),

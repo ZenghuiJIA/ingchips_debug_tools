@@ -1,5 +1,5 @@
 use crate::checksum::parse_hex_bytes;
-use crate::event_bus::{BackendEvent, EventBus, ToastLevel};
+use crate::event_bus::{BackendEvent, EventBus, SerialTxEvent, ToastLevel};
 use crate::probe_backend::DebugProbeManager;
 use crate::serial::{
     normalize_port_key, SerialDataBits, SerialFlowControl, SerialFraming, SerialOpenOptions,
@@ -353,12 +353,205 @@ impl DesktopBridgeServer {
         }
 
         let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        self.dispatch_action(action, req)
+    }
+
+    /// Trusted in-process entrypoint for GPUI built-in AI Copilot / MCP Console.
+    /// Executes directly against live `SerialService` without spawning a daemon or touching SWD locks.
+    pub fn handle_in_process_action(&self, action: &str, params: &Value) -> Value {
+        self.dispatch_action(action, params)
+    }
+
+    /// Trusted in-process `hil_serial` compact dispatcher supporting all 11 actions including `send_and_expect`.
+    pub fn dispatch_compact_serial_local(&self, args: &Value) -> Result<Value, String> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut norm = args.as_object().cloned().unwrap_or_default();
+        norm.remove("action");
+        if !norm.contains_key("port_name") {
+            if let Some(p) = norm.get("port").cloned() {
+                norm.insert("port_name".into(), p);
+            }
+        }
+        if action == "open" && !norm.contains_key("access_mode") {
+            if let Some(m) = norm.get("mode").cloned() {
+                norm.insert("access_mode".into(), m);
+            }
+        }
+        if action == "reset" && !norm.contains_key("sequence") {
+            if let Some(m) = norm.get("mode").cloned() {
+                norm.insert("sequence".into(), m);
+            }
+        }
+        let norm_val = Value::Object(norm);
+
+        if action == "send_and_expect" {
+            let port_name = norm_val
+                .get("port_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let payload = norm_val
+                .get("data")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let expect_pat = norm_val
+                .get("expect")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_regex = norm_val
+                .get("is_regex")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout_ms = norm_val
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2000)
+                .clamp(100, 30_000);
+            let rx_regex = if !expect_pat.is_empty() && is_regex {
+                Some(
+                    regex::Regex::new(&expect_pat)
+                        .map_err(|e| format!("Invalid regex in `expect`: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let client_id = norm_val
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("copilot-local")
+                .to_string();
+            let _ = self.dispatch_action(
+                "read_serial_data",
+                &json!({
+                    "port_name": port_name,
+                    "client_id": client_id,
+                    "clear_buffer": true,
+                    "tail": true,
+                    "timeout": 0.01
+                }),
+            );
+            let send_resp = self.dispatch_action(
+                "send_serial_data",
+                &json!({
+                    "port_name": port_name,
+                    "data": payload,
+                    "is_hex": norm_val.get("is_hex").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "append_crlf": norm_val.get("append_crlf").and_then(|v| v.as_bool()).unwrap_or(false),
+                }),
+            );
+            let st = send_resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if st == "resource_busy" {
+                return Ok(send_resp);
+            }
+            if st == "error" {
+                return Err(send_resp
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Desktop bridge send_serial_data failed")
+                    .to_string());
+            }
+
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(timeout_ms);
+            let mut collected = String::new();
+            let mut matched = false;
+            while Instant::now() < deadline {
+                let chunk = self.dispatch_action(
+                    "read_serial_data",
+                    &json!({
+                        "port_name": port_name,
+                        "client_id": client_id,
+                        "clear_buffer": true,
+                        "timeout": 0.03
+                    }),
+                );
+                let cst = chunk.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if cst == "resource_busy" {
+                    return Ok(chunk);
+                }
+                if cst == "error" {
+                    return Err(chunk
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Desktop bridge read_serial_data failed")
+                        .to_string());
+                }
+                let text = chunk.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                if !text.is_empty() {
+                    collected.push_str(text);
+                    const MAX_COLLECTED_BYTES: usize = 256 * 1024;
+                    if collected.len() > MAX_COLLECTED_BYTES {
+                        let mut cut = collected.len() - MAX_COLLECTED_BYTES;
+                        while cut < collected.len() && !collected.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        collected.drain(..cut);
+                    }
+                    if !expect_pat.is_empty() {
+                        if let Some(re) = &rx_regex {
+                            if re.is_match(&collected) {
+                                matched = true;
+                                break;
+                            }
+                        } else if collected.contains(&expect_pat) {
+                            matched = true;
+                            break;
+                        }
+                    } else {
+                        matched = true;
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            return Ok(json!({
+                "port_name": send_resp.get("port").cloned().unwrap_or(json!(port_name)),
+                "matched": matched,
+                "expect": expect_pat,
+                "is_regex": is_regex,
+                "elapsed_ms": (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+                "output": collected,
+            }));
+        }
+
+        let mapped = match action.as_str() {
+            "list" => "list_serial_ports",
+            "open" => "open_serial_port",
+            "close" => "close_serial_port",
+            "send" => "send_serial_data",
+            "read" => "read_serial_data",
+            "snapshot" => "get_serial_snapshot",
+            "reset" => "reset_serial",
+            "lines" => "set_serial_lines",
+            "reconfigure" => "reconfigure_serial",
+            "ui_state" => "get_ui_state",
+            _ => return Err(format!("Unknown hil_serial action: {action}")),
+        };
+        let resp = self.dispatch_action(mapped, &norm_val);
+        if resp.get("status").and_then(|v| v.as_str()) == Some("error") {
+            return Err(resp
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Serial action failed")
+                .to_string());
+        }
+        Ok(resp)
+    }
+
+    fn dispatch_action(&self, action: &str, req: &Value) -> Value {
         let params = req.get("params").filter(|v| v.is_object()).unwrap_or(req);
         let get_str = |k: &str| -> Option<&str> {
             req.get(k)
                 .or_else(|| params.get(k))
                 .and_then(|v| v.as_str())
         };
+        let get_port = || -> Option<&str> { get_str("port_name").or_else(|| get_str("port")) };
         let get_u64 = |k: &str| -> Option<u64> {
             req.get(k)
                 .or_else(|| params.get(k))
@@ -423,10 +616,15 @@ impl DesktopBridgeServer {
                 json!({ "status": "ok", "ports": ports, "control_mode": control_mode })
             }
             "get_serial_snapshot" => {
-                let port_filter = get_str("port_name");
+                let port_filter = get_port();
                 let after = get_u64("after").or_else(|| get_u64("after_cursor")).unwrap_or(0);
                 let limit = get_u64("limit").or_else(|| get_u64("max_bytes")).unwrap_or(200) as usize;
-                let page = self.serial.snapshot(port_filter, after, limit);
+                let want_tail = get_bool("tail").unwrap_or(false);
+                let page = if after == 0 && want_tail {
+                    self.serial.snapshot_tail(port_filter, limit)
+                } else {
+                    self.serial.snapshot(port_filter, after, limit)
+                };
                 json!({
                     "status": "ok",
                     "owner": "desktop-ui",
@@ -438,7 +636,7 @@ impl DesktopBridgeServer {
                 })
             }
             "open_serial_port" | "open_port" => {
-                let Some(port_raw) = get_str("port_name") else {
+                let Some(port_raw) = get_port() else {
                     return json!({ "status": "error", "message": "port_name required" });
                 };
                 let port_key = normalize_port_key(port_raw);
@@ -449,7 +647,9 @@ impl DesktopBridgeServer {
                 if baudrate == 0 || baudrate > 12_000_000 {
                     return json!({ "status": "error", "message": format!("Baudrate out of range (1..=12000000): {}", baudrate) });
                 }
-                let access_mode = get_str("access_mode").unwrap_or("observe");
+                let access_mode = get_str("access_mode")
+                    .or_else(|| get_str("mode"))
+                    .unwrap_or(if shared { "shared" } else { "observe" });
                 let wants_control = matches!(access_mode, "control" | "shared");
                 if wants_control {
                     if let Err(busy) = self.require_shared_control(&port_key) {
@@ -544,7 +744,7 @@ impl DesktopBridgeServer {
                 }
             }
             "close_serial_port" | "close_port" => {
-                let port_key = match self.resolve_active_port(get_str("port_name")) {
+                let port_key = match self.resolve_active_port(get_port()) {
                     Ok(p) => p,
                     Err(e) => return json!({ "status": "error", "message": e }),
                 };
@@ -571,7 +771,7 @@ impl DesktopBridgeServer {
                 }
             }
             "send_serial_data" => {
-                let port_key = match self.resolve_active_port(get_str("port_name")) {
+                let port_key = match self.resolve_active_port(get_port()) {
                     Ok(p) => p,
                     Err(e) => return json!({ "status": "error", "message": e }),
                 };
@@ -595,6 +795,16 @@ impl DesktopBridgeServer {
                 };
                 match self.serial.send(&port_key, &bytes) {
                     Ok(n) => {
+                        let ts_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        self.events.emit(BackendEvent::SerialTx(SerialTxEvent {
+                            port: Arc::from(port_key.as_str()),
+                            data: Arc::from(bytes.as_slice()),
+                            timestamp_ms: ts_ms,
+                            source: Arc::from("mcp"),
+                        }));
                         self.events.emit(BackendEvent::Toast {
                             level: ToastLevel::Info,
                             message: format!("MCP 协同发送 {} B → {}", n, port_key),
@@ -610,7 +820,7 @@ impl DesktopBridgeServer {
                 }
             }
             "read_serial_data" => {
-                let port_key = match self.resolve_active_port(get_str("port_name")) {
+                let port_key = match self.resolve_active_port(get_port()) {
                     Ok(p) => p,
                     Err(e) => return json!({ "status": "error", "message": e }),
                 };
@@ -630,16 +840,28 @@ impl DesktopBridgeServer {
                     .unwrap_or("default")
                     .to_string();
                 let cursor_key = (client_id.clone(), port_key.clone());
-                let after = {
+                let (after, is_first_read) = {
                     let guard = self.read_cursors.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard.get(&cursor_key).unwrap_or(&0)
+                    match guard.get(&cursor_key) {
+                        Some(&seq) => (seq, false),
+                        None => (0, true),
+                    }
                 };
+                let want_tail = get_bool("tail")
+                    .unwrap_or_else(|| is_first_read && !get_bool("from_start").unwrap_or(false));
                 let page_limit = 256usize;
                 let deadline = Instant::now() + Duration::from_secs_f64(wait_secs);
-                let mut page = self.serial.snapshot(Some(&port_key), after, page_limit);
+                let fetch_page = || {
+                    if want_tail {
+                        self.serial.snapshot_tail(Some(&port_key), page_limit)
+                    } else {
+                        self.serial.snapshot(Some(&port_key), after, page_limit)
+                    }
+                };
+                let mut page = fetch_page();
                 while page.events.is_empty() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(15));
-                    page = self.serial.snapshot(Some(&port_key), after, page_limit);
+                    page = fetch_page();
                 }
                 let mut text = String::new();
                 let mut hex = String::new();
@@ -718,7 +940,7 @@ impl DesktopBridgeServer {
                 })
             }
             "set_serial_lines" => {
-                let port_key = match self.resolve_active_port(get_str("port_name")) {
+                let port_key = match self.resolve_active_port(get_port()) {
                     Ok(p) => p,
                     Err(e) => return json!({ "status": "error", "message": e }),
                 };
@@ -744,7 +966,7 @@ impl DesktopBridgeServer {
                 })
             }
             "reconfigure_serial" => {
-                let port_key = match self.resolve_active_port(get_str("port_name")) {
+                let port_key = match self.resolve_active_port(get_port()) {
                     Ok(p) => p,
                     Err(e) => return json!({ "status": "error", "message": e }),
                 };
@@ -842,7 +1064,7 @@ impl DesktopBridgeServer {
                 }
             }
             "reset_serial" => {
-                let port_key = match self.resolve_active_port(get_str("port_name")) {
+                let port_key = match self.resolve_active_port(get_port()) {
                     Ok(p) => p,
                     Err(e) => return json!({ "status": "error", "message": e }),
                 };
@@ -1019,5 +1241,124 @@ mod tests {
 
         serial.close_all();
         srv.stop();
+    }
+
+    #[test]
+    fn bridge_serial_shared_open_port_alias_tail_read_and_tx_echo() {
+        let events = EventBus::new();
+        let tx_echoes: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let tx_echoes_cb = Arc::clone(&tx_echoes);
+        let _sub = events.subscribe(move |ev| {
+            if let BackendEvent::SerialTx(tx) = ev {
+                tx_echoes_cb.lock().unwrap().push((
+                    tx.port.to_string(),
+                    tx.source.to_string(),
+                    String::from_utf8_lossy(&tx.data).to_string(),
+                ));
+            }
+        });
+
+        let serial = Arc::new(SerialService::new(events.clone()));
+        let probe = Arc::new(DebugProbeManager::new(Arc::new(DaemonClient::new())));
+        let srv = DesktopBridgeServer::new(Arc::clone(&serial), Arc::clone(&probe), events.clone());
+
+        // 1. In shared mode, `open` without explicit `access_mode` opens unopened VCOM0 using `port` alias!
+        let open_res = srv
+            .dispatch_compact_serial_local(&json!({
+                "action": "open",
+                "port": "VCOM0",
+                "baudrate": 115200
+            }))
+            .unwrap();
+        assert_eq!(open_res["status"], "opened");
+        assert_eq!(open_res["port"], "VCOM0");
+
+        // 2. Send via `hil_serial` with `port` alias emits `BackendEvent::SerialTx` with source="mcp"
+        let send_res = srv
+            .dispatch_compact_serial_local(&json!({
+                "action": "send",
+                "port": "VCOM0",
+                "data": "AT+VER",
+                "append_crlf": true
+            }))
+            .unwrap();
+        assert_eq!(send_res["status"], "ok");
+        events.flush();
+        {
+            let echoed = tx_echoes.lock().unwrap();
+            assert!(
+                echoed.iter().any(|(p, src, txt)| p == "VCOM0" && src == "mcp" && txt == "AT+VER\r\n"),
+                "Expected SerialTx UI echo for MCP send, got {:?}",
+                *echoed
+            );
+        }
+
+        // 3. First-read tail behavior: flood 310 chunks (> 256 page cap) via VCOM1 -> VCOM0
+        serial.open("VCOM1", 115200, false).unwrap();
+        for i in 0..310u32 {
+            let line = format!("CHUNK_{:03}\r\n", i);
+            serial.send("VCOM1", line.as_bytes()).unwrap();
+        }
+        // Wait for async virtual loopback thread to flush all chunks into CaptureRing
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let snap = serial.snapshot_tail(Some("VCOM0"), 5);
+            if snap.events.iter().any(|e| e.text.contains("CHUNK_309")) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Brand-new client calling `read` gets latest tail (`CHUNK_309`), NOT stale `CHUNK_000`!
+        let tail_read = srv
+            .dispatch_compact_serial_local(&json!({
+                "action": "read",
+                "port": "VCOM0",
+                "client_id": "fresh-agent-tail"
+            }))
+            .unwrap();
+        let tail_txt = tail_read["text"].as_str().unwrap_or("");
+        assert!(
+            tail_txt.contains("CHUNK_309"),
+            "Fresh client read must return latest tail CHUNK_309, got len={} tail={:?}",
+            tail_txt.len(),
+            &tail_txt[tail_txt.len().saturating_sub(120)..]
+        );
+
+        // Explicit `from_start: true` starts from oldest buffered entry
+        let start_read = srv
+            .dispatch_compact_serial_local(&json!({
+                "action": "read",
+                "port": "VCOM0",
+                "client_id": "fresh-agent-oldest",
+                "from_start": true
+            }))
+            .unwrap();
+        assert!(
+            start_read["text"].as_str().unwrap_or("").contains("CHUNK_000"),
+            "from_start=true must start from CHUNK_000"
+        );
+
+        // 4. In-process `send_and_expect` with virtual MCU auto-reply (close VCOM1 so VCOM0 replies directly)
+        serial.close("VCOM1");
+        let expect_res = srv
+            .dispatch_compact_serial_local(&json!({
+                "action": "send_and_expect",
+                "port": "VCOM0",
+                "data": "AT+VER",
+                "append_crlf": true,
+                "expect": "READY",
+                "timeout_ms": 1500
+            }))
+            .unwrap();
+        assert_eq!(
+            expect_res["matched"].as_bool(),
+            Some(true),
+            "send_and_expect failed: {:?}",
+            expect_res
+        );
+        assert!(!probe.is_live_watch_paused(), "Serial dispatch must NEVER pause SWD LiveWatch");
+
+        serial.close_all();
     }
 }

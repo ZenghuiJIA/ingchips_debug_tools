@@ -184,6 +184,50 @@ impl SerialSessionPane {
                     rx_dirty_ref.store(true, Ordering::Release);
                 }
             }
+            BackendEvent::SerialTx(tx) => {
+                if !conn_ref.load(Ordering::Acquire)
+                    || trans_ref.load(Ordering::Acquire) != SessionTransport::Serial as u8
+                {
+                    return;
+                }
+                let target_port = port_filter_ref.lock().unwrap().clone();
+                let matches_port = target_port
+                    .as_deref()
+                    .map(|tp| normalize_port_key(tp) == normalize_port_key(tx.port.as_ref()))
+                    .unwrap_or(false);
+                if !matches_port {
+                    return;
+                }
+                let enc = TextEncoding::from_u8(text_enc_ref.load(Ordering::Relaxed));
+                tx_bytes_ref.fetch_add(tx.data.len(), Ordering::Relaxed);
+                let decoded = enc.decode_bytes(&tx.data);
+                let label = if tx.source.eq_ignore_ascii_case("mcp") {
+                    format!("[MCP] {}", decoded.trim_end_matches(&['\r', '\n'][..]))
+                } else {
+                    decoded.trim_end_matches(&['\r', '\n'][..]).to_string()
+                };
+                {
+                    let mut q = logs_ref.lock().unwrap();
+                    let mut st = rx_state_ref.lock().unwrap();
+                    push_discrete_log_entry(
+                        &mut q,
+                        &mut st,
+                        "TX",
+                        label.clone(),
+                        tx.data.clone(),
+                        tx.timestamp_ms,
+                        None,
+                    );
+                }
+                {
+                    let mut logger = auto_logger_ref.lock().unwrap();
+                    if logger.is_active() {
+                        logger.write_entry(&format_hms_ms(tx.timestamp_ms), "TX", &label);
+                    }
+                }
+                log_seq_ref.fetch_add(1, Ordering::Relaxed);
+                rx_dirty_ref.store(true, Ordering::Release);
+            }
             BackendEvent::SerialRx(rx) => {
                 if !conn_ref.load(Ordering::Acquire)
                     || trans_ref.load(Ordering::Acquire) != SessionTransport::Serial as u8

@@ -1289,6 +1289,30 @@ impl CaptureRing {
             gap,
         }
     }
+
+    fn snapshot_tail(&self, port_filter: Option<&str>, limit: usize) -> SerialSnapshotPage {
+        let cap = limit.clamp(1, 500);
+        let norm_filter = port_filter.map(normalize_port_key);
+        let mut events: Vec<SerialJournalEntry> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                norm_filter
+                    .as_deref()
+                    .map(|f| normalize_port_key(&e.port) == f)
+                    .unwrap_or(true)
+            })
+            .take(cap)
+            .cloned()
+            .collect();
+        events.reverse();
+        SerialSnapshotPage {
+            events,
+            latest_seq: self.next_seq,
+            gap: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1501,6 +1525,13 @@ impl SerialService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot(port_filter, after, limit)
+    }
+
+    pub fn snapshot_tail(&self, port_filter: Option<&str>, limit: usize) -> SerialSnapshotPage {
+        self.journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_tail(port_filter, limit)
     }
 
     pub fn active_sessions_info(&self) -> Vec<ActiveSessionInfo> {

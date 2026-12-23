@@ -424,7 +424,9 @@ impl Render for SerialTerminalView {
                             .overflow_hidden()
                             .when_some(primary_pane, |this, pane| this.child(pane))
                             .into_any_element(),
-                        SplitMode::Horizontal => h_flex()
+                        SplitMode::Horizontal => div()
+                            .flex()
+                            .flex_row()
                             .size_full()
                             .overflow_hidden()
                             .child(

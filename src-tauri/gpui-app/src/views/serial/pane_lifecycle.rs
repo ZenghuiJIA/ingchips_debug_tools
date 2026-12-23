@@ -496,7 +496,9 @@ impl Render for SerialSessionPane {
             .child(self.render_top_conn_toolbar(cx))
             .child(self.render_filter_display_toolbar(cx))
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()

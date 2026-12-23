@@ -1294,7 +1294,9 @@ impl Render for SvdRegisterInspectorView {
                     ),
             )
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_row()
                     .flex_1()
                     .gap_3()
                     .overflow_hidden()
@@ -1302,6 +1304,7 @@ impl Render for SvdRegisterInspectorView {
                     .child(
                         v_flex()
                             .w(rem_px(240.))
+                            .h_full()
                             .flex_shrink_0()
                             .p_2p5()
                             .gap_2()
@@ -1367,6 +1370,7 @@ impl Render for SvdRegisterInspectorView {
                     .child(
                         v_flex()
                             .flex_1()
+                            .h_full()
                             .min_w_0()
                             .p_3()
                             .gap_2()
