@@ -28,6 +28,16 @@ pub const REFRESH_PRESETS: [(&str, u64); 7] = [
     ("250Hz MAX", 4),
 ];
 
+/// Time-span window presets for real-timestamp aligned X-axis mode.
+pub const TIME_WINDOW_PRESETS_MS: [(&str, u64); 6] = [
+    ("1 s", 1_000),
+    ("2 s", 2_000),
+    ("5 s", 5_000),
+    ("10 s", 10_000),
+    ("30 s", 30_000),
+    ("60 s", 60_000),
+];
+
 pub fn now_ms_u64() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -98,6 +108,135 @@ pub fn decimate_minmax(values: &[f64], max_buckets: usize) -> Vec<f64> {
         .into_iter()
         .map(|(_, v)| v)
         .collect()
+}
+
+/// Extract transformed `(timestamp_ms, value)` samples inside `[t_start_ms, t_end_ms]`
+/// (including 1 preceding boundary point if available so traces anchor cleanly to the left edge).
+pub fn extract_time_window(
+    values: &VecDeque<f64>,
+    timestamps_ms: &VecDeque<u64>,
+    y_scale: f64,
+    y_offset: f64,
+    t_start_ms: u64,
+    t_end_ms: u64,
+) -> Vec<(u64, f64)> {
+    let n = values.len().min(timestamps_ms.len());
+    if n == 0 || t_end_ms <= t_start_ms {
+        return Vec::new();
+    }
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if timestamps_ms[mid] < t_start_ms {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start_idx = lo.saturating_sub(1);
+    let mut out = Vec::new();
+    for i in start_idx..n {
+        let ts = timestamps_ms[i];
+        if ts > t_end_ms {
+            if !out.is_empty() {
+                let v = values[i] * y_scale + y_offset;
+                if v.is_finite() {
+                    out.push((t_end_ms, v));
+                }
+            }
+            break;
+        }
+        let v = values[i] * y_scale + y_offset;
+        if v.is_finite() {
+            out.push((ts.max(t_start_ms), v));
+        }
+    }
+    out
+}
+
+/// Peak-preserving Min-Max decimation over real-world millisecond timestamps `[t_start_ms, t_end_ms]`.
+///
+/// Aligns asynchronous multi-rate sources (e.g., 1 kHz Serial + 20 Hz SWD/ELF) onto a single
+/// accurate horizontal timeline `nx in [0.0, 1.0]`.
+pub fn decimate_minmax_timed(
+    samples: &[(u64, f64)],
+    t_start_ms: u64,
+    t_end_ms: u64,
+    max_buckets: usize,
+) -> Vec<(f32, f64)> {
+    let n = samples.len();
+    if n == 0 || t_end_ms <= t_start_ms {
+        return Vec::new();
+    }
+    let span = (t_end_ms - t_start_ms) as f64;
+    let to_nx = |ts: u64| -> f32 {
+        ((ts.saturating_sub(t_start_ms) as f64) / span).clamp(0.0, 1.0) as f32
+    };
+    let buckets = max_buckets.max(1);
+    if n <= buckets * 2 {
+        return samples
+            .iter()
+            .filter(|(_, v)| v.is_finite())
+            .map(|&(ts, v)| (to_nx(ts), v))
+            .collect();
+    }
+
+    let mut bucket_min: Vec<(u64, f64, bool)> = vec![(0, f64::INFINITY, false); buckets];
+    let mut bucket_max: Vec<(u64, f64, bool)> = vec![(0, f64::NEG_INFINITY, false); buckets];
+    for &(ts, v) in samples {
+        if !v.is_finite() {
+            continue;
+        }
+        let nx = to_nx(ts);
+        let b = ((nx * buckets as f32) as usize).min(buckets - 1);
+        if !bucket_min[b].2 || v < bucket_min[b].1 {
+            bucket_min[b] = (ts, v, true);
+        }
+        if !bucket_max[b].2 || v > bucket_max[b].1 {
+            bucket_max[b] = (ts, v, true);
+        }
+    }
+
+    let mut out = Vec::with_capacity(buckets * 2);
+    for b in 0..buckets {
+        let (ts_lo, v_lo, has_lo) = bucket_min[b];
+        let (ts_hi, v_hi, has_hi) = bucket_max[b];
+        if !has_lo || !has_hi {
+            continue;
+        }
+        if ts_lo == ts_hi && (v_lo - v_hi).abs() < 1e-12 {
+            out.push((to_nx(ts_lo), v_lo));
+        } else if ts_lo <= ts_hi {
+            out.push((to_nx(ts_lo), v_lo));
+            out.push((to_nx(ts_hi), v_hi));
+        } else {
+            out.push((to_nx(ts_hi), v_hi));
+            out.push((to_nx(ts_lo), v_lo));
+        }
+    }
+    out
+}
+
+/// Lookup the nearest sample value at normalized horizontal coordinate `nx in [0.0, 1.0]`.
+pub fn sample_value_at_nx(trace: &[(f32, f64)], nx: f32) -> Option<f64> {
+    if trace.is_empty() {
+        return None;
+    }
+    let pos = trace.partition_point(|&(x, _)| x < nx);
+    if pos == 0 {
+        Some(trace[0].1)
+    } else if pos >= trace.len() {
+        Some(trace[trace.len() - 1].1)
+    } else {
+        let (x0, v0) = trace[pos - 1];
+        let (x1, v1) = trace[pos];
+        if (nx - x0).abs() <= (x1 - nx).abs() {
+            Some(v0)
+        } else {
+            Some(v1)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

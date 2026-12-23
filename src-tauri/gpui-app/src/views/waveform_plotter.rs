@@ -12,7 +12,10 @@ pub mod series_store;
 pub mod trigger_cursor;
 
 pub use plotter_view::WaveformPlotterView;
-pub use series_store::{decimate_minmax, decimate_minmax_indexed, ChannelSeries};
+pub use series_store::{
+    decimate_minmax, decimate_minmax_indexed, decimate_minmax_timed, extract_time_window,
+    sample_value_at_nx, ChannelSeries,
+};
 pub use trigger_cursor::{
     compute_cursor_delta, find_trigger_window_start, find_trigger_window_start_scaled,
     find_trigger_window_start_transformed, TriggerMode,
@@ -126,5 +129,38 @@ mod tests {
             find_trigger_window_start_transformed(&vals, 1.0, 10.0, 40, TriggerMode::Rising, 15.0)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn timed_decimation_aligns_async_serial_and_elf_sources_on_shared_ms_axis() {
+        // High-rate Serial: 100 Hz (every 10ms) over [1000, 2000]
+        let mut ser_vals = VecDeque::new();
+        let mut ser_ts = VecDeque::new();
+        for i in 0..=100 {
+            ser_vals.push_back(i as f64);
+            ser_ts.push_back(1000 + i * 10);
+        }
+        // Low-rate ELF SWD: 5 Hz (every 200ms) over [1000, 2000]
+        let mut elf_vals = VecDeque::new();
+        let mut elf_ts = VecDeque::new();
+        for i in 0..=5 {
+            elf_vals.push_back((i as f64) * 100.0);
+            elf_ts.push_back(1000 + i * 200);
+        }
+
+        let ser_win = extract_time_window(&ser_vals, &ser_ts, 1.0, 0.0, 1000, 2000);
+        let elf_win = extract_time_window(&elf_vals, &elf_ts, 1.0, 0.0, 1000, 2000);
+        let ser_trace = decimate_minmax_timed(&ser_win, 1000, 2000, 200);
+        let elf_trace = decimate_minmax_timed(&elf_win, 1000, 2000, 200);
+
+        let ser_mid = sample_value_at_nx(&ser_trace, 0.5).unwrap();
+        let elf_t1600 = sample_value_at_nx(&elf_trace, 0.6).unwrap();
+        assert!((ser_mid - 50.0).abs() <= 1.0, "ser_mid={ser_mid}");
+        assert!((elf_t1600 - 300.0).abs() < 1e-6, "elf_t1600={elf_t1600}");
+
+        assert!((ser_trace.first().unwrap().0 - 0.0).abs() < 1e-5);
+        assert!((ser_trace.last().unwrap().0 - 1.0).abs() < 1e-5);
+        assert!((elf_trace.first().unwrap().0 - 0.0).abs() < 1e-5);
+        assert!((elf_trace.last().unwrap().0 - 1.0).abs() < 1e-5);
     }
 }

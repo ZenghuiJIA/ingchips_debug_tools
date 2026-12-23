@@ -1,4 +1,4 @@
-use super::plotter_view::WaveformPlotterView;
+use super::plotter_view::{WaveformPlotterView, XAxisMode, YAxisMode};
 use super::trigger_cursor::TriggerMode;
 use crate::i18n::loc_text;
 use crate::theme::SemanticColors;
@@ -330,6 +330,7 @@ impl WaveformPlotterView {
         y_min: f64,
         y_mid: f64,
         y_max: f64,
+        time_axis_labels: Option<(String, String, String)>,
         hover_readout: Option<String>,
         sem: SemanticColors,
         bg: Hsla,
@@ -345,10 +346,13 @@ impl WaveformPlotterView {
         let cursor_a_nx = self.cursor_a_nx;
         let cursor_b_nx = self.cursor_b_nx;
         let stacked_mode = self.stacked_mode;
-        let auto_scale = self.auto_scale;
+        let auto_scale = self.y_axis_mode == YAxisMode::Auto;
+        let fixed_y_range = (y_min, y_max);
         let y_zoom = self.y_zoom.clamp(0.25, 16.0);
         let trig_mode = self.trigger_mode;
         let trig_level = self.trigger_level;
+        let is_panned = (self.x_axis_mode == XAxisMode::ByPoints && self.pan_offset_pts > 0)
+            || (self.x_axis_mode == XAxisMode::ByTimeMs && self.pan_offset_ms > 0);
         let bounds_sink = Arc::clone(&self.last_canvas_bounds);
 
         let total_visible_traces = paint_traces.len();
@@ -443,8 +447,8 @@ impl WaveformPlotterView {
                                         window.paint_path(path, border);
                                     }
                                 }
-                                // Stacked mode now honors BOTH `auto_scale` (fixed ±15 when off) and `y_zoom`!
-                                let (raw_lo, raw_hi) = if auto_scale {
+                                // Stacked mode honors Auto per-lane scaling OR Locked/Custom Y range + y_zoom!
+                                let (lmin, lspan) = if auto_scale {
                                     let mut lo = f64::INFINITY;
                                     let mut hi = f64::NEG_INFINITY;
                                     for &(_, v) in values {
@@ -455,19 +459,18 @@ impl WaveformPlotterView {
                                             hi = v;
                                         }
                                     }
-                                    if !lo.is_finite() || (hi - lo).abs() < 1e-6 {
+                                    let (raw_lo, raw_hi) = if !lo.is_finite() || (hi - lo).abs() < 1e-6 {
                                         (lo.min(0.0) - 1.0, hi.max(0.0) + 1.0)
                                     } else {
                                         let pad = (hi - lo) * 0.14;
                                         (lo - pad, hi + pad)
-                                    }
+                                    };
+                                    let mid = (raw_lo + raw_hi) * 0.5;
+                                    let half = ((raw_hi - raw_lo) * 0.5 / y_zoom).max(1e-4);
+                                    (mid - half, (half * 2.0).max(1e-6))
                                 } else {
-                                    (-15.0, 15.0)
+                                    (fixed_y_range.0, (fixed_y_range.1 - fixed_y_range.0).max(1e-6))
                                 };
-                                let mid = (raw_lo + raw_hi) * 0.5;
-                                let half = ((raw_hi - raw_lo) * 0.5 / y_zoom).max(1e-4);
-                                let lmin = mid - half;
-                                let lspan = (half * 2.0).max(1e-6);
                                 let mut pb = PathBuilder::stroke(px(2.0));
                                 for (i, &(nx, val)) in values.iter().enumerate() {
                                     let ny = ((val - lmin) / lspan).clamp(0.0, 1.0) as f32;
@@ -660,11 +663,27 @@ impl WaveformPlotterView {
                         ),
                 )
             })
+            .when_some(time_axis_labels, |this, (t_left, t_mid, t_right)| {
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .bottom_1()
+                        .left_12()
+                        .right_3()
+                        .justify_between()
+                        .font_family(mono.clone())
+                        .text_size(rem_px(9.5))
+                        .text_color(muted_fg.opacity(0.85))
+                        .child(t_left)
+                        .child(t_mid)
+                        .child(t_right),
+                )
+            })
             .when_some(hover_readout, |this, text| {
                 this.child(
                     div()
                         .absolute()
-                        .bottom_2()
+                        .bottom_6()
                         .right_3()
                         .px_2()
                         .py_0p5()
@@ -677,18 +696,26 @@ impl WaveformPlotterView {
                         .child(text),
                 )
             })
-            .when(self.paused || self.pan_offset_pts > 0, |this| {
+            .when(self.paused || is_panned, |this| {
                 this.child(
                     div().absolute().top_2().right_3().child(
-                        Tag::warning().small().child(if self.pan_offset_pts > 0 {
-                            format!(
-                                "HOLD · {} -{} pts",
-                                loc_text("回溯", "回溯", "Pan"),
-                                self.pan_offset_pts
-                            )
-                        } else {
-                            loc_text("HOLD / 已冻结", "HOLD / 已凍結", "HOLD / Frozen").into()
-                        }),
+                        Tag::warning().small().child(
+                            if self.x_axis_mode == XAxisMode::ByTimeMs && self.pan_offset_ms > 0 {
+                                format!(
+                                    "HOLD · {} -{:.2}s",
+                                    loc_text("回溯", "回溯", "Pan"),
+                                    self.pan_offset_ms as f64 / 1000.0
+                                )
+                            } else if self.pan_offset_pts > 0 {
+                                format!(
+                                    "HOLD · {} -{} pts",
+                                    loc_text("回溯", "回溯", "Pan"),
+                                    self.pan_offset_pts
+                                )
+                            } else {
+                                loc_text("HOLD / 已冻结", "HOLD / 已凍結", "HOLD / Frozen").into()
+                            },
+                        ),
                     ),
                 )
             })

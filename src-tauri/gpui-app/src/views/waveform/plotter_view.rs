@@ -1,9 +1,10 @@
 use super::canvases::STACKED_LANES_PER_PAGE;
 use super::exporter::{build_aligned_csv, build_fft_csv, build_kpi_markdown, build_waveform_json};
 use super::series_store::{
-    decimate_minmax_indexed, ingest_waveform_points_event, ChannelSeries, ChannelSummary,
+    decimate_minmax_indexed, decimate_minmax_timed, extract_time_window,
+    ingest_waveform_points_event, sample_value_at_nx, ChannelSeries, ChannelSummary,
     CHANNEL_COLORS, CHANNEL_COLORS_LIGHT, FFT_WINDOW_POINTS, MAX_POINTS, REFRESH_PRESETS,
-    SAMPLE_RATE_HZ,
+    SAMPLE_RATE_HZ, TIME_WINDOW_PRESETS_MS,
 };
 use super::trigger_cursor::{
     compute_cursor_delta, find_trigger_window_start_transformed, TriggerMode,
@@ -18,7 +19,7 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::InputState,
+    input::{Input, InputEvent, InputState},
     select::{Select, SelectEvent, SelectState},
     tag::Tag,
     v_flex, ActiveTheme as _, IconName, IndexPath, Sizable as _, StyledExt as _,
@@ -49,6 +50,19 @@ const QUICK_PAD_ACTIONS: &[QuickPadAction] = &[
     QuickPadAction { label: "AT+VER", cmd: "AT+VER\r\n" },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum YAxisMode {
+    Auto,
+    Locked,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum XAxisMode {
+    ByPoints,
+    ByTimeMs,
+}
+
 pub struct WaveformPlotterView {
     pub(super) backend: DesktopBackend,
     pub locale: Locale,
@@ -59,7 +73,12 @@ pub struct WaveformPlotterView {
     pub(super) sim_gen: u64,
     pub(super) is_visible: Arc<AtomicBool>,
     pub(super) sim_tick: u64,
-    pub(super) auto_scale: bool,
+    pub(super) y_axis_mode: YAxisMode,
+    pub(super) y_locked_range: (f64, f64),
+    pub(super) y_custom_range: (f64, f64),
+    pub(super) last_auto_y_range: (f64, f64),
+    pub(super) x_axis_mode: XAxisMode,
+    pub(super) time_window_idx: usize,
     pub(super) show_fft_spectrum: bool,
     pub(super) fft_db_scale: bool,
     pub(super) fft_hover_nx: Option<f32>,
@@ -81,9 +100,11 @@ pub struct WaveformPlotterView {
     pub(super) x_zoom: f64,
     pub(super) y_zoom: f64,
     pub(super) pan_offset_pts: usize,
+    pub(super) pan_offset_ms: u64,
     pub(super) dragging: bool,
     pub(super) drag_start_x: f32,
     pub(super) drag_start_pan: usize,
+    pub(super) drag_start_pan_ms: u64,
     pub(super) hover_nx: Option<f32>,
     pub(super) cursor_mode: bool,
     pub(super) cursor_a_nx: Option<f32>,
@@ -96,6 +117,11 @@ pub struct WaveformPlotterView {
     source_select: Entity<SelectState<Vec<String>>>,
     last_source_items: Vec<String>,
     pub(super) elf_interval_select: Entity<SelectState<Vec<String>>>,
+    y_axis_select: Entity<SelectState<Vec<String>>>,
+    y_min_input: Entity<InputState>,
+    y_max_input: Entity<InputState>,
+    x_axis_select: Entity<SelectState<Vec<String>>>,
+    time_win_select: Entity<SelectState<Vec<String>>>,
     win_select: Entity<SelectState<Vec<String>>>,
     fps_select: Entity<SelectState<Vec<String>>>,
     proto_select: Entity<SelectState<Vec<String>>>,
@@ -172,6 +198,38 @@ impl WaveformPlotterView {
                 cx,
             )
         });
+        let y_axis_items: Vec<String> = vec![
+            "自适应 Y".into(),
+            "锁定当前 Y".into(),
+            "自定义 Y".into(),
+        ];
+        let y_axis_select = cx.new(|cx| {
+            SelectState::new(y_axis_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let y_min_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Y min");
+            st.set_value("0", window, cx);
+            st
+        });
+        let y_max_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Y max");
+            st.set_value("4095", window, cx);
+            st
+        });
+        let x_axis_items: Vec<String> = vec![
+            "X: 按点数".into(),
+            "X: 按时间(ms)".into(),
+        ];
+        let x_axis_select = cx.new(|cx| {
+            SelectState::new(x_axis_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let time_win_items: Vec<String> = TIME_WINDOW_PRESETS_MS
+            .iter()
+            .map(|(l, _)| (*l).to_string())
+            .collect();
+        let time_win_select = cx.new(|cx| {
+            SelectState::new(time_win_items, Some(IndexPath::default().row(2)), window, cx)
+        });
         let win_items: Vec<String> = vec![
             "100 pts".into(),
             "300 pts".into(),
@@ -228,6 +286,97 @@ impl WaveformPlotterView {
                         .and_then(|s| s.parse::<u64>().ok())
                     {
                         this.backend.live_watch.set_interval_ms(ms);
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let y_axis_sub = cx.subscribe_in(
+            &y_axis_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, window, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    match chosen.as_str() {
+                        "锁定当前 Y" => {
+                            this.y_axis_mode = YAxisMode::Locked;
+                            this.y_locked_range = this.last_auto_y_range;
+                            this.y_zoom = 1.0;
+                            this.backend.notify_info(format!(
+                                "已锁定当前 Y 轴范围 [{:.2}, {:.2}]",
+                                this.y_locked_range.0, this.y_locked_range.1
+                            ));
+                        }
+                        "自定义 Y" => {
+                            this.y_axis_mode = YAxisMode::Custom;
+                            let (lo, hi) = this.last_auto_y_range;
+                            if this.y_custom_range == (0.0, 4095.0) && (hi - lo).abs() > 1e-6 {
+                                this.y_custom_range = (lo, hi);
+                                this.y_min_input.update(cx, |s, cx| {
+                                    s.set_value(format!("{:.2}", lo), window, cx);
+                                });
+                                this.y_max_input.update(cx, |s, cx| {
+                                    s.set_value(format!("{:.2}", hi), window, cx);
+                                });
+                            }
+                            this.y_zoom = 1.0;
+                        }
+                        _ => {
+                            this.y_axis_mode = YAxisMode::Auto;
+                            this.y_zoom = 1.0;
+                        }
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let y_min_sub = cx.subscribe_in(
+            &y_min_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_custom_y_range(cx);
+                }
+            },
+        );
+        let y_max_sub = cx.subscribe_in(
+            &y_max_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_custom_y_range(cx);
+                }
+            },
+        );
+        let x_axis_sub = cx.subscribe_in(
+            &x_axis_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.x_axis_mode = if chosen.contains("时间") {
+                        XAxisMode::ByTimeMs
+                    } else {
+                        XAxisMode::ByPoints
+                    };
+                    this.x_zoom = 1.0;
+                    this.pan_offset_pts = 0;
+                    this.pan_offset_ms = 0;
+                    this.last_dsp_eval = None;
+                    cx.notify();
+                }
+            },
+        );
+        let time_win_sub = cx.subscribe_in(
+            &time_win_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = TIME_WINDOW_PRESETS_MS
+                        .iter()
+                        .position(|(l, _)| *l == chosen.as_str())
+                    {
+                        this.time_window_idx = pos;
+                        this.x_zoom = 1.0;
+                        this.pan_offset_ms = 0;
                         cx.notify();
                     }
                 }
@@ -363,7 +512,12 @@ impl WaveformPlotterView {
             sim_gen: 0,
             is_visible,
             sim_tick: 180,
-            auto_scale: true,
+            y_axis_mode: YAxisMode::Auto,
+            y_locked_range: (-15.0, 15.0),
+            y_custom_range: (0.0, 4095.0),
+            last_auto_y_range: (-12.0, 12.0),
+            x_axis_mode: XAxisMode::ByPoints,
+            time_window_idx: 2,
             show_fft_spectrum: false,
             fft_db_scale: false,
             fft_hover_nx: None,
@@ -385,9 +539,11 @@ impl WaveformPlotterView {
             x_zoom: 1.0,
             y_zoom: 1.0,
             pan_offset_pts: 0,
+            pan_offset_ms: 0,
             dragging: false,
             drag_start_x: 0.0,
             drag_start_pan: 0,
+            drag_start_pan_ms: 0,
             hover_nx: None,
             cursor_mode: false,
             cursor_a_nx: None,
@@ -400,6 +556,11 @@ impl WaveformPlotterView {
             source_select,
             last_source_items: init_src_items,
             elf_interval_select,
+            y_axis_select,
+            y_min_input,
+            y_max_input,
+            x_axis_select,
+            time_win_select,
             win_select,
             fps_select,
             proto_select,
@@ -408,7 +569,19 @@ impl WaveformPlotterView {
             cached_fft_bins: Vec::new(),
             last_dsp_eval: None,
             _sub_id: sub_id,
-            _subscriptions: vec![source_sub, elf_int_sub, win_sub, fps_sub, proto_sub, trig_sub],
+            _subscriptions: vec![
+                source_sub,
+                elf_int_sub,
+                y_axis_sub,
+                y_min_sub,
+                y_max_sub,
+                x_axis_sub,
+                time_win_sub,
+                win_sub,
+                fps_sub,
+                proto_sub,
+                trig_sub,
+            ],
         }
     }
 
@@ -430,6 +603,32 @@ impl WaveformPlotterView {
         ((base as f64) / self.x_zoom.clamp(0.5, 20.0))
             .round()
             .clamp(16.0, MAX_POINTS as f64) as usize
+    }
+
+    pub(super) fn effective_time_span_ms(&self) -> u64 {
+        let base_ms = TIME_WINDOW_PRESETS_MS[self.time_window_idx % TIME_WINDOW_PRESETS_MS.len()].1;
+        ((base_ms as f64) / self.x_zoom.clamp(0.25, 32.0))
+            .round()
+            .clamp(100.0, 300_000.0) as u64
+    }
+
+    fn apply_custom_y_range(&mut self, cx: &mut Context<Self>) {
+        let lo = self.y_min_input.read(cx).value().trim().parse::<f64>();
+        let hi = self.y_max_input.read(cx).value().trim().parse::<f64>();
+        match (lo, hi) {
+            (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() && b > a => {
+                self.y_custom_range = (a, b);
+                self.y_axis_mode = YAxisMode::Custom;
+                self.y_zoom = 1.0;
+                self.backend
+                    .notify_success(format!("已应用自定义 Y 轴范围 [{:.2}, {:.2}]", a, b));
+                cx.notify();
+            }
+            _ => {
+                self.backend
+                    .notify_warn("请输入合法的 Y 轴下限与上限，且上限必须大于下限");
+            }
+        }
     }
 
     fn check_single_shot_trigger(&mut self) {
@@ -471,6 +670,7 @@ impl WaveformPlotterView {
         self.x_zoom = 1.0;
         self.y_zoom = 1.0;
         self.pan_offset_pts = 0;
+        self.pan_offset_ms = 0;
         self.stacked_scroll_offset = 0;
         self.cursor_a_nx = None;
         self.cursor_b_nx = None;
@@ -609,6 +809,7 @@ impl WaveformPlotterView {
             self.dragging = true;
             self.drag_start_x = f32::from(ev.position.x);
             self.drag_start_pan = self.pan_offset_pts;
+            self.drag_start_pan_ms = self.pan_offset_ms;
             self.paused = true;
             cx.notify();
         }
@@ -622,22 +823,36 @@ impl WaveformPlotterView {
             if let Some(b) = *self.last_canvas_bounds.lock().unwrap() {
                 let w = f32::from(b.size.width).max(1.0);
                 let dx_px = f32::from(ev.position.x) - self.drag_start_x;
-                let vis_pts = self.effective_visible_pts() as f64;
-                let delta_pts = ((dx_px as f64 / w as f64) * vis_pts).round() as isize;
-                let max_pan = self
-                    .channels
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|c| c.values.len())
-                    .max()
-                    .unwrap_or(0)
-                    .saturating_sub(vis_pts as usize);
-                let next_pan =
-                    (self.drag_start_pan as isize + delta_pts).clamp(0, max_pan as isize) as usize;
-                if next_pan != self.pan_offset_pts {
-                    self.pan_offset_pts = next_pan;
-                    changed = true;
+                match self.x_axis_mode {
+                    XAxisMode::ByPoints => {
+                        let vis_pts = self.effective_visible_pts() as f64;
+                        let delta_pts = ((dx_px as f64 / w as f64) * vis_pts).round() as isize;
+                        let max_pan = self
+                            .channels
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|c| c.values.len())
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_sub(vis_pts as usize);
+                        let next_pan = (self.drag_start_pan as isize + delta_pts)
+                            .clamp(0, max_pan as isize) as usize;
+                        if next_pan != self.pan_offset_pts {
+                            self.pan_offset_pts = next_pan;
+                            changed = true;
+                        }
+                    }
+                    XAxisMode::ByTimeMs => {
+                        let span_ms = self.effective_time_span_ms() as f64;
+                        let delta_ms = ((dx_px as f64 / w as f64) * span_ms).round() as i64;
+                        let next_pan = (self.drag_start_pan_ms as i64 + delta_ms)
+                            .clamp(0, 3_600_000) as u64;
+                        if next_pan != self.pan_offset_ms {
+                            self.pan_offset_ms = next_pan;
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -753,24 +968,29 @@ impl WaveformPlotterView {
                                         this.paused = !this.paused;
                                         if !this.paused {
                                             this.pan_offset_pts = 0;
+                                            this.pan_offset_ms = 0;
                                         }
                                         cx.notify();
                                     }));
                                 if self.paused { b.primary() } else { b }
                             })
-                            .child({
-                                let b = Button::new("wave-scale")
-                                    .small()
-                                    .label(if self.auto_scale {
-                                        loc_text("自适应 Y", "自適應 Y", "Auto Y")
-                                    } else {
-                                        loc_text("固定 ±15", "固定 ±15", "Fixed ±15")
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.auto_scale = !this.auto_scale;
-                                        cx.notify();
-                                    }));
-                                if self.auto_scale { b.primary() } else { b }
+                            .child(div().w(rem_px(108.)).child(Select::new(&self.y_axis_select).small()))
+                            .when(self.y_axis_mode == YAxisMode::Locked, |this| {
+                                this.child(
+                                    Button::new("wave-y-relock")
+                                        .small()
+                                        .ghost()
+                                        .label(loc_text("重抓Y", "重抓Y", "Re-Lock"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.y_locked_range = this.last_auto_y_range;
+                                            this.y_zoom = 1.0;
+                                            this.backend.notify_info(format!(
+                                                "已重新锁定 Y 轴 [{:.2}, {:.2}]",
+                                                this.y_locked_range.0, this.y_locked_range.1
+                                            ));
+                                            cx.notify();
+                                        })),
+                                )
                             })
                             .child({
                                 let b = Button::new("wave-stacked")
@@ -787,7 +1007,18 @@ impl WaveformPlotterView {
                                     }));
                                 if self.stacked_mode { b.primary() } else { b }
                             })
-                            .child(div().w(rem_px(102.)).child(Select::new(&self.win_select).small()))
+                            .child(div().w(rem_px(116.)).child(Select::new(&self.x_axis_select).small()))
+                            .child(if self.x_axis_mode == XAxisMode::ByTimeMs {
+                                div()
+                                    .w(rem_px(82.))
+                                    .child(Select::new(&self.time_win_select).small())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(rem_px(102.))
+                                    .child(Select::new(&self.win_select).small())
+                                    .into_any_element()
+                            })
                             .child(div().w(rem_px(96.)).child(Select::new(&self.fps_select).small()))
                             .child(if viewing_elf_source {
                                 Tag::success()
@@ -1020,6 +1251,44 @@ impl WaveformPlotterView {
                             .flex_wrap()
                             .items_center()
                             .child(div().w(rem_px(142.)).child(Select::new(&self.trig_select).xsmall()))
+                            .when(self.y_axis_mode == YAxisMode::Custom, |this| {
+                                this.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(rem_px(10.5))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Y:"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(rem_px(76.))
+                                                .child(Input::new(&self.y_min_input).xsmall()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(rem_px(10.5))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("~"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(rem_px(76.))
+                                                .child(Input::new(&self.y_max_input).xsmall()),
+                                        )
+                                        .child(
+                                            Button::new("wave-y-custom-apply")
+                                                .xsmall()
+                                                .primary()
+                                                .label(loc_text("应用", "套用", "Apply"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.apply_custom_y_range(cx);
+                                                })),
+                                        ),
+                                )
+                            })
                             .when(self.trigger_mode != TriggerMode::Off, |this| {
                                 this.child(
                                     Button::new("trig-lvl-down")
@@ -1525,6 +1794,7 @@ impl Render for WaveformPlotterView {
         let lw_has_entries = !self.backend.live_watch.snapshot().entries.is_empty()
             || self.backend.live_watch.is_streaming();
 
+        let time_span_ms = self.effective_time_span_ms();
         let (
             summaries,
             available_sources,
@@ -1536,6 +1806,8 @@ impl Render for WaveformPlotterView {
             primary_fft_window,
             primary_ts,
             visible_slices,
+            paint_traces,
+            time_axis_labels,
         ) = {
             let chs = self.channels.lock().unwrap();
             let distinct_sources: BTreeSet<String> = chs
@@ -1589,7 +1861,7 @@ impl Render for WaveformPlotterView {
                 .map(|c| c.measured_sample_rate_hz())
                 .unwrap_or((SAMPLE_RATE_HZ, false));
 
-            let trig_start = if self.pan_offset_pts == 0 {
+            let trig_start = if self.x_axis_mode == XAxisMode::ByPoints && self.pan_offset_pts == 0 {
                 primary_ch.and_then(|c| {
                     find_trigger_window_start_transformed(
                         &c.values,
@@ -1636,30 +1908,93 @@ impl Render for WaveformPlotterView {
             let (primary_slice, primary_ts): (Vec<f64>, Vec<u64>) = primary_ch
                 .map(slice_for)
                 .unwrap_or_else(|| (Vec::new(), Vec::new()));
-            // Decoupled 1024-point FFT window so X-zoom never collapses frequency resolution!
             let primary_fft_window: Vec<f64> = primary_ch
                 .map(|c| c.transformed_recent_window(self.pan_offset_pts, FFT_WINDOW_POINTS))
                 .unwrap_or_default();
 
-            let visible_slices: Vec<(String, Hsla, Vec<f64>)> = chs
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.visible && c.matches_source_filter(src_filter.as_deref()))
-                .map(|(idx, c)| {
-                    let col = if is_dark {
-                        c.color
-                    } else {
-                        gpui::rgb(CHANNEL_COLORS_LIGHT[idx % CHANNEL_COLORS_LIGHT.len()]).into()
+            let (visible_slices, paint_traces, time_axis_labels) =
+                if self.x_axis_mode == XAxisMode::ByTimeMs {
+                    let latest_ts = chs
+                        .iter()
+                        .filter(|c| c.visible && c.matches_source_filter(src_filter.as_deref()))
+                        .filter_map(|c| c.timestamps_ms.back().copied())
+                        .max()
+                        .unwrap_or(0);
+                    let t_end = latest_ts.saturating_sub(self.pan_offset_ms);
+                    let t_start = t_end.saturating_sub(time_span_ms);
+                    let mut vis_sl = Vec::new();
+                    let mut traces = Vec::new();
+                    for (idx, c) in chs.iter().enumerate() {
+                        if !c.visible || !c.matches_source_filter(src_filter.as_deref()) {
+                            continue;
+                        }
+                        let col = if is_dark {
+                            c.color
+                        } else {
+                            gpui::rgb(CHANNEL_COLORS_LIGHT[idx % CHANNEL_COLORS_LIGHT.len()]).into()
+                        };
+                        let disp = if collapse_prefix && !c.raw_channel.is_empty() {
+                            c.raw_channel.clone()
+                        } else {
+                            c.name.clone()
+                        };
+                        let timed = extract_time_window(
+                            &c.values,
+                            &c.timestamps_ms,
+                            c.y_scale,
+                            c.y_offset,
+                            t_start,
+                            t_end,
+                        );
+                        if timed.len() >= 2 {
+                            let vals_only: Vec<f64> = timed.iter().map(|(_, v)| *v).collect();
+                            let dec = decimate_minmax_timed(&timed, t_start, t_end, 600);
+                            vis_sl.push((disp.clone(), col, vals_only));
+                            traces.push((disp, col, dec));
+                        }
+                    }
+                    let fmt_rel = |offset_ms: u64| -> String {
+                        if offset_ms == 0 {
+                            "0.0s".into()
+                        } else if offset_ms >= 1000 {
+                            format!("-{:.2}s", offset_ms as f64 / 1000.0)
+                        } else {
+                            format!("-{}ms", offset_ms)
+                        }
                     };
-                    let disp = if collapse_prefix && !c.raw_channel.is_empty() {
-                        c.raw_channel.clone()
-                    } else {
-                        c.name.clone()
-                    };
-                    (disp, col, slice_for(c).0)
-                })
-                .filter(|(_, _, sl)| sl.len() >= 2)
-                .collect();
+                    let labels = Some((
+                        fmt_rel(self.pan_offset_ms + time_span_ms),
+                        fmt_rel(self.pan_offset_ms + time_span_ms / 2),
+                        fmt_rel(self.pan_offset_ms),
+                    ));
+                    (vis_sl, traces, labels)
+                } else {
+                    let vis_sl: Vec<(String, Hsla, Vec<f64>)> = chs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.visible && c.matches_source_filter(src_filter.as_deref()))
+                        .map(|(idx, c)| {
+                            let col = if is_dark {
+                                c.color
+                            } else {
+                                gpui::rgb(CHANNEL_COLORS_LIGHT[idx % CHANNEL_COLORS_LIGHT.len()])
+                                    .into()
+                            };
+                            let disp = if collapse_prefix && !c.raw_channel.is_empty() {
+                                c.raw_channel.clone()
+                            } else {
+                                c.name.clone()
+                            };
+                            (disp, col, slice_for(c).0)
+                        })
+                        .filter(|(_, _, sl)| sl.len() >= 2)
+                        .collect();
+                    let traces: Vec<(String, Hsla, Vec<(f32, f64)>)> = vis_sl
+                        .iter()
+                        .map(|(n, col, sl)| (n.clone(), *col, decimate_minmax_indexed(sl, 600)))
+                        .collect();
+                    (vis_sl, traces, None)
+                };
 
             (
                 summaries,
@@ -1672,10 +2007,12 @@ impl Render for WaveformPlotterView {
                 primary_fft_window,
                 primary_ts,
                 visible_slices,
+                paint_traces,
+                time_axis_labels,
             )
         };
 
-        let (raw_y_min, raw_y_max) = if self.auto_scale {
+        let auto_y_range = {
             let mut lo = f64::INFINITY;
             let mut hi = f64::NEG_INFINITY;
             for (_, _, sl) in &visible_slices {
@@ -1694,8 +2031,14 @@ impl Render for WaveformPlotterView {
                 let pad = (hi - lo) * 0.12;
                 (lo - pad, hi + pad)
             }
-        } else {
-            (-15.0, 15.0)
+        };
+        if !visible_slices.is_empty() {
+            self.last_auto_y_range = auto_y_range;
+        }
+        let (raw_y_min, raw_y_max) = match self.y_axis_mode {
+            YAxisMode::Auto => auto_y_range,
+            YAxisMode::Locked => self.y_locked_range,
+            YAxisMode::Custom => self.y_custom_range,
         };
         let y_mid = (raw_y_min + raw_y_max) * 0.5;
         let half_span =
@@ -1741,18 +2084,51 @@ impl Render for WaveformPlotterView {
         let fft_bins_snapshot = self.cached_fft_bins.clone();
 
         let hover_readout: Option<String> = self.hover_nx.and_then(|nx| {
-            if visible_slices.is_empty() {
+            if paint_traces.is_empty() {
                 return None;
             }
             let mut parts = Vec::new();
-            for (name, _, sl) in visible_slices.iter().take(4) {
-                let idx = ((nx * (sl.len() - 1) as f32).round() as usize).min(sl.len() - 1);
-                parts.push(format!("{}={:+.2}", name, sl[idx]));
+            if self.x_axis_mode == XAxisMode::ByTimeMs {
+                let rel_ms =
+                    self.pan_offset_ms as f64 + ((1.0 - nx as f64) * time_span_ms as f64);
+                parts.push(format!("t=-{:.2}s", rel_ms / 1000.0));
             }
-            Some(parts.join("  "))
+            for (name, _, tr) in paint_traces.iter().take(4) {
+                if let Some(val) = sample_value_at_nx(tr, nx) {
+                    parts.push(format!("{}={:+.2}", name, val));
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("  "))
+            }
         });
 
         let cursor_delta_str: Option<String> = match (self.cursor_a_nx, self.cursor_b_nx) {
+            (Some(a), Some(b)) if self.x_axis_mode == XAxisMode::ByTimeMs => {
+                let dt_ms = ((b - a).abs() as f64) * (time_span_ms as f64);
+                let freq_hz = if dt_ms > 1e-3 { 1000.0 / dt_ms } else { 0.0 };
+                let primary_tr = paint_traces
+                    .iter()
+                    .find(|(n, _, _)| n == &primary_name || primary_name.ends_with(n))
+                    .or_else(|| paint_traces.first());
+                let dy_txt = primary_tr
+                    .and_then(|(_, _, tr)| {
+                        let va = sample_value_at_nx(tr, a)?;
+                        let vb = sample_value_at_nx(tr, b)?;
+                        Some(format!("{:+.3}", vb - va))
+                    })
+                    .unwrap_or_else(|| "--".into());
+                Some(format!(
+                    "{} A/B (时间轴)  |  Δt = {:.1} ms ({:.2} Hz)  |  ΔY({}) = {}",
+                    loc_text("游标", "游標", "Cursors"),
+                    dt_ms,
+                    freq_hz,
+                    primary_name,
+                    dy_txt
+                ))
+            }
             (Some(a), Some(b)) => compute_cursor_delta(&primary_slice, a, b, eff_fs_hz).map(
                 |(ia, ib, fallback_dt_ms, fallback_freq_hz, dy)| {
                     let (dt_ms, freq_hz) = match (primary_ts.get(ia), primary_ts.get(ib)) {
@@ -1783,7 +2159,7 @@ impl Render for WaveformPlotterView {
                     loc_text("游标", "游標", "Cursor"),
                     ia,
                     primary_slice[ia],
-                    loc_text("请再点击或右键放置游标 B", "請再點擊或右鍵放置游標 B", "Click or RClick to place Cursor B")
+                    loc_text("请再点击或右键放置游标 B", "請再點擊或右鍵放置游标 B", "Click or RClick to place Cursor B")
                 ))
             }
             _ => None,
@@ -1806,11 +2182,6 @@ impl Render for WaveformPlotterView {
             } else {
                 None
             };
-
-        let paint_traces: Vec<(String, Hsla, Vec<(f32, f64)>)> = visible_slices
-            .into_iter()
-            .map(|(n, col, sl)| (n, col, decimate_minmax_indexed(&sl, 600)))
-            .collect();
 
         // Keep source dropdown items dynamically synced with active Serial/RTT/TCP/UDP/ELF sources
         let mut desired_src_items = Vec::with_capacity(available_sources.len() + 1);
@@ -1974,6 +2345,7 @@ impl Render for WaveformPlotterView {
                             y_min,
                             y_mid,
                             y_max,
+                            time_axis_labels,
                             hover_readout,
                             sem,
                             bg,
