@@ -162,6 +162,7 @@ jobs:
             libudev-dev \
             libusb-1.0-0-dev \
             libhidapi-dev \
+            libdbus-1-dev \
             dpkg \
             fakeroot \
             file \

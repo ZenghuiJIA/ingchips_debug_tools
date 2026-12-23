@@ -5,12 +5,13 @@ use gpui::{div, prelude::*, ClipboardItem, Context, Entity, Hsla, Subscription, 
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::InputState,
     select::{Select, SelectEvent, SelectState},
     tag::Tag,
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
     StyledExt as _,
 };
-use hil_desktop_core::{BackendEvent, DesktopBackend, SerialOpenOptions};
+use hil_desktop_core::{BackendEvent, BleCalcInput, DesktopBackend, SerialOpenOptions};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,14 @@ const MAX_H4_FRAME_PAYLOAD: usize = 4096;
 pub(crate) enum BleProtocolMode {
     HciH4,
     TwoWireDtm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BleSubTab {
+    Central,
+    RfHci,
+    AdvTools,
+    ParamCalc,
 }
 
 #[derive(Debug, Clone)]
@@ -234,7 +243,9 @@ pub(crate) fn consume_hci_h4_stream(st: &mut BleRxShared, ts_us: u64) {
 }
 
 pub struct BleRfHciConsoleView {
-    backend: DesktopBackend,
+    pub(super) backend: DesktopBackend,
+    pub(super) sub_tab: BleSubTab,
+    pub(super) hci_decode_view: bool,
     ports: Vec<String>,
     selected_port_idx: usize,
     leased_port: Option<String>,
@@ -245,8 +256,8 @@ pub struct BleRfHciConsoleView {
     phy_idx: usize,
     payload_idx: usize,
     len_idx: usize,
-    hci_frames: Vec<PcapRecord>,
-    logs: Vec<String>,
+    pub(super) hci_frames: Vec<PcapRecord>,
+    pub(super) logs: Vec<String>,
     last_rx_packets: Option<u16>,
     last_status_label: String,
     clock: MonotonicEpochClock,
@@ -257,6 +268,21 @@ pub struct BleRfHciConsoleView {
     phy_select: Entity<SelectState<Vec<String>>>,
     payload_select: Entity<SelectState<Vec<String>>>,
     len_select: Entity<SelectState<Vec<String>>>,
+    pub(super) central_filter_input: Entity<InputState>,
+    pub(super) central_min_rssi: Option<i16>,
+    pub(super) selected_ble_device_id: Option<String>,
+    pub(super) selected_gatt_char: Option<(String, String)>,
+    pub(super) gatt_write_input: Entity<InputState>,
+    pub(super) gatt_write_hex: bool,
+    pub(super) adv_decode_input: Entity<InputState>,
+    pub(super) adv_build_name_input: Entity<InputState>,
+    pub(super) adv_build_uuids_input: Entity<InputState>,
+    pub(super) adv_build_cid_input: Entity<InputState>,
+    pub(super) adv_build_mfg_input: Entity<InputState>,
+    pub(super) adv_build_flags_on: bool,
+    pub(super) adv_build_extended: bool,
+    pub(super) adv_build_tx_power: Option<i8>,
+    pub(super) calc_input: BleCalcInput,
     _rx_sub_id: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -312,6 +338,39 @@ impl BleRfHciConsoleView {
         let len_items: Vec<String> = BLE_LENGTHS.iter().map(|l| format!("{} B", l)).collect();
         let len_select = cx.new(|cx| {
             SelectState::new(len_items, Some(IndexPath::default().row(2)), window, cx)
+        });
+        let central_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("过滤名称 / MAC / 厂商 / UUID...")
+        });
+        let gatt_write_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("01 02 03")
+                .placeholder("输入要写入特征的 HEX (如 01 02) 或 UTF-8 文本...")
+        });
+        let adv_decode_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("02 01 06 05 03 0F 18 E0 FF 08 09 49 4E 47 5F 42 4C 45 05 FF AC 06 01 02")
+                .placeholder("粘贴 BLE 广播包原始 HEX 字节流...")
+        });
+        let adv_build_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("ING_BLE")
+                .placeholder("广播本地名称 (如 ING_BLE)")
+        });
+        let adv_build_uuids_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("180F, FFE0")
+                .placeholder("16-bit Service UUID 逗号分隔 (如 180F, FFE0)")
+        });
+        let adv_build_cid_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("0x06AC")
+                .placeholder("Company ID")
+        });
+        let adv_build_mfg_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("01 02")
+                .placeholder("厂商载荷 HEX (如 01 02)")
         });
 
         let port_sub = cx.subscribe_in(
@@ -445,10 +504,17 @@ impl BleRfHciConsoleView {
         });
 
         let poll_ref = Arc::clone(&rx_shared);
+        let ble_central_poll = Arc::clone(&backend.ble_central);
+        let mut last_ble_rev = ble_central_poll.revision();
         cx.spawn(async move |view, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
+            let cur_ble_rev = ble_central_poll.revision();
+            let ble_changed = cur_ble_rev != last_ble_rev;
+            if ble_changed {
+                last_ble_rev = cur_ble_rev;
+            }
             let pending = {
                 let Ok(mut st) = poll_ref.lock() else {
                     break;
@@ -465,6 +531,12 @@ impl BleRfHciConsoleView {
                     ))
                 }
             };
+            if pending.is_none() && ble_changed {
+                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+                continue;
+            }
             if let Some((new_logs, mut new_frames, rx_pkts, status)) = pending {
                 let alive = view
                     .update(cx, |v, cx| {
@@ -501,6 +573,8 @@ impl BleRfHciConsoleView {
 
         Self {
             backend,
+            sub_tab: BleSubTab::Central,
+            hci_decode_view: true,
             ports,
             selected_port_idx: 0,
             leased_port: None,
@@ -528,6 +602,21 @@ impl BleRfHciConsoleView {
             phy_select,
             payload_select,
             len_select,
+            central_filter_input,
+            central_min_rssi: None,
+            selected_ble_device_id: None,
+            selected_gatt_char: None,
+            gatt_write_input,
+            gatt_write_hex: true,
+            adv_decode_input,
+            adv_build_name_input,
+            adv_build_uuids_input,
+            adv_build_cid_input,
+            adv_build_mfg_input,
+            adv_build_flags_on: true,
+            adv_build_extended: false,
+            adv_build_tx_power: Some(0),
+            calc_input: BleCalcInput::default(),
             _rx_sub_id: sub_id,
             _subscriptions: vec![port_sub, baud_sub, phy_sub, payload_sub, len_sub],
         }
@@ -780,8 +869,21 @@ impl BleRfHciConsoleView {
             self.last_rx_packets = st.last_rx_packets;
         }
         let pcap = Self::build_pcap_bytes(&self.hci_frames);
+        self.sub_tab = BleSubTab::RfHci;
+        self.hci_decode_view = true;
         cx.notify();
         (self.hci_frames.len(), self.last_rx_packets.unwrap_or(0) as usize, pcap.len())
+    }
+
+    #[cfg(test)]
+    pub fn test_cycle_all_4_subtabs(&mut self, sub_idx: usize, cx: &mut Context<Self>) {
+        self.sub_tab = match sub_idx % 4 {
+            0 => BleSubTab::Central,
+            1 => BleSubTab::RfHci,
+            2 => BleSubTab::AdvTools,
+            _ => BleSubTab::ParamCalc,
+        };
+        cx.notify();
     }
 }
 
@@ -800,7 +902,7 @@ impl Render for BleRfHciConsoleView {
                 s.set_selected_index(Some(IndexPath::default().row(sel)), window, cx);
             });
         }
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let sem = SemanticColors::for_theme(theme.mode.is_dark());
         let blue: Hsla = sem.info;
         let phys = [
@@ -866,18 +968,18 @@ impl Render for BleRfHciConsoleView {
                             .child(
                                 v_flex()
                                     .child(div().text_sm().font_bold().child(loc_text(
-                                        "BLE RF 射频定频 & HCI / 2-Wire DTM 控制台",
-                                        "BLE RF 射頻定頻 & HCI / 2-Wire DTM 控制台",
-                                        "BLE RF DTM & HCI Console",
+                                        "BLE 综合调试工作台 (Central / RF-HCI / 广播构造 / 参数计算)",
+                                        "BLE 綜合調試工作台 (Central / RF-HCI / 廣播構造 / 參數計算)",
+                                        "BLE Workbench (Central / RF-HCI / ADV / Calculator)",
                                     )))
                                     .child(
                                         div()
                                             .text_size(rem_px(11.))
                                             .text_color(theme.muted_foreground)
                                             .child(loc_text(
-                                                "独占串口租约隔离二进制流 · 支持 HCI H4 (含 BLE 5.2+ ISO) 与 2-Wire DTM 单调微秒级 PCAP",
-                                                "獨佔序列埠租約隔離二進位流 · 支援 HCI H4 (含 BLE 5.2+ ISO) 與 2-Wire DTM 單調微秒級 PCAP",
-                                                "Exclusive port lease · HCI H4 (incl. BLE 5.2+ ISO) & 2-Wire DTM with monotonic PCAP",
+                                                "纯 Rust 惰性本机蓝牙 Central · HCI/L2CAP/ATT 实时解码 · 广播 C 数组生成 · Core Spec 吞吐计算",
+                                                "純 Rust 惰性本機藍牙 Central · HCI/L2CAP/ATT 即時解碼 · 廣播 C 陣列生成 · Core Spec 吞吐計算",
+                                                "Lazy pure-Rust BLE Central · Live HCI/ATT Dissector · ADV C-Array Builder · Throughput Calculator",
                                             )),
                                     ),
                             ),
@@ -956,6 +1058,22 @@ impl Render for BleRfHciConsoleView {
                             }),
                     ),
             )
+            .child(self.render_subtab_bar(cx))
+            .when(self.sub_tab == BleSubTab::Central, |root| {
+                root.child(self.render_central_panel(cx))
+            })
+            .when(self.sub_tab == BleSubTab::AdvTools, |root| {
+                root.child(self.render_adv_tools_panel(cx))
+            })
+            .when(self.sub_tab == BleSubTab::ParamCalc, |root| {
+                root.child(self.render_param_calc_panel(cx))
+            })
+            .when(self.sub_tab == BleSubTab::RfHci, |root| {
+                root.child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_3()
             .child(
                 h_flex()
                     .gap_2()
@@ -1279,6 +1397,20 @@ impl Render for BleRfHciConsoleView {
                     )
                     .child(div().flex_1())
                     .child(
+                        Button::new("ble-hci-decode-toggle")
+                            .xsmall()
+                            .when(self.hci_decode_view, |b| b.primary())
+                            .label(if self.hci_decode_view {
+                                "协议解码视图"
+                            } else {
+                                "原始日志视图"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hci_decode_view = !this.hci_decode_view;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("ble-copy")
                             .xsmall()
                             .ghost()
@@ -1325,11 +1457,19 @@ impl Render for BleRfHciConsoleView {
                     .bg(theme.secondary)
                     .font_family(theme.mono_font_family.clone())
                     .overflow_y_scroll()
-                    .child(
+                    .child(if self.hci_decode_view && !self.hci_frames.is_empty() {
+                        v_flex()
+                            .gap_1p5()
+                            .children(self.render_hci_decoded_rows(cx))
+                            .into_any_element()
+                    } else {
                         v_flex()
                             .gap_1()
-                            .children(self.logs.iter().map(|l| div().text_xs().child(l.clone()))),
-                    ),
+                            .children(self.logs.iter().map(|l| div().text_xs().child(l.clone())))
+                            .into_any_element()
+                    }),
             )
+                )
+            })
     }
 }

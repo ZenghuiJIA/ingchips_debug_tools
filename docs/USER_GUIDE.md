@@ -100,12 +100,23 @@
 
 ---
 
-### 2.3 BLE RF / HCI 控制台
-**适用场景**：蓝牙低功耗（BLE）产测与射频指标调试。
-- **双协议模式**：
-  - **2-Wire DTM**：符合蓝牙核心规范 1M PHY、信道 `0..=39`（2402–2480 MHz）、包长 `0..=63 B`、载荷 `0..=3`（PRBS9 / 0x0F / 0x55 / PRBS15），严格校验范围防止静默截断；
-  - **HCI H4**：支持标准 BLE HCI 帧（Command/ACL/SCO/Event/BLE 5.2 ISO），支持 `1M / 2M / Coded` PHY 与最长 `255 B` 定频收发。
-- **真实收包计数与抓包导出**：`Test End` 严格解析控制器返回的 2-Wire 计包报告或 HCI `Command Complete (0x201F)` 计数值，支持一键导出标准 **Wireshark PCAP**（LinkType 201）文件。
+### 2.3 BLE 综合调试工作台（Central / RF-HCI / 广播构造 / 参数计算）
+**适用场景**：PC 本机零硬件扫描与 GATT 调试、BLE 广播包解析与 SDK 代码生成、蓝牙产测射频定频、HCI/ATT 实时解码与连接参数合规评估。
+
+工作台顶部提供 **4 个纯 Rust 子标签页**（蓝牙 Central 采用惰性单线程设计，启动零内存/零线程开销）：
+1. **蓝牙 Central（扫描 / GATT）**：
+   - 直接调用电脑本机蓝牙（Windows WinRT / Linux BlueZ），支持名称/MAC/厂商/UUID 关键字过滤与 RSSI 门槛过滤；
+   - 点击设备支持一键 **「推 RSSI 入波形」**，点击 **「连接」** 自动枚举 GATT Service / Characteristic 树（附 SIG 标准 UUID 名称与 `RD/WR/WNR/NTF/IND` 权限徽章）；
+   - 支持 HEX / UTF-8 读写（`Write Req` / `Write NoRsp`）、Notify/Indicate 订阅、实时速率（`KB/s`）统计，以及一键 **「Notify → 波形」** 直接把无线传感器数据绘入示波器。
+2. **RF / HCI 控制台**：
+   - **2-Wire DTM**：符合蓝牙核心规范 1M PHY、信道 `0..=39`（2402–2480 MHz）、包长 `0..=63 B`、载荷 `0..=3`（PRBS9 / 0x0F / 0x55 / PRBS15）；
+   - **HCI H4**：支持标准 BLE HCI 帧（含 BLE 5.2 ISO）、`1M / 2M / Coded` PHY 与最长 `255 B` 定频收发；
+   - **实时协议解码视图**：在日志区一键切换「协议解码视图 / 原始日志视图」，内嵌逐层解析 HCI / L2CAP / ATT / SMP 并附带中文错误码原因与排查建议，支持导出标准 **Wireshark PCAP**（LinkType 201）。
+3. **广播包解析 & 构造**：
+   - 左侧离线解码任意十六进制 AD 广播包（自动识别 Flags、16/128-bit UUID、名称、厂商 ID 与 **Apple iBeacon**）；
+   - 右侧可视化拼装传统（31B）/ 扩展（255B）广播载荷并实时检测超限，一键复制 HEX 或 **`static const uint8_t adv_data[]` C 语言数组**。
+4. **连接参数 & 吞吐计算**：
+   - 内置高速透传 / 低功耗传感 / 远距离 Coded S=8 / iOS 兼容 4 套场景预设，实时校验 Bluetooth Core Spec 合规性（如 `Supervision Timeout > (1 + Latency) × CI × 2`），输出单包空中耗时（µs）、射频占空比与理论最大应用吞吐率（`kbps` / `KB/s`）。
 
 ---
 

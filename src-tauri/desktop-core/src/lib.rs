@@ -1,4 +1,6 @@
 pub mod backend;
+pub mod ble_central;
+pub mod ble_protocol;
 pub mod checksum;
 pub mod config;
 pub mod config_store;
@@ -17,6 +19,17 @@ pub mod telemetry;
 pub mod workspace_ctx;
 
 pub use backend::DesktopBackend;
+pub use ble_central::{
+    BleCentralService, BleCentralSnapshot, BleGattChar, BleGattLogEntry, BleGattService,
+    BleScannedDevice, BLE_GATT_WAVE_PORT, BLE_RSSI_WAVE_PORT,
+};
+pub use ble_protocol::{
+    att_error_reason, build_ad_payload, decode_ad_structures, decode_hci_h4_packet,
+    evaluate_ble_connection_params, format_hex_spaced, format_short_uuid, hci_error_reason,
+    lookup_company_name, lookup_gatt_uuid_name, parse_hex_bytes_flexible, smp_error_reason,
+    AdBuildInput, AdBuildOutput, BleCalcInput, BleCalcReport, BlePhyKind, DecodedAdField,
+    DecodedHciPacket,
+};
 pub use config::{
     AppConfig, PersistedCommandGroup, PersistedCommandGroupItem, PersistedControlWidget,
     PersistedHighlightRule, PersistedProtoField, PersistedTriggerRule, PersistedWatchVar,

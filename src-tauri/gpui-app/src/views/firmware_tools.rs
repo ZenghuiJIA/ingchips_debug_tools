@@ -1,5 +1,7 @@
 #[path = "firmware/ble_rf_console.rs"]
 mod ble_rf_console;
+#[path = "firmware/ble_workbench_panels.rs"]
+mod ble_workbench_panels;
 #[path = "firmware/image_merger.rs"]
 mod image_merger;
 #[path = "firmware/resource_analyzer.rs"]

@@ -1,3 +1,4 @@
+use crate::ble_central::BleCentralService;
 use crate::config_store::ConfigStore;
 use crate::daemon::DaemonClient;
 use crate::desktop_bridge::DesktopBridgeServer;
@@ -20,6 +21,7 @@ pub struct DesktopBackend {
     pub live_watch: Arc<LiveWatchService>,
     pub serial: Arc<SerialService>,
     pub network: Arc<NetworkService>,
+    pub ble_central: Arc<BleCentralService>,
     pub daemon: Arc<DaemonClient>,
     pub debug_probe: Arc<DebugProbeManager>,
     pub bridge: Arc<DesktopBridgeServer>,
@@ -43,6 +45,10 @@ impl DesktopBackend {
             Arc::clone(&telemetry),
         ));
         let network = Arc::new(NetworkService::with_telemetry(
+            events.clone(),
+            Arc::clone(&telemetry),
+        ));
+        let ble_central = Arc::new(BleCentralService::new(
             events.clone(),
             Arc::clone(&telemetry),
         ));
@@ -77,6 +83,7 @@ impl DesktopBackend {
             live_watch,
             serial,
             network,
+            ble_central,
             daemon,
             debug_probe,
             bridge,
@@ -118,6 +125,7 @@ impl DesktopBackend {
         self.debug_probe.stop_native_rtt();
         self.debug_probe.release_native_probe();
         self.network.stop_all();
+        self.ble_central.shutdown();
         self.serial.close_all();
         self.daemon.stop();
     }

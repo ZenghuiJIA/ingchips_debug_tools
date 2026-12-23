@@ -1313,7 +1313,7 @@ mod tests {
         std::fs::write(&seg2, vec![0x22u8; 48]).unwrap();
         std::fs::write(&elf_path, build_minimal_arm_elf32()).unwrap();
 
-        // 1. BLE RF / HCI Console: mode switch, H4 Event+ACL framing, LE Test End packet count & PCAP export
+        // 1. BLE Workbench: all 4 subtabs (Central, RF/HCI + Live Dissector, ADV Decoder/Builder, Conn Param Calc)
         app_entity.update(cx, |app, cx| {
             app.select_tab(AppTab::BleRf, cx);
             let (frames, rx_pkts, pcap_len) =
@@ -1323,6 +1323,13 @@ mod tests {
             assert!(pcap_len > 24, "Expected non-empty Wireshark PCAP header + records");
         });
         cx.run_until_parked();
+        for sub_idx in 0..4 {
+            app_entity.update(cx, |app, cx| {
+                app.ble_rf
+                    .update(cx, |v, cx| v.test_cycle_all_4_subtabs(sub_idx, cx));
+            });
+            cx.run_until_parked();
+        }
 
         // 2. SWD Flasher: strict hex addr, readout length, dual-track backend mode & erase double-confirm guard
         app_entity.update_in(cx, |app, window, cx| {

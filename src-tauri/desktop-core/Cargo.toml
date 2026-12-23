@@ -20,6 +20,10 @@ object = { version = "0.36", features = ["read"] }
 gimli = "0.31"
 addr2line = "0.24"
 probe-rs = { version = "0.27", default-features = false }
+btleplug = "0.11"
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+futures = "0.3"
+uuid = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
