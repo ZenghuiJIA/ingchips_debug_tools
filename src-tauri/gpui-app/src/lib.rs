@@ -313,6 +313,213 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[gpui::test]
+    fn gpui_waveform_multisource_tcp_udp_serial_rtt_elf_and_axes_e2e(cx: &mut TestAppContext) {
+        use hil_desktop_core::{
+            event_bus::{WaveformPoint, WaveformPointsEvent},
+            BackendEvent, NetworkSessionConfig, NetworkTransportKind, StreamTelemetryDecoder,
+            TelemetryParserMode, TelemetrySourceKind, WatchVarType, SWD_ELF_SOURCE_PORT,
+        };
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream, UdpSocket};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        // 1. Clean empty state on startup: ZERO fake `[SIM]` startup channels!
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Plotter, cx);
+            app.plotter.read_with(cx, |plot, _| {
+                assert_eq!(
+                    plot.channel_count(),
+                    0,
+                    "Waveform plotter must start empty without misleading [SIM] channels"
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        // 2. Real UDP local socket (no trailing '\n') + FireWater mode via unified TelemetryRouter
+        let probe_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = probe_udp.local_addr().unwrap().port();
+        drop(probe_udp);
+        let udp_sid = backend
+            .network
+            .start_session(
+                NetworkSessionConfig {
+                    kind: NetworkTransportKind::Udp,
+                    endpoint: format!("127.0.0.1:{}", udp_port),
+                    udp_target: None,
+                },
+                "UDP#1".into(),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+        backend
+            .telemetry
+            .set_source_mode("UDP#1", TelemetryParserMode::FireWater);
+
+        // 3. Real TCP local socket + JustFloat binary mode via unified TelemetryRouter
+        let probe_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = probe_tcp.local_addr().unwrap().port();
+        drop(probe_tcp);
+        let tcp_sid = backend
+            .network
+            .start_session(
+                NetworkSessionConfig {
+                    kind: NetworkTransportKind::TcpServer,
+                    endpoint: format!("127.0.0.1:{}", tcp_port),
+                    udp_target: None,
+                },
+                "TCP#2".into(),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+        backend
+            .telemetry
+            .set_source_mode("TCP#2", TelemetryParserMode::JustFloat);
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        // Send 2 real UDP datagrams (without '\n')
+        let udp_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_sender
+            .send_to(b"udp_vbus:3.31, udp_temp:28.4", format!("127.0.0.1:{}", udp_port))
+            .unwrap();
+        udp_sender
+            .send_to(b"udp_vbus:3.33, udp_temp:28.6", format!("127.0.0.1:{}", udp_port))
+            .unwrap();
+
+        // Send 2 real TCP JustFloat binary frames (2 floats + 00 00 80 7F tail)
+        let mut tcp_cli = TcpStream::connect(format!("127.0.0.1:{}", tcp_port)).unwrap();
+        let mut jf_pkt = Vec::new();
+        for &(a, b) in &[(100.5f32, 200.25f32), (105.0f32, 198.75f32)] {
+            jf_pkt.extend_from_slice(&a.to_le_bytes());
+            jf_pkt.extend_from_slice(&b.to_le_bytes());
+            jf_pkt.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        }
+        tcp_cli.write_all(&jf_pkt).unwrap();
+        tcp_cli.flush().unwrap();
+
+        // 4. Virtual Serial VCOM0 -> VCOM1 loopback
+        backend.serial.open("VCOM0", 115200, false).unwrap();
+        backend.serial.open("VCOM1", 115200, false).unwrap();
+        backend
+            .serial
+            .send("VCOM0", b"ser_adc:1024\r\nser_adc:2048\r\n")
+            .unwrap();
+
+        // 5. Native RTT binary JustFloat through shared StreamTelemetryDecoder
+        backend
+            .telemetry
+            .register_source("RTT#3", TelemetrySourceKind::Rtt);
+        backend
+            .telemetry
+            .set_source_mode("RTT#3", TelemetryParserMode::JustFloat);
+        let mut rtt_dec = StreamTelemetryDecoder::new();
+        let rtt_cfg = backend.telemetry.effective_config("RTT#3");
+        rtt_dec.feed("RTT#3", &jf_pkt, None, 1000, &rtt_cfg, &backend.events, false);
+
+        // Wait for async TCP Server & VCOM loopback threads to ingest & emit before testing
+        // that ELF Live Watch still bypasses `telemetry.set_global_enabled(false)`!
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        backend.events.flush();
+
+        // 6. Zero-protocol SWD/ELF Live Watch: shared across Waveform & Memory, bypasses TelemetryRouter!
+        backend.telemetry.set_global_enabled(false); // Even if stream telemetry is disabled...
+        assert!(backend
+            .live_watch
+            .add_entry("g_pid.output".into(), 0x2000_0100, WatchVarType::F32Le));
+        assert_eq!(backend.live_watch.snapshot().entries.len(), 1);
+        backend.events.emit(BackendEvent::WaveformPoints(
+            WaveformPointsEvent {
+                port: SWD_ELF_SOURCE_PORT.into(),
+                points: vec![
+                    WaveformPoint {
+                        channel: "SWD:g_pid.output".into(),
+                        value: 42.5,
+                        timestamp_ms: 1000,
+                    },
+                    WaveformPoint {
+                        channel: "SWD:g_pid.output".into(),
+                        value: 55.0,
+                        timestamp_ms: 1200,
+                    },
+                ],
+            },
+        ));
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        backend.events.flush();
+
+        // Verify active sources registered in TelemetryRouter + all 5 real source channels rendered cleanly
+        let active_srcs = backend.telemetry.active_sources();
+        assert!(active_srcs.iter().any(|s| s.source_id == "UDP#1"));
+        assert!(active_srcs.iter().any(|s| s.source_id == "TCP#2"));
+        assert!(active_srcs.iter().any(|s| s.source_id == "RTT#3"));
+        assert!(active_srcs.iter().any(|s| s.source_id == "VCOM1"));
+
+        app_entity.update(cx, |app, cx| {
+            app.plotter.update(cx, |plot, cx| {
+                let names = plot.test_channel_names();
+                assert!(
+                    names.iter().any(|n| n == "UDP#1:udp_vbus"),
+                    "Missing UDP channel, got {:?}",
+                    names
+                );
+                assert!(
+                    names.iter().any(|n| n == "TCP#2:JF1"),
+                    "Missing TCP JustFloat channel, got {:?}",
+                    names
+                );
+                assert!(
+                    names.iter().any(|n| n == "VCOM1:ser_adc"),
+                    "Missing Serial channel, got {:?}",
+                    names
+                );
+                assert!(
+                    names.iter().any(|n| n == "RTT#3:JF1"),
+                    "Missing RTT JustFloat channel, got {:?}",
+                    names
+                );
+                assert!(
+                    names.iter().any(|n| n == "SWD:g_pid.output"),
+                    "Missing Zero-Protocol ELF SWD channel, got {:?}",
+                    names
+                );
+                assert!(
+                    !names.iter().any(|n| n.starts_with("[SIM]")),
+                    "Unexpected [SIM] channel present: {:?}",
+                    names
+                );
+
+                // Exercise ELF Direct-Watch panel + Real-Timestamp X-axis + Locked/Custom Y-axis + Stacked mode
+                plot.test_exercise_batch2_ui(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        app_entity.update(cx, |app, cx| {
+            app.plotter.update(cx, |plot, cx| {
+                plot.test_enable_custom_y_and_stacked(0.0, 4095.0, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Cleanup sockets & virtual ports
+        drop(tcp_cli);
+        backend.network.stop_session(udp_sid);
+        backend.network.stop_session(tcp_sid);
+        backend.serial.close_all();
+        backend.telemetry.unregister_source("RTT#3");
+    }
+
     #[test]
     fn multi_monitor_window_placement_clamps_4k_secondary_and_offscreen_fallback() {
         let displays = vec![

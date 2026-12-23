@@ -597,6 +597,33 @@ impl WaveformPlotterView {
         self.channels.lock().unwrap().len()
     }
 
+    #[cfg(test)]
+    pub fn test_channel_names(&self) -> Vec<String> {
+        self.channels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn test_exercise_batch2_ui(&mut self, cx: &mut Context<Self>) {
+        self.show_elf_panel = true;
+        self.x_axis_mode = XAxisMode::ByTimeMs;
+        self.y_axis_mode = YAxisMode::Locked;
+        self.y_locked_range = (0.0, 4095.0);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn test_enable_custom_y_and_stacked(&mut self, lo: f64, hi: f64, cx: &mut Context<Self>) {
+        self.y_axis_mode = YAxisMode::Custom;
+        self.y_custom_range = (lo, hi);
+        self.stacked_mode = true;
+        cx.notify();
+    }
+
     pub(super) fn effective_visible_pts(&self) -> usize {
         let window_sizes = [100usize, 300, 600, 1500, 3000];
         let base = window_sizes[self.window_points_idx % window_sizes.len()];
