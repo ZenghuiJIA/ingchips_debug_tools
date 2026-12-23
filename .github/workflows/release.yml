@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v1.5.2, optional on manual run)'
+        description: 'Release version tag (e.g. v1.5.3-rc.1, optional on manual run)'
         required: false
-        default: 'v1.5.2'
+        default: 'v1.5.3-rc.1'
         type: string
 
 permissions:
@@ -26,6 +26,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
       is_tag_push: ${{ steps.release.outputs.is_tag_push }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
     steps:
       - name: Resolve release version
         id: release
@@ -38,14 +39,20 @@ jobs:
             is_tag="true"
           fi
           if [[ -z "$tag" ]]; then
-            tag="v1.5.2"
+            tag="v1.5.3-rc.1"
           fi
           if [[ ! "$tag" =~ ^v ]]; then
             tag="v${tag}"
           fi
+          if [[ "$tag" == *-* ]]; then
+            is_pre="true"
+          else
+            is_pre="false"
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "is_tag_push=$is_tag" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_pre" >> "$GITHUB_OUTPUT"
 
   build-windows:
     needs: prepare
@@ -249,18 +256,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
           ls -lh artifacts/release-windows/ artifacts/release-linux/
           NOTES_FILE="docs/RELEASE_NOTES_${TAG}.md"
           if [[ ! -f "$NOTES_FILE" ]]; then
             NOTES_FILE="RELEASE_NOTES.md"
           fi
-          echo "Using release notes: $NOTES_FILE"
+          echo "Using release notes: $NOTES_FILE (prerelease=$IS_PRERELEASE)"
+          PRE_FLAG=""
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRE_FLAG="--prerelease"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --notes-file "$NOTES_FILE" $PRE_FLAG
             gh release upload "$TAG" artifacts/release-windows/* artifacts/release-linux/* --clobber
           else
             gh release create "$TAG" artifacts/release-windows/* artifacts/release-linux/* \
               --title "AI-HIL Debugger (GPUI Native) $TAG" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE" $PRE_FLAG
           fi

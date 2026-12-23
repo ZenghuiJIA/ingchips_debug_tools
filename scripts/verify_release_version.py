@@ -15,11 +15,13 @@ def check_toml_version(relative: str, expected: str) -> None:
 
 def main() -> int:
     if len(sys.argv) != 2:
-        raise SystemExit("usage: verify_release_version.py vX.Y.Z")
+        raise SystemExit("usage: verify_release_version.py vX.Y.Z[-rc.N]")
     tag = sys.argv[1]
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-        raise SystemExit(f"Invalid release tag: {tag!r}; expected vX.Y.Z")
-    version = tag[1:]
+    m_tag = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.]+)?", tag)
+    if not m_tag:
+        raise SystemExit(f"Invalid release tag: {tag!r}; expected vX.Y.Z or vX.Y.Z-rc.N")
+    # WiX MSI / NSIS require numeric Major.Minor.Patch (no -rc suffix) in Cargo.toml & Packager.toml
+    version = m_tag.group(1)
 
     for relative in (
         "src-tauri/gpui-app/Cargo.toml",

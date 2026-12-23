@@ -1,6 +1,6 @@
 [package]
 name = "ai-hil-debugger-gpui"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Lightweight Native Rust GPUI + gpui-component UI for AI-HIL Embedded Debugger"

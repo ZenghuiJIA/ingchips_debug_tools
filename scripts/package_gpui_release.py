@@ -30,7 +30,7 @@ def resolve_version() -> str:
         if not arg.startswith("-") and arg.strip():
             v = arg.strip()
             return v if v.startswith("v") else f"v{v}"
-    return "v1.5.2"
+    return "v1.5.3-rc.1"
 
 
 def run(cmd: list[str], cwd: Path):
@@ -87,6 +87,7 @@ def generate_windows_update_manifest(
     and `.sha256` checksum files for NSIS and MSI installers."""
     tag = version_tag if version_tag.startswith("v") else f"v{version_tag}"
     ver_num = tag.lstrip("vV")
+    base_ver = ver_num.split("-", 1)[0]
     base_dl = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
 
     def make_asset_entry(path: Path) -> dict:
@@ -99,7 +100,7 @@ def generate_windows_update_manifest(
         }
 
     nsis_candidates = sorted(
-        installers_dir.glob(f"*{ver_num}*-setup.exe"),
+        installers_dir.glob(f"*{base_ver}*-setup.exe"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     ) or sorted(
@@ -108,7 +109,7 @@ def generate_windows_update_manifest(
         reverse=True,
     )
     msi_candidates = sorted(
-        installers_dir.glob(f"*{ver_num}*.msi"),
+        installers_dir.glob(f"*{base_ver}*.msi"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     ) or sorted(

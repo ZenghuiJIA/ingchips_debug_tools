@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ai-hil-debugger-gpui"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "encoding_rs",
  "gpui",
@@ -2997,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "hil-debug-core"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "hil-desktop-core"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "addr2line 0.24.2",
  "base64 0.22.1",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "hil-runtime"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "addr2line 0.24.2",
  "base64 0.22.1",
