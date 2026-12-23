@@ -31,6 +31,7 @@
 | **`hil_analyze`** | `capabilities` / **`resources`**（支持 `group_by`、`sort_by="total"\|"flash"\|"ram"\|"name"`、`min_bytes`、`top_n`、`filter_keyword`、`include_sections`、`include_symbols`）/ `symbols` / `functions` / `rtos` / `pc_trace` / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` | ELF/MAP 精细 Flash/RAM 占用剖析、符号定位、RTOS 识别与 PC 采样热点 |
 | **`hil_stream`** | `status` / `start_rtt` / `read_rtt` / `send_rtt` / `rtt_send_and_expect` / `stop_rtt` / `start_jscope` / `read_jscope` / `stop_jscope` | 原生 SWD SEGGER RTT 收发握手与 J-Scope 采样缓冲统计 |
 | **`hil_test`** | `validate` / `run` / `status` / `events` / `report` / `stop` | 自动化 HIL YAML/JSON 测试计划编排与报告查询 |
+| **`hil_ble`** | `adv_decode` / `adv_build` / `hci_decode` / `param_calc` / `dtm_encode` / `scan_start` / `scan_stop` / `devices` / `connect` / `disconnect` / `gatt_read` / `gatt_write` / `gatt_subscribe` | BLE 离线协议解码/广播构造/吞吐计算，及通过桌面桥共享本机蓝牙执行无线扫描与 GATT 读写 |
 
 ### 2.2 MCP Resources（6 个零副作用只读资源）
 - `hil://status`：实时服务状态、Python Worker 运行态、UI 桥、串口与活跃流

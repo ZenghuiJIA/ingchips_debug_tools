@@ -38,7 +38,8 @@ MCP 服务默认运行于纯 Rust **`hil-native --mode stdio-mcp`（Compact 模�
 | **`hil_svd`** | `devices` / `peripherals` / `registers` / `read` / `read_all` / `write` / `write_field` / `import_pack` | CMSIS-SVD 外设寄存器与安全位域读写（内置 `.pack` 零 Python 解析） |
 | **`hil_analyze`** | `capabilities` / **`resources`**（细分参数：`group_by="all"\|"section"\|"symbol"\|"module"`, **`sort_by="total"\|"flash"\|"ram"\|"name"`**, `min_bytes`, `top_n`, `filter_keyword`, `include_sections`, `include_symbols`）/ `symbols` / `functions` / `rtos` / `pc_trace` / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` | ELF/MAP 静态占用精细分析、符号定位、RTOS 识别、PC 采样热点与离线分析 |
 | **`hil_stream`** | `status` / `start_rtt` / `read_rtt` / `send_rtt` / `rtt_send_and_expect` / `stop_rtt` / `start_jscope` / `read_jscope` / `stop_jscope` | 原生 SWD SEGGER RTT 收发握手与 J-Scope 采样缓冲统计（独占 SWD 前须先停止活跃流） |
-| **`hil_test`** | `validate` / `run` / `status` / `events` / `report` / `stop` | 自动化 HIL YAML/JSON 测试计划校验、运行与报告查询 |
+| **`hil_test`** | `validate` / `run` / `status` / `events` / `report` / `stop` | 自动化 HIL YAML/JSON 测试计划校验、运行与报告查询（桌面编排器同时支持 `ble.scan_assert` / `ble.gatt_write` / `ble.gatt_expect_notify` 无线步骤） |
+| **`hil_ble`** | 离线零依赖：`adv_decode` / `adv_build`（生成 C 数组）/ `hci_decode` / `param_calc` / `dtm_encode`；桌面桥联动：`scan_start` / `scan_stop` / `devices` / `connect` / `disconnect` / `gatt_read` / `gatt_write` / `gatt_subscribe` | BLE 广播解析构造、HCI 解码、参数合规计算及 PC 原生蓝牙 Central 扫描/GATT 调试 |
 
 ---
 

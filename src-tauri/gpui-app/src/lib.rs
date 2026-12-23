@@ -1323,7 +1323,7 @@ mod tests {
             assert!(pcap_len > 24, "Expected non-empty Wireshark PCAP header + records");
         });
         cx.run_until_parked();
-        for sub_idx in 0..4 {
+        for sub_idx in 0..5 {
             app_entity.update(cx, |app, cx| {
                 app.ble_rf
                     .update(cx, |v, cx| v.test_cycle_all_4_subtabs(sub_idx, cx));

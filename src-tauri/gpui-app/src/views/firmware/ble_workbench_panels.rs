@@ -16,10 +16,12 @@ use gpui_component::{
     v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
-    build_ad_payload, decode_ad_structures, decode_hci_h4_packet, evaluate_ble_connection_params,
-    format_hex_spaced, lookup_company_name, parse_hex_bytes_flexible, AdBuildInput, BleCalcInput,
-    BlePhyKind,
+    build_ad_payload, crc16_ccitt_false, decode_ad_structures, decode_hci_h4_packet,
+    evaluate_ble_connection_params, format_hex_spaced, lookup_company_name,
+    parse_hex_bytes_flexible, AdBuildInput, BleCalcInput, BleOtaProfile, BlePhyKind,
+    INGCHIPS_FOTA_CTRL_UUID, INGCHIPS_FOTA_DATA_UUID, INGCHIPS_FOTA_SERVICE_UUID,
 };
+use std::sync::atomic::Ordering;
 
 impl BleRfHciConsoleView {
     pub(super) fn render_subtab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -31,7 +33,7 @@ impl BleRfHciConsoleView {
         } else {
             format!(" ({})", snap.devices.len())
         };
-        let items: [(BleSubTab, String); 4] = [
+        let items: [(BleSubTab, String); 5] = [
             (
                 BleSubTab::Central,
                 format!(
@@ -42,7 +44,7 @@ impl BleRfHciConsoleView {
             ),
             (
                 BleSubTab::RfHci,
-                loc_text("RF / HCI 控制台", "RF / HCI 控制台", "RF / HCI Console").into(),
+                loc_text("RF / HCI / 扫频 / PCAP", "RF / HCI / 掃頻 / PCAP", "RF / HCI / Sweep / PCAP").into(),
             ),
             (
                 BleSubTab::AdvTools,
@@ -51,6 +53,10 @@ impl BleRfHciConsoleView {
             (
                 BleSubTab::ParamCalc,
                 loc_text("连接参数 & 吞吐计算", "連接參數 & 吞吐計算", "Conn Param & Throughput").into(),
+            ),
+            (
+                BleSubTab::Ota,
+                loc_text("FOTA 无线升级", "FOTA 無線升級", "BLE FOTA / OTA").into(),
             ),
         ];
 
@@ -1449,10 +1455,457 @@ impl BleRfHciConsoleView {
             )
     }
 
+    pub(super) fn render_rf_sweep_and_vendor_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let sem = SemanticColors::for_theme(theme.mode.is_dark());
+        let mono = theme.mono_font_family.clone();
+        let sweep_running = self.sweep_running.load(Ordering::Acquire);
+        let sweep_pts = self.sweep_results.lock().map(|v| v.clone()).unwrap_or_default();
+        let golden_lbl = self
+            .golden_port_idx
+            .and_then(|i| self.ports.get(i))
+            .map(|p| format!("金机TX: {}", p))
+            .unwrap_or_else(|| "金机TX: 无(单板)".into());
+
+        v_flex()
+            .p_2p5()
+            .gap_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            // Row 1: 40-ch RF Sweep + Dual-Port Golden TX + CSV Export
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_xs().font_bold().child("产测扫频 / 双板对测:"))
+                    .child(
+                        Button::new("ble-sweep-preset")
+                            .xsmall()
+                            .label(self.sweep_preset.label())
+                            .disabled(sweep_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sweep_preset = this.sweep_preset.next();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ble-golden-port")
+                            .xsmall()
+                            .ghost()
+                            .label(golden_lbl)
+                            .disabled(sweep_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.ports.is_empty() {
+                                    this.golden_port_idx = None;
+                                } else {
+                                    this.golden_port_idx = match this.golden_port_idx {
+                                        None => Some(0),
+                                        Some(i) if i + 1 < this.ports.len() => Some(i + 1),
+                                        _ => None,
+                                    };
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ble-sweep-go")
+                            .xsmall()
+                            .when(!sweep_running, |b| b.primary())
+                            .when(sweep_running, |b| b.danger())
+                            .label(if sweep_running { "停止扫频" } else { "启动自动扫频" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_or_stop_rf_sweep(cx);
+                            })),
+                    )
+                    .when(!sweep_pts.is_empty(), |r| {
+                        let pts_csv = sweep_pts.clone();
+                        r.child(
+                            Button::new("ble-sweep-csv")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Copy)
+                                .label(format!("复制扫频 CSV ({})", pts_csv.len()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut csv = String::from("channel,freq_mhz,rx_packets,ref_packets,per_pct\n");
+                                    for p in &pts_csv {
+                                        let per = if p.expected_pkts > 0 {
+                                            100.0 * (1.0 - (p.rx_packets.min(p.expected_pkts) as f64 / p.expected_pkts as f64))
+                                        } else {
+                                            0.0
+                                        };
+                                        csv.push_str(&format!("{},{},{},{},{:.2}\n", p.channel, p.freq_mhz, p.rx_packets, p.expected_pkts, per));
+                                    }
+                                    cx.write_to_clipboard(ClipboardItem::new_string(csv));
+                                    this.backend.notify_success("已复制扫频 PER CSV 报告");
+                                })),
+                        )
+                    }),
+            )
+            // Row 2: Vendor HCI quick presets & custom HEX frame sender
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_xs().font_bold().child("Vendor / 自定义 HCI:"))
+                    .child(
+                        Button::new("ble-vhci-bdaddr")
+                            .xsmall()
+                            .ghost()
+                            .label("读 BD_ADDR")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send_ble_frame("HCI_Read_BD_ADDR", vec![0x01, 0x09, 0x10, 0x00], true);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ble-vhci-cw")
+                            .xsmall()
+                            .ghost()
+                            .label("CW 单载波模板")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cmd = format!("01 01 FC 02 {:02X} 01", this.channel);
+                                this.custom_hci_input.update(cx, |i, cx| i.set_value(cmd, window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ble-vhci-txp")
+                            .xsmall()
+                            .ghost()
+                            .label("TX Power +4dBm")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.custom_hci_input.update(cx, |i, cx| i.set_value("01 02 FC 01 04", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(rem_px(180.))
+                            .child(Input::new(&self.custom_hci_input).small()),
+                    )
+                    .child(
+                        Button::new("ble-vhci-send")
+                            .xsmall()
+                            .primary()
+                            .label("发送自定义 H4")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let raw = this.custom_hci_input.read(cx).value().to_string();
+                                match parse_hex_bytes_flexible(&raw) {
+                                    Ok(bytes) if !bytes.is_empty() => {
+                                        this.send_ble_frame("Custom_HCI_H4", bytes, true);
+                                    }
+                                    Ok(_) => this.backend.notify_warn("请输入非空十六进制字节"),
+                                    Err(e) => this.backend.notify_error(e),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Compact sweep results strip when present
+            .when(!sweep_pts.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .font_family(mono)
+                        .children(sweep_pts.iter().take(40).map(|p| {
+                            let ok = p.rx_packets > 0;
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .text_size(rem_px(10.))
+                                .bg(if ok { sem.success.opacity(0.16) } else { sem.warning.opacity(0.16) })
+                                .text_color(if ok { sem.success } else { sem.warning })
+                                .child(format!("CH{}:{}", p.channel, p.rx_packets))
+                        })),
+                )
+            })
+    }
+
+    pub(super) fn render_ota_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let sem = SemanticColors::for_theme(theme.mode.is_dark());
+        let mono = theme.mono_font_family.clone();
+        let snap = self.backend.ble_central.snapshot();
+        let prog = self.ota_progress.lock().map(|p| p.clone()).unwrap_or_default();
+        let pct = if prog.total_bytes > 0 {
+            ((prog.sent_bytes as f32 / prog.total_bytes as f32) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let fw_crc = if self.ota_fw_bytes.is_empty() {
+            "--".to_string()
+        } else {
+            format!("0x{:04X}", crc16_ccitt_false(&self.ota_fw_bytes))
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().text_sm().font_bold().child("BLE 无线固件升级 (INGChips FOTA / 通用 GATT OTA)"))
+                            .child(if let Some(ref nm) = snap.connected_device_name {
+                                Tag::success().small().child(format!("目标设备已连: {}", nm))
+                            } else {
+                                Tag::warning().small().child("未连接设备（请先在「蓝牙 Central」连接目标板）")
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().text_xs().font_bold().child("升级协议:"))
+                            .child(
+                                Button::new("ota-prof-ing")
+                                    .xsmall()
+                                    .when(self.ota_cfg.profile == BleOtaProfile::IngChipsFota, |b| b.primary())
+                                    .label(BleOtaProfile::IngChipsFota.label())
+                                    .disabled(prog.running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ota_cfg.profile = BleOtaProfile::IngChipsFota;
+                                        this.ota_cfg.service_uuid = INGCHIPS_FOTA_SERVICE_UUID.into();
+                                        this.ota_cfg.ctrl_uuid = INGCHIPS_FOTA_CTRL_UUID.into();
+                                        this.ota_cfg.data_uuid = INGCHIPS_FOTA_DATA_UUID.into();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ota-prof-gen")
+                                    .xsmall()
+                                    .when(self.ota_cfg.profile == BleOtaProfile::GenericGatt, |b| b.primary())
+                                    .label(BleOtaProfile::GenericGatt.label())
+                                    .disabled(prog.running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ota_cfg.profile = BleOtaProfile::GenericGatt;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().w(rem_px(12.)))
+                            .child(div().text_xs().font_bold().child("分块:"))
+                            .children([20usize, 64, 128, 180, 240].into_iter().enumerate().map(|(i, sz)| {
+                                Button::new(("ota-chunk", i))
+                                    .xsmall()
+                                    .when(self.ota_cfg.chunk_size == sz, |b| b.primary())
+                                    .disabled(prog.running)
+                                    .label(format!("{}B", sz))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ota_cfg.chunk_size = sz;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(
+                                Button::new("ota-wr-mode")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(prog.running)
+                                    .label(if self.ota_cfg.with_response { "Write Req" } else { "Write NoRsp" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ota_cfg.with_response = !this.ota_cfg.with_response;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ota-pace")
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(prog.running)
+                                    .label(format!("节流: {}ms", self.ota_cfg.pacing_ms))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ota_cfg.pacing_ms = match this.ota_cfg.pacing_ms {
+                                            0 => 5,
+                                            5 => 10,
+                                            10 => 25,
+                                            _ => 0,
+                                        };
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                Button::new("ota-pick-bin")
+                                    .small()
+                                    .disabled(prog.running)
+                                    .label("选择固件 .bin")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_ota_firmware(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(match self.ota_file_path {
+                                        Some(ref p) => format!(
+                                            "{} ({} B · CRC16-CCITT={})",
+                                            p,
+                                            self.ota_fw_bytes.len(),
+                                            fw_crc
+                                        ),
+                                        None => "尚未选择 .bin 固件文件".into(),
+                                    }),
+                            )
+                            .child(
+                                Button::new("ota-start-stop")
+                                    .small()
+                                    .when(!prog.running, |b| b.primary())
+                                    .when(prog.running, |b| b.danger())
+                                    .disabled(!prog.running && (self.ota_fw_bytes.is_empty() || snap.connected_device_id.is_none()))
+                                    .label(if prog.running { "中止升级" } else { "开始 FOTA 无线升级" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_or_cancel_ota(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Progress card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().font_bold().child("传输进度与校验状态"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(sem.info)
+                                    .child(format!(
+                                        "{:.1}% · {}/{} 块 · {:.2} KB/s",
+                                        pct, prog.sent_chunks, prog.total_chunks, prog.speed_kbs
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(rem_px(10.))
+                            .rounded_full()
+                            .bg(theme.background)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(pct / 100.0))
+                                    .bg(if prog.failed {
+                                        sem.danger
+                                    } else if prog.done {
+                                        sem.success
+                                    } else {
+                                        sem.info
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(if prog.failed {
+                                sem.danger
+                            } else if prog.done {
+                                sem.success
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if prog.status_text.is_empty() {
+                                "就绪：选择 .bin 并在「蓝牙 Central」连接目标板后即可启动纯 Rust 分块无线升级。".into()
+                            } else {
+                                prog.status_text
+                            }),
+                    ),
+            )
+    }
+
     pub(super) fn render_hci_decoded_rows(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let theme = cx.theme();
         let sem = SemanticColors::for_theme(theme.mode.is_dark());
         let mono = theme.mono_font_family.clone();
+        if !self.imported_pcap_frames.is_empty() {
+            let mut rows = Vec::with_capacity(self.imported_pcap_frames.len().min(200) + 1);
+            if let Some(ref lbl) = self.imported_pcap_label {
+                rows.push(
+                    div()
+                        .text_xs()
+                        .font_bold()
+                        .text_color(sem.info)
+                        .child(format!("📂 PCAP 回放模式: {}", lbl))
+                        .into_any_element(),
+                );
+            }
+            for f in self.imported_pcap_frames.iter().take(200) {
+                let d = &f.decoded;
+                let dir_str = if f.direction_rx { "RX" } else { "TX" };
+                let badge_col = if d.is_error {
+                    sem.danger
+                } else if f.direction_rx {
+                    sem.success
+                } else {
+                    sem.info
+                };
+                rows.push(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .child(
+                            div()
+                                .px_1p5()
+                                .rounded_sm()
+                                .bg(badge_col.opacity(0.16))
+                                .text_color(badge_col)
+                                .font_bold()
+                                .child(format!("{} {}", dir_str, d.layer)),
+                        )
+                        .child(div().font_semibold().child(SharedString::from(d.title.clone())))
+                        .child(
+                            div()
+                                .text_color(if d.is_error {
+                                    sem.danger
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(SharedString::from(d.detail.clone())),
+                        )
+                        .into_any_element(),
+                );
+            }
+            return rows;
+        }
         if self.hci_frames.is_empty() {
             return vec![div()
                 .text_xs()

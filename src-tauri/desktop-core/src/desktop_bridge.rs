@@ -37,6 +37,7 @@ struct BridgeSwdLease {
 pub struct DesktopBridgeServer {
     serial: Arc<SerialService>,
     debug_probe: Arc<DebugProbeManager>,
+    ble_central: Option<Arc<crate::ble_central::BleCentralService>>,
     events: EventBus,
     mcp_shared: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -95,6 +96,15 @@ impl DesktopBridgeServer {
         debug_probe: Arc<DebugProbeManager>,
         events: EventBus,
     ) -> Arc<Self> {
+        Self::new_with_ble(serial, debug_probe, None, events)
+    }
+
+    pub fn new_with_ble(
+        serial: Arc<SerialService>,
+        debug_probe: Arc<DebugProbeManager>,
+        ble_central: Option<Arc<crate::ble_central::BleCentralService>>,
+        events: EventBus,
+    ) -> Arc<Self> {
         // Generate an unpredictable 128-bit per-process authentication token from OS-seeded RandomState
         let h1 = RandomState::new().build_hasher().finish();
         let h2 = RandomState::new().build_hasher().finish();
@@ -107,6 +117,7 @@ impl DesktopBridgeServer {
         Arc::new(Self {
             serial,
             debug_probe,
+            ble_central,
             events,
             mcp_shared: Arc::new(AtomicBool::new(true)),
             running: Arc::new(AtomicBool::new(false)),
@@ -1159,6 +1170,114 @@ impl DesktopBridgeServer {
                     })
                 } else {
                     json!({ "status": "resumed", "active_leases": active_remaining })
+                }
+            }
+            "ble_scan_start" => {
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                match ble.start_scan() {
+                    Ok(()) => json!({"status": "ok", "scanning": true}),
+                    Err(e) => json!({"status": "error", "message": e}),
+                }
+            }
+            "ble_scan_stop" => {
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                ble.stop_scan();
+                json!({"status": "ok", "scanning": false})
+            }
+            "ble_devices" => {
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                let snap = ble.snapshot();
+                json!({
+                    "status": "ok",
+                    "scanning": snap.scanning,
+                    "adapter": snap.adapter_info,
+                    "connected_device_id": snap.connected_device_id,
+                    "connected_device_name": snap.connected_device_name,
+                    "devices": snap.devices,
+                    "services": snap.services,
+                    "subscribed_chars": snap.subscribed_chars,
+                    "rx_packets_total": snap.rx_packets_total,
+                    "rx_bytes_per_sec": snap.rx_bytes_per_sec,
+                    "recent_logs": snap.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
+                })
+            }
+            "ble_connect" => {
+                if !shared {
+                    return json!({"status": "resource_busy", "message": "Desktop UI is locked (ui_locked)"});
+                }
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                let Some(dev_id) = get_str("device_id").map(str::trim).filter(|s| !s.is_empty()) else {
+                    return json!({"status": "error", "message": "`device_id` required for ble_connect"});
+                };
+                match ble.connect(dev_id.to_string()) {
+                    Ok(()) => json!({"status": "ok", "connecting": dev_id}),
+                    Err(e) => json!({"status": "error", "message": e}),
+                }
+            }
+            "ble_disconnect" => {
+                if !shared {
+                    return json!({"status": "resource_busy", "message": "Desktop UI is locked (ui_locked)"});
+                }
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                ble.disconnect();
+                json!({"status": "ok"})
+            }
+            "ble_gatt_read" => {
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                let su = get_str("service_uuid").unwrap_or("");
+                let cu = get_str("char_uuid").unwrap_or("");
+                match ble.read_characteristic(su, cu) {
+                    Ok(()) => json!({"status": "ok", "queued": true}),
+                    Err(e) => json!({"status": "error", "message": e}),
+                }
+            }
+            "ble_gatt_write" => {
+                if !shared {
+                    return json!({"status": "resource_busy", "message": "Desktop UI is locked (ui_locked)"});
+                }
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                let su = get_str("service_uuid").unwrap_or("");
+                let cu = get_str("char_uuid").unwrap_or("");
+                let data_str = get_str("data").unwrap_or("");
+                let is_hex = get_bool("is_hex").unwrap_or(true);
+                let with_response = get_bool("with_response").unwrap_or(true);
+                let bytes = if is_hex {
+                    match parse_hex_bytes(data_str) {
+                        Ok(b) => b,
+                        Err(e) => return json!({"status": "error", "message": e}),
+                    }
+                } else {
+                    data_str.as_bytes().to_vec()
+                };
+                match ble.write_characteristic(su, cu, bytes, with_response) {
+                    Ok(()) => json!({"status": "ok", "queued": true}),
+                    Err(e) => json!({"status": "error", "message": e}),
+                }
+            }
+            "ble_gatt_subscribe" => {
+                let Some(ref ble) = self.ble_central else {
+                    return json!({"status": "error", "message": "Desktop BLE Central service unavailable"});
+                };
+                let su = get_str("service_uuid").unwrap_or("");
+                let cu = get_str("char_uuid").unwrap_or("");
+                let enable = get_bool("enable").unwrap_or(true);
+                match ble.set_notify(su, cu, enable) {
+                    Ok(()) => json!({"status": "ok", "enable": enable}),
+                    Err(e) => json!({"status": "error", "message": e}),
                 }
             }
             other => json!({ "status": "error", "message": format!("Unknown desktop bridge action: {}", other) }),

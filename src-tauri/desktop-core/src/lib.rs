@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod ble_central;
+pub mod ble_ota;
+pub mod ble_pcap;
 pub mod ble_protocol;
 pub mod checksum;
 pub mod config;
@@ -22,6 +24,17 @@ pub use backend::DesktopBackend;
 pub use ble_central::{
     BleCentralService, BleCentralSnapshot, BleGattChar, BleGattLogEntry, BleGattService,
     BleScannedDevice, BLE_GATT_WAVE_PORT, BLE_RSSI_WAVE_PORT,
+};
+pub use ble_ota::{
+    build_ingchips_fota_commit, build_ingchips_fota_page_meta, build_ingchips_fota_start,
+    crc16_ccitt_false, spawn_ble_ota_transfer, split_firmware_chunks, BleOtaConfig, BleOtaProfile,
+    BleOtaProgress, INGCHIPS_FOTA_CTRL_UUID, INGCHIPS_FOTA_DATA_UUID, INGCHIPS_FOTA_SERVICE_UUID,
+    INGCHIPS_FOTA_VERSION_UUID,
+};
+pub use ble_pcap::{
+    decode_ble_ll_air_packet, parse_pcap_bytes, ParsedPcapFile, PcapDecodedFrame,
+    DLT_BLUETOOTH_HCI_H4, DLT_BLUETOOTH_HCI_H4_WITH_PHDR, DLT_BLUETOOTH_LE_LL,
+    DLT_BLUETOOTH_LE_LL_WITH_PHDR,
 };
 pub use ble_protocol::{
     att_error_reason, build_ad_payload, decode_ad_structures, decode_hci_h4_packet,

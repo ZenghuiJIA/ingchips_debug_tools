@@ -66,9 +66,10 @@ impl DesktopBackend {
             Arc::clone(&workspace),
             Arc::clone(&debug_probe),
         );
-        let bridge = DesktopBridgeServer::new(
+        let bridge = DesktopBridgeServer::new_with_ble(
             Arc::clone(&serial),
             Arc::clone(&debug_probe),
+            Some(Arc::clone(&ble_central)),
             events.clone(),
         );
         if !cfg!(test) {

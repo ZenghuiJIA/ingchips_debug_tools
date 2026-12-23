@@ -11,7 +11,11 @@ use gpui_component::{
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
     StyledExt as _,
 };
-use hil_desktop_core::{BackendEvent, BleCalcInput, DesktopBackend, SerialOpenOptions};
+use hil_desktop_core::{
+    crc16_ccitt_false, parse_pcap_bytes, spawn_ble_ota_transfer, BackendEvent, BleCalcInput,
+    BleOtaConfig, BleOtaProgress, DesktopBackend, PcapDecodedFrame, SerialOpenOptions,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +47,48 @@ pub(crate) enum BleSubTab {
     RfHci,
     AdvTools,
     ParamCalc,
+    Ota,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RfSweepPreset {
+    ThreePoint,
+    AdvChannels,
+    All40,
+}
+
+impl RfSweepPreset {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ThreePoint => "3点 (0/19/39)",
+            Self::AdvChannels => "广播 (37/38/39)",
+            Self::All40 => "全40信道 (0..39)",
+        }
+    }
+
+    pub(crate) fn channels(self) -> Vec<u8> {
+        match self {
+            Self::ThreePoint => vec![0, 19, 39],
+            Self::AdvChannels => vec![37, 38, 39],
+            Self::All40 => (0..40).collect(),
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::ThreePoint => Self::AdvChannels,
+            Self::AdvChannels => Self::All40,
+            Self::All40 => Self::ThreePoint,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RfSweepPoint {
+    pub channel: u8,
+    pub freq_mhz: u16,
+    pub rx_packets: u16,
+    pub expected_pkts: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -246,13 +292,13 @@ pub struct BleRfHciConsoleView {
     pub(super) backend: DesktopBackend,
     pub(super) sub_tab: BleSubTab,
     pub(super) hci_decode_view: bool,
-    ports: Vec<String>,
+    pub(super) ports: Vec<String>,
     selected_port_idx: usize,
     leased_port: Option<String>,
     port_conflict_holder: Option<String>,
     baud_idx: usize,
     protocol_mode: BleProtocolMode,
-    channel: u8,
+    pub(super) channel: u8,
     phy_idx: usize,
     payload_idx: usize,
     len_idx: usize,
@@ -283,6 +329,20 @@ pub struct BleRfHciConsoleView {
     pub(super) adv_build_extended: bool,
     pub(super) adv_build_tx_power: Option<i8>,
     pub(super) calc_input: BleCalcInput,
+    // Phase 2: RF Sweep + Dual-port Golden TX + Custom Vendor HCI + PCAP Replay
+    pub(super) sweep_preset: RfSweepPreset,
+    pub(super) sweep_running: Arc<AtomicBool>,
+    pub(super) sweep_results: Arc<Mutex<Vec<RfSweepPoint>>>,
+    pub(super) golden_port_idx: Option<usize>,
+    pub(super) custom_hci_input: Entity<InputState>,
+    pub(super) imported_pcap_frames: Vec<PcapDecodedFrame>,
+    pub(super) imported_pcap_label: Option<String>,
+    // Phase 3: BLE FOTA / Generic GATT OTA
+    pub(super) ota_cfg: BleOtaConfig,
+    pub(super) ota_file_path: Option<String>,
+    pub(super) ota_fw_bytes: Vec<u8>,
+    pub(super) ota_progress: Arc<Mutex<BleOtaProgress>>,
+    pub(super) ota_cancel: Arc<AtomicBool>,
     _rx_sub_id: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -372,6 +432,15 @@ impl BleRfHciConsoleView {
                 .default_value("01 02")
                 .placeholder("厂商载荷 HEX (如 01 02)")
         });
+        let custom_hci_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("01 09 10 00")
+                .placeholder("自定义 HCI H4 HEX 指令 (如 01 09 10 00 Read BD_ADDR / Vendor 01 01 FC ...)")
+        });
+        let sweep_running = Arc::new(AtomicBool::new(false));
+        let sweep_results = Arc::new(Mutex::new(Vec::new()));
+        let ota_progress = Arc::new(Mutex::new(BleOtaProgress::default()));
+        let ota_cancel = Arc::new(AtomicBool::new(false));
 
         let port_sub = cx.subscribe_in(
             &port_select,
@@ -617,6 +686,18 @@ impl BleRfHciConsoleView {
             adv_build_extended: false,
             adv_build_tx_power: Some(0),
             calc_input: BleCalcInput::default(),
+            sweep_preset: RfSweepPreset::ThreePoint,
+            sweep_running,
+            sweep_results,
+            golden_port_idx: None,
+            custom_hci_input,
+            imported_pcap_frames: Vec::new(),
+            imported_pcap_label: None,
+            ota_cfg: BleOtaConfig::default(),
+            ota_file_path: None,
+            ota_fw_bytes: Vec::new(),
+            ota_progress,
+            ota_cancel,
             _rx_sub_id: sub_id,
             _subscriptions: vec![port_sub, baud_sub, phy_sub, payload_sub, len_sub],
         }
@@ -720,7 +801,7 @@ impl BleRfHciConsoleView {
         .detach();
     }
 
-    fn send_ble_frame(&mut self, label: &str, raw_bytes: Vec<u8>, is_hci_h4: bool) {
+    pub(super) fn send_ble_frame(&mut self, label: &str, raw_bytes: Vec<u8>, is_hci_h4: bool) {
         let hex_str: String = raw_bytes
             .iter()
             .map(|b| format!("{:02X}", b))
@@ -875,13 +956,235 @@ impl BleRfHciConsoleView {
         (self.hci_frames.len(), self.last_rx_packets.unwrap_or(0) as usize, pcap.len())
     }
 
+    pub(super) fn start_or_stop_rf_sweep(&mut self, cx: &mut Context<Self>) {
+        if self.sweep_running.load(Ordering::Acquire) {
+            self.sweep_running.store(false, Ordering::Release);
+            self.push_log("[SWEEP] 已请求停止自动扫频".into());
+            cx.notify();
+            return;
+        }
+        let Some(dut_port) = self.ports.get(self.selected_port_idx).cloned() else {
+            self.backend.notify_error("请先选择并打开 DUT 串口");
+            return;
+        };
+        if !self.backend.serial.is_open(&dut_port) {
+            self.backend.notify_warn(format!("请先打开 DUT 串口 {}", dut_port));
+            return;
+        }
+        let golden_port = self
+            .golden_port_idx
+            .and_then(|i| self.ports.get(i))
+            .filter(|p| !p.eq_ignore_ascii_case(&dut_port))
+            .cloned();
+        let channels = self.sweep_preset.channels();
+        let is_h4 = self.protocol_mode == BleProtocolMode::HciH4;
+        let backend = self.backend.clone();
+        let rx_shared = Arc::clone(&self.rx_shared);
+        let running = Arc::clone(&self.sweep_running);
+        let results = Arc::clone(&self.sweep_results);
+        if let Ok(mut r) = results.lock() {
+            r.clear();
+        }
+        running.store(true, Ordering::Release);
+        self.push_log(format!(
+            "[SWEEP] 开始 {} ({} 信道, DUT={}, 金机={})",
+            self.sweep_preset.label(),
+            channels.len(),
+            dut_port,
+            golden_port.as_deref().unwrap_or("无/单板")
+        ));
+        cx.notify();
+
+        cx.spawn(async move |view, cx| {
+            let sweep_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let expected_pkts = 100u16;
+                    for ch in channels {
+                        if !running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok(mut st) = rx_shared.lock() {
+                            st.last_rx_packets = None;
+                        }
+                        // Start DUT RX
+                        let dut_rx = if is_h4 {
+                            vec![0x01, 0x1D, 0x20, 0x01, ch]
+                        } else {
+                            Self::encode_two_wire_dtm(1, ch, 37, 0).unwrap_or_default()
+                        };
+                        let _ = backend.serial.send(&dut_port, &dut_rx);
+
+                        // Optional Golden Unit TX on second serial port
+                        if let Some(ref gp) = golden_port {
+                            if backend.serial.is_open(gp) {
+                                let g_tx = if is_h4 {
+                                    vec![0x01, 0x1E, 0x20, 0x03, ch, 37, 0x00]
+                                } else {
+                                    Self::encode_two_wire_dtm(2, ch, 37, 0).unwrap_or_default()
+                                };
+                                let _ = backend.serial.send(gp, &g_tx);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(220));
+                        // Stop Golden TX then DUT RX & read packet count
+                        let end_cmd = if is_h4 {
+                            vec![0x01, 0x1F, 0x20, 0x00]
+                        } else {
+                            vec![0xC0, 0x00]
+                        };
+                        if let Some(ref gp) = golden_port {
+                            if backend.serial.is_open(gp) {
+                                let _ = backend.serial.send(gp, &end_cmd);
+                            }
+                        }
+                        let _ = backend.serial.send(&dut_port, &end_cmd);
+                        std::thread::sleep(Duration::from_millis(120));
+                        let pkts = rx_shared
+                            .lock()
+                            .ok()
+                            .and_then(|st| st.last_rx_packets)
+                            .unwrap_or(0);
+                        if let Ok(mut r) = results.lock() {
+                            r.push(RfSweepPoint {
+                                channel: ch,
+                                freq_mhz: 2402 + (ch as u16) * 2,
+                                rx_packets: pkts,
+                                expected_pkts,
+                            });
+                        }
+                    }
+                    running.store(false, Ordering::Release);
+                    results.lock().map(|r| r.len()).unwrap_or(0)
+                })
+                .await;
+            let _ = view.update(cx, |v, cx| {
+                v.push_log(format!("[SWEEP] 自动扫频结束，共采样 {} 个信道", sweep_res));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn import_pcap_file(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |view, cx| {
+            let loaded = crate::file_dialog::spawn_sta_blocking(cx, || {
+                let p = rfd::FileDialog::new()
+                    .add_filter("Wireshark PCAP", &["pcap", "cap"])
+                    .pick_file()?;
+                let bytes = std::fs::read(&p).map_err(|e| e.to_string());
+                let parsed = bytes.and_then(|b| parse_pcap_bytes(&b));
+                Some((p, parsed))
+            })
+            .await
+            .flatten();
+            if let Some((path, res)) = loaded {
+                let _ = view.update(cx, |v, cx| {
+                    match res {
+                        Ok(parsed) => {
+                            let cnt = parsed.frames.len();
+                            let lbl = format!(
+                                "{} ({} · {} 帧)",
+                                path.file_name().and_then(|s| s.to_str()).unwrap_or("capture.pcap"),
+                                parsed.link_name,
+                                cnt
+                            );
+                            v.imported_pcap_frames = parsed.frames;
+                            v.imported_pcap_label = Some(lbl.clone());
+                            v.hci_decode_view = true;
+                            v.push_log(format!("[PCAP IMPORT] 已加载 {}", lbl));
+                            backend.notify_success(format!("PCAP 回放已载入: {} 帧", cnt));
+                        }
+                        Err(e) => backend.notify_error(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_ota_firmware(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |view, cx| {
+            let loaded = crate::file_dialog::spawn_sta_blocking(cx, || {
+                let p = rfd::FileDialog::new()
+                    .add_filter("Firmware Binary", &["bin"])
+                    .pick_file()?;
+                let bytes = std::fs::read(&p).map_err(|e| e.to_string());
+                Some((p, bytes))
+            })
+            .await
+            .flatten();
+            if let Some((path, res)) = loaded {
+                let _ = view.update(cx, |v, cx| {
+                    match res {
+                        Ok(bytes) => {
+                            let crc = crc16_ccitt_false(&bytes);
+                            let sz = bytes.len();
+                            v.ota_fw_bytes = bytes;
+                            v.ota_file_path = Some(path.display().to_string());
+                            backend.notify_success(format!(
+                                "已加载 OTA 固件 ({} B, CRC16=0x{:04X})",
+                                sz, crc
+                            ));
+                        }
+                        Err(e) => backend.notify_error(format!("读取固件失败: {e}")),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn start_or_cancel_ota(&mut self, cx: &mut Context<Self>) {
+        let is_running = self
+            .ota_progress
+            .lock()
+            .map(|p| p.running)
+            .unwrap_or(false);
+        if is_running {
+            self.ota_cancel.store(true, Ordering::Release);
+            self.backend.notify_warn("已请求中止无线升级");
+            cx.notify();
+            return;
+        }
+        match spawn_ble_ota_transfer(
+            Arc::clone(&self.backend.ble_central),
+            self.ota_fw_bytes.clone(),
+            self.ota_cfg.clone(),
+            Arc::clone(&self.ota_progress),
+            Arc::clone(&self.ota_cancel),
+        ) {
+            Ok(()) => {
+                // Lightweight UI refresher while OTA runs
+                let prog = Arc::clone(&self.ota_progress);
+                cx.spawn(async move |view, cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let still = prog.lock().map(|p| p.running).unwrap_or(false);
+                    if view.update(cx, |_, cx| cx.notify()).is_err() || !still {
+                        break;
+                    }
+                })
+                .detach();
+            }
+            Err(e) => self.backend.notify_error(e),
+        }
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub fn test_cycle_all_4_subtabs(&mut self, sub_idx: usize, cx: &mut Context<Self>) {
-        self.sub_tab = match sub_idx % 4 {
+        self.sub_tab = match sub_idx % 5 {
             0 => BleSubTab::Central,
             1 => BleSubTab::RfHci,
             2 => BleSubTab::AdvTools,
-            _ => BleSubTab::ParamCalc,
+            3 => BleSubTab::ParamCalc,
+            _ => BleSubTab::Ota,
         };
         cx.notify();
     }
@@ -1067,6 +1370,9 @@ impl Render for BleRfHciConsoleView {
             })
             .when(self.sub_tab == BleSubTab::ParamCalc, |root| {
                 root.child(self.render_param_calc_panel(cx))
+            })
+            .when(self.sub_tab == BleSubTab::Ota, |root| {
+                root.child(self.render_ota_panel(cx))
             })
             .when(self.sub_tab == BleSubTab::RfHci, |root| {
                 root.child(
@@ -1397,6 +1703,15 @@ impl Render for BleRfHciConsoleView {
                     )
                     .child(div().flex_1())
                     .child(
+                        Button::new("ble-import-pcap")
+                            .xsmall()
+                            .ghost()
+                            .label("导入 PCAP 回放")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_pcap_file(cx);
+                            })),
+                    )
+                    .child(
                         Button::new("ble-hci-decode-toggle")
                             .xsmall()
                             .when(self.hci_decode_view, |b| b.primary())
@@ -1446,6 +1761,7 @@ impl Render for BleRfHciConsoleView {
                             })),
                     ),
             )
+            .child(self.render_rf_sweep_and_vendor_bar(cx))
             .child(
                 div()
                     .id("ble-log-scroll")
@@ -1457,7 +1773,7 @@ impl Render for BleRfHciConsoleView {
                     .bg(theme.secondary)
                     .font_family(theme.mono_font_family.clone())
                     .overflow_y_scroll()
-                    .child(if self.hci_decode_view && !self.hci_frames.is_empty() {
+                    .child(if self.hci_decode_view && (!self.hci_frames.is_empty() || !self.imported_pcap_frames.is_empty()) {
                         v_flex()
                             .gap_1p5()
                             .children(self.render_hci_decoded_rows(cx))

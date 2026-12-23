@@ -910,6 +910,114 @@
           "action"
         ]
       }
+    },
+    {
+      "name": "hil_ble",
+      "description": "BLE workbench & PC Bluetooth Central: offline ADV decode/build (with C array), HCI H4 decode, Core Spec throughput calc, DTM encode, plus live PC Bluetooth scan/connect/GATT read/write/subscribe via Desktop Bridge.",
+      "annotations": {
+        "title": "BLE Central, ADV, HCI & GATT",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "adv_decode",
+              "adv_build",
+              "hci_decode",
+              "param_calc",
+              "dtm_encode",
+              "scan_start",
+              "scan_stop",
+              "devices",
+              "connect",
+              "disconnect",
+              "gatt_read",
+              "gatt_write",
+              "gatt_subscribe"
+            ]
+          },
+          "hex": {
+            "type": "string",
+            "description": "For adv_decode / hci_decode: raw hex bytes"
+          },
+          "local_name": {
+            "type": "string",
+            "description": "For adv_build: BLE complete local name"
+          },
+          "uuids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "For adv_build: 16-bit Service UUIDs e.g. ['180F','FFE0']"
+          },
+          "company_id": {
+            "type": "string",
+            "description": "For adv_build: 16-bit SIG Company ID e.g. 0x06AC"
+          },
+          "mfg_hex": {
+            "type": "string",
+            "description": "For adv_build: manufacturer data hex"
+          },
+          "extended": {
+            "type": "boolean",
+            "description": "For adv_build: allow 255B extended advertising"
+          },
+          "conn_interval_ms": {
+            "type": "number"
+          },
+          "slave_latency": {
+            "type": "integer"
+          },
+          "supervision_timeout_ms": {
+            "type": "integer"
+          },
+          "att_mtu": {
+            "type": "integer"
+          },
+          "dle_payload": {
+            "type": "integer"
+          },
+          "packets_per_ci": {
+            "type": "integer"
+          },
+          "device_id": {
+            "type": "string",
+            "description": "For connect: device ID from devices action"
+          },
+          "service_uuid": {
+            "type": "string"
+          },
+          "char_uuid": {
+            "type": "string"
+          },
+          "data": {
+            "type": "string",
+            "description": "For gatt_write: hex or UTF-8 payload"
+          },
+          "is_hex": {
+            "type": "boolean"
+          },
+          "with_response": {
+            "type": "boolean"
+          },
+          "enable": {
+            "type": "boolean",
+            "description": "For gatt_subscribe: enable/disable Notify"
+          },
+          "max_chars": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
     }
   ]
 }

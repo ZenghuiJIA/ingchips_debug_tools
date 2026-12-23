@@ -247,6 +247,7 @@ class McpIntegratedCapabilitiesTests(unittest.TestCase):
             "hil_test",
             "hil_analyze",
             "hil_stream",
+            "hil_ble",
         }
         self.assertEqual(tool_names, expected_compact_tools)
 

@@ -292,6 +292,243 @@ pub fn decode_ble_dtm_response(encoded: &EncodedDtmCommand, rx_bytes: &[u8]) -> 
     })
 }
 
+/// Pure-Rust `hil_ble` Compact MCP dispatcher:
+/// - Offline protocol tools (`adv_decode`, `adv_build`, `hci_decode`, `param_calc`, `dtm_encode`) run directly in `hil-native` (<1ms, 0 extra deps).
+/// - Live PC Bluetooth Central actions (`scan_start`, `scan_stop`, `devices`, `connect`, `disconnect`, `gatt_read`, `gatt_write`, `gatt_subscribe`)
+///   forward cleanly over the authenticated Desktop Bridge to share the single OS adapter with GPUI UI.
+pub fn dispatch_compact_ble(args: &Value) -> Result<Value, String> {
+    let action = args["action"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "dtm_encode" | "dtm" => {
+            let enc = encode_ble_dtm_command(args)?;
+            Ok(json!({
+                "status": "ok",
+                "dtm_mode": enc.mode,
+                "dtm_cmd": enc.cmd,
+                "frequency_mhz": enc.frequency_mhz,
+                "tx_hex": enc.hex,
+                "tx_bytes": enc.bytes.len(),
+                "backend": "rust-native"
+            }))
+        }
+        "adv_decode" => {
+            let raw_hex = args["hex"]
+                .as_str()
+                .or_else(|| args["data"].as_str())
+                .ok_or("`hex` required for adv_decode")?;
+            let bytes = parse_hex_string(raw_hex);
+            if bytes.is_empty() {
+                return Err("No valid hex bytes found in `hex`".into());
+            }
+            let mut fields = Vec::new();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let len = bytes[i] as usize;
+                if len == 0 {
+                    break;
+                }
+                if i + 1 + len > bytes.len() {
+                    return Err(format!("Truncated AD structure at offset {i}"));
+                }
+                let ty = bytes[i + 1];
+                let payload = &bytes[i + 2..i + 1 + len];
+                let mut entry = json!({
+                    "type": format!("0x{ty:02X}"),
+                    "raw_hex": format_hex_spaced(payload)
+                });
+                match ty {
+                    0x01 if !payload.is_empty() => {
+                        entry["name"] = json!("Flags");
+                        entry["flags"] = json!(format!("0x{:02X}", payload[0]));
+                    }
+                    0x02 | 0x03 => {
+                        entry["name"] = json!("16-bit Service UUIDs");
+                        let uuids: Vec<String> = payload
+                            .chunks_exact(2)
+                            .map(|c| format!("0x{:04X}", u16::from_le_bytes([c[0], c[1]])))
+                            .collect();
+                        entry["uuids"] = json!(uuids);
+                    }
+                    0x08 | 0x09 => {
+                        entry["name"] = json!(if ty == 0x08 { "Short Local Name" } else { "Complete Local Name" });
+                        entry["text"] = json!(String::from_utf8_lossy(payload));
+                    }
+                    0x0A if !payload.is_empty() => {
+                        entry["name"] = json!("Tx Power Level");
+                        entry["tx_power_dbm"] = json!(payload[0] as i8);
+                    }
+                    0xFF if payload.len() >= 2 => {
+                        let cid = u16::from_le_bytes([payload[0], payload[1]]);
+                        entry["name"] = json!("Manufacturer Specific Data");
+                        entry["company_id"] = json!(format!("0x{cid:04X}"));
+                        if cid == 0x004C && payload.len() >= 25 && payload[2] == 0x02 && payload[3] == 0x15 {
+                            entry["ibeacon"] = json!({
+                                "major": u16::from_be_bytes([payload[20], payload[21]]),
+                                "minor": u16::from_be_bytes([payload[22], payload[23]]),
+                                "tx_power_dbm": payload[24] as i8
+                            });
+                        }
+                    }
+                    _ => {
+                        entry["name"] = json!("AD Field");
+                    }
+                }
+                fields.push(entry);
+                i += 1 + len;
+            }
+            Ok(json!({
+                "status": "ok",
+                "total_bytes": bytes.len(),
+                "fields": fields,
+                "backend": "rust-native"
+            }))
+        }
+        "adv_build" => {
+            let mut bytes = Vec::new();
+            let push_tlv = |buf: &mut Vec<u8>, ty: u8, v: &[u8]| {
+                if v.len() <= 254 {
+                    buf.push((v.len() + 1) as u8);
+                    buf.push(ty);
+                    buf.extend_from_slice(v);
+                }
+            };
+            if args["flags"].as_bool().unwrap_or(true) {
+                push_tlv(&mut bytes, 0x01, &[0x06]);
+            }
+            if let Some(arr) = args["uuids"].as_array() {
+                let mut u_bytes = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let clean = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+                        if let Ok(u) = u16::from_str_radix(clean, 16) {
+                            u_bytes.extend_from_slice(&u.to_le_bytes());
+                        }
+                    }
+                }
+                if !u_bytes.is_empty() {
+                    push_tlv(&mut bytes, 0x03, &u_bytes);
+                }
+            }
+            if let Some(nm) = args["local_name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                push_tlv(&mut bytes, 0x09, nm.as_bytes());
+            }
+            if let Some(cid_str) = args["company_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let clean = cid_str.trim_start_matches("0x").trim_start_matches("0X");
+                if let Ok(cid) = u16::from_str_radix(clean, 16) {
+                    let mut mfg = cid.to_le_bytes().to_vec();
+                    if let Some(mp) = args["mfg_hex"].as_str() {
+                        mfg.extend_from_slice(&parse_hex_string(mp));
+                    }
+                    push_tlv(&mut bytes, 0xFF, &mfg);
+                }
+            }
+            let max_bytes = if args["extended"].as_bool().unwrap_or(false) { 255 } else { 31 };
+            let hex = format_hex_spaced(&bytes);
+            let c_array = format!(
+                "static const uint8_t adv_data[{}] = {{ {} }};",
+                bytes.len(),
+                bytes.iter().map(|b| format!("0x{b:02X}")).collect::<Vec<_>>().join(", ")
+            );
+            Ok(json!({
+                "status": "ok",
+                "length": bytes.len(),
+                "max_bytes": max_bytes,
+                "overflow": bytes.len() > max_bytes,
+                "hex": hex,
+                "c_array": c_array,
+                "backend": "rust-native"
+            }))
+        }
+        "hci_decode" => {
+            let raw_hex = args["hex"]
+                .as_str()
+                .or_else(|| args["data"].as_str())
+                .ok_or("`hex` required for hci_decode")?;
+            let bytes = parse_hex_string(raw_hex);
+            if bytes.is_empty() {
+                return Err("No valid hex bytes found in `hex`".into());
+            }
+            let summary = match bytes[0] {
+                0x01 if bytes.len() >= 4 => json!({
+                    "layer": "HCI CMD",
+                    "opcode": format!("0x{:04X}", u16::from_le_bytes([bytes[1], bytes[2]])),
+                    "param_len": bytes[3]
+                }),
+                0x04 if bytes.len() >= 3 => {
+                    let evt = bytes[1];
+                    let mut obj = json!({ "layer": "HCI EVT", "event_code": format!("0x{evt:02X}") });
+                    if evt == 0x05 && bytes.len() >= 7 {
+                        obj["event"] = json!("Disconnection Complete");
+                        obj["reason"] = json!(format!("0x{:02X}", bytes[6]));
+                    } else if evt == 0x0E && bytes.len() >= 7 {
+                        let op = u16::from_le_bytes([bytes[4], bytes[5]]);
+                        obj["event"] = json!("Command Complete");
+                        obj["opcode"] = json!(format!("0x{op:04X}"));
+                        obj["hci_status"] = json!(format!("0x{:02X}", bytes[6]));
+                        if op == 0x201F && bytes.len() >= 9 {
+                            obj["rx_packets"] = json!(u16::from_le_bytes([bytes[7], bytes[8]]));
+                        }
+                    } else if evt == 0x3E && bytes.len() >= 4 {
+                        obj["event"] = json!("LE Meta Event");
+                        obj["subevent"] = json!(format!("0x{:02X}", bytes[3]));
+                    }
+                    obj
+                }
+                0x02 if bytes.len() >= 5 => json!({
+                    "layer": "HCI ACL",
+                    "handle": format!("0x{:03X}", u16::from_le_bytes([bytes[1], bytes[2]]) & 0x0FFF),
+                    "len": u16::from_le_bytes([bytes[3], bytes[4]])
+                }),
+                _ => json!({ "layer": "RAW", "len": bytes.len() }),
+            };
+            Ok(json!({ "status": "ok", "decoded": summary, "backend": "rust-native" }))
+        }
+        "param_calc" => {
+            let ci_ms = args["conn_interval_ms"].as_f64().unwrap_or(15.0);
+            let lat = args["slave_latency"].as_u64().unwrap_or(0);
+            let timeout_ms = args["supervision_timeout_ms"].as_u64().unwrap_or(4000);
+            let mtu = args["att_mtu"].as_u64().unwrap_or(247).clamp(23, 517);
+            let dle = args["dle_payload"].as_u64().unwrap_or(251).clamp(27, 251);
+            let pkts = args["packets_per_ci"].as_u64().unwrap_or(4).clamp(1, 12);
+            let min_to = (1.0 + lat as f64) * ci_ms * 2.0;
+            let spec_valid = (7.5..=4000.0).contains(&ci_ms)
+                && lat <= 499
+                && (100..=32000).contains(&timeout_ms)
+                && (timeout_ms as f64) > min_to;
+            let app_bytes = mtu.saturating_sub(3);
+            let pkts_per_att = ((app_bytes + 4 + dle - 1) / dle).max(1);
+            let eff_per_pkt = app_bytes / pkts_per_att;
+            let bytes_per_sec = (pkts as f64 * eff_per_pkt as f64) / (ci_ms.max(7.5) / 1000.0);
+            Ok(json!({
+                "status": "ok",
+                "spec_valid": spec_valid,
+                "min_supervision_timeout_ms": min_to,
+                "max_throughput_kbps": (bytes_per_sec * 8.0) / 1000.0,
+                "max_throughput_kbs": bytes_per_sec / 1024.0,
+                "backend": "rust-native"
+            }))
+        }
+        "scan_start" | "scan_stop" | "devices" | "connect" | "disconnect" | "gatt_read"
+        | "gatt_write" | "gatt_subscribe" => {
+            let bridge_action = format!("ble_{action}");
+            let mut norm = args.as_object().cloned().unwrap_or_default();
+            norm.remove("action");
+            match crate::ui_bridge::call(&bridge_action, &Value::Object(norm))? {
+                Some(resp) => Ok(resp),
+                None => Err(
+                    "PC Bluetooth Central requires running AI-HIL Debugger desktop app (Desktop Bridge not active)."
+                        .into(),
+                ),
+            }
+        }
+        other => Err(format!("Unknown hil_ble action: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

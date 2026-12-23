@@ -627,6 +627,7 @@ fn dispatch(
 ) -> Result<Value, String> {
     match method {
         "hil_serial" => dispatch_compact_serial(args),
+        "hil_ble" => hil_runtime::ble_dtm::dispatch_compact_ble(args),
         "hil_probe" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
             let needs_arb = !matches!(action.as_str(), "list");

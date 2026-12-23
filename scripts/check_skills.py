@@ -67,6 +67,7 @@ def main() -> int:
         "hil_test",
         "hil_analyze",
         "hil_stream",
+        "hil_ble",
         "batch_read_mem",
         "send_and_expect",
         "ble_dtm",
@@ -80,7 +81,7 @@ def main() -> int:
         print(f"[check_skills] ERROR: Required bridge/compact guidance missing from SKILL.md: {missing_kw}")
         return 1
 
-    print(f"[check_skills] OK ({len(tool_names)} legacy + 8 compact MCP tools documented, canonical == mirror)")
+    print(f"[check_skills] OK ({len(tool_names)} legacy + {len(compact_code)} compact MCP tools documented, canonical == mirror)")
     return 0
 
 

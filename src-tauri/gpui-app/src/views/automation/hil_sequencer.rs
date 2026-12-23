@@ -70,7 +70,7 @@ pub struct ParsedHilPlan {
     pub steps: Vec<HilStep>,
 }
 
-const STEP_TEMPLATES: [(&str, &str, &str); 11] = [
+const STEP_TEMPLATES: [(&str, &str, &str); 14] = [
     ("swd.list_probes", "扫描 SWD 调试探针", ""),
     ("swd.flash", "SWD 烧录固件镜像 (路径[@0x基址])", "firmware/app.bin"),
     ("swd.read_mem", "读取内存断言 (地址:长度[=期望HEX])", "0x20000000:4=0x20008000"),
@@ -80,6 +80,9 @@ const STEP_TEMPLATES: [(&str, &str, &str); 11] = [
     ("serial.send", "发送串口指令 (需先打开串口)", "AT+VER\\r\\n"),
     ("serial.expect", "等待串口回复匹配 (文本|超时ms)", "OK|2000"),
     ("serial.send_and_expect", "原子发送并等待匹配 (命令|期望|超时ms)", "AT+VER\\r\\n|OK|2000"),
+    ("ble.scan_assert", "BLE 无线广播扫描断言 (关键字|最低RSSI|超时ms)", "ING_BLE|-80|5000"),
+    ("ble.gatt_write", "BLE GATT 写入特征 (SvcUUID|CharUUID|HEX[|no_rsp])", "6e400001-b5a3-f393-e0a9-e50e24dcca9e|6e400002-b5a3-f393-e0a9-e50e24dcca9e|01 02"),
+    ("ble.gatt_expect_notify", "BLE 等待 GATT Notify (UUID片段|期望HEX或文本|超时ms)", "FFE1|OK|3000"),
     ("delay_ms", "硬件稳定等待延时", "200"),
     ("report.summary", "汇总自动化测试结果", "junit+md"),
 ];
@@ -100,6 +103,9 @@ const KNOWN_ACTIONS: &[&str] = &[
     "serial.send",
     "serial.expect",
     "serial.send_and_expect",
+    "ble.scan_assert",
+    "ble.gatt_write",
+    "ble.gatt_expect_notify",
     "delay_ms",
     "report.summary",
 ];
@@ -942,6 +948,112 @@ impl HilTestSequencerView {
                         collected.len()
                     ),
                 )
+            }
+            "ble.scan_assert" => {
+                let parts: Vec<&str> = step.param.split('|').map(str::trim).collect();
+                let kw = parts.first().copied().unwrap_or("").to_ascii_lowercase();
+                if kw.is_empty() {
+                    return (false, "ble.scan_assert 需要参数: 关键字|最低RSSI|超时ms".into());
+                }
+                let min_rssi: i16 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(-90);
+                let timeout_ms: u64 = parts
+                    .get(2)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(5000)
+                    .clamp(300, 30_000);
+                if let Err(e) = backend.ble_central.start_scan() {
+                    return (false, format!("启动本机 BLE 扫描失败: {e}"));
+                }
+                let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+                while std::time::Instant::now() < deadline {
+                    if cancel.load(Ordering::Acquire) {
+                        backend.ble_central.stop_scan();
+                        return (false, "BLE 扫描断言已被用户中止".into());
+                    }
+                    let snap = backend.ble_central.snapshot();
+                    if let Some(dev) = snap.devices.iter().find(|d| {
+                        (d.name.to_ascii_lowercase().contains(&kw)
+                            || d.address.to_ascii_lowercase().contains(&kw))
+                            && d.rssi.unwrap_or(-127) >= min_rssi
+                    }) {
+                        backend.ble_central.stop_scan();
+                        return (
+                            true,
+                            format!(
+                                "扫描命中 BLE 设备 `{}` ({}) RSSI={} dBm >= {} dBm",
+                                dev.name,
+                                dev.address,
+                                dev.rssi.unwrap_or(-127),
+                                min_rssi
+                            ),
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                backend.ble_central.stop_scan();
+                (
+                    false,
+                    format!("BLE 扫描超时 ({timeout_ms}ms)：未发现匹配 `{kw}` 且 RSSI >= {min_rssi} dBm 的广播"),
+                )
+            }
+            "ble.gatt_write" => {
+                let parts: Vec<&str> = step.param.split('|').map(str::trim).collect();
+                if parts.len() < 3 {
+                    return (false, "ble.gatt_write 参数格式: SvcUUID|CharUUID|HEX[|no_rsp]".into());
+                }
+                let with_rsp = !parts
+                    .get(3)
+                    .map(|s| s.eq_ignore_ascii_case("no_rsp"))
+                    .unwrap_or(false);
+                let bytes = match hil_desktop_core::parse_hex_bytes_flexible(parts[2]) {
+                    Ok(b) => b,
+                    Err(e) => return (false, format!("ble.gatt_write HEX 解析失败: {e}")),
+                };
+                match backend
+                    .ble_central
+                    .write_characteristic(parts[0], parts[1], bytes.clone(), with_rsp)
+                {
+                    Ok(()) => (true, format!("已下发 GATT 写入 {} B ({})", bytes.len(), parts[1])),
+                    Err(e) => (false, format!("GATT 写入失败: {e}")),
+                }
+            }
+            "ble.gatt_expect_notify" => {
+                let parts: Vec<&str> = step.param.split('|').map(str::trim).collect();
+                if parts.len() < 2 {
+                    return (false, "ble.gatt_expect_notify 参数格式: UUID片段|期望HEX或文本|超时ms".into());
+                }
+                let char_kw = parts[0].to_ascii_lowercase();
+                let expect = parts[1].to_ascii_lowercase();
+                let timeout_ms: u64 = parts
+                    .get(2)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(3000)
+                    .clamp(200, 30_000);
+                let base_ts = backend
+                    .ble_central
+                    .snapshot()
+                    .logs
+                    .last()
+                    .map(|l| l.timestamp_ms)
+                    .unwrap_or(0);
+                let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+                while std::time::Instant::now() < deadline {
+                    if cancel.load(Ordering::Acquire) {
+                        return (false, "等待 GATT Notify 已被用户中止".into());
+                    }
+                    let snap = backend.ble_central.snapshot();
+                    if let Some(hit) = snap.logs.iter().rev().find(|l| {
+                        l.timestamp_ms > base_ts
+                            && l.direction == "NTF"
+                            && (char_kw.is_empty() || l.char_label.to_ascii_lowercase().contains(&char_kw))
+                            && (l.hex.to_ascii_lowercase().contains(&expect)
+                                || l.text.to_ascii_lowercase().contains(&expect))
+                    }) {
+                        return (true, format!("命中 GATT Notify [{}]: {} ({})", hit.char_label, hit.hex, hit.text));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                (false, format!("等待 GATT Notify `{}` 超时 ({}ms)", parts[1], timeout_ms))
             }
             "delay_ms" => {
                 let Ok(ms) = step.param.trim().parse::<u64>() else {
