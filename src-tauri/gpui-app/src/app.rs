@@ -967,7 +967,7 @@ impl MainApp {
         self.last_seen_cfg_rev = self.backend.config.revision();
         self.reload_views_from_config(&cfg, cx);
         self.backend.notify_info(format!(
-            "串口接收文本颜色已切换为: {}",
+            "串口终端文本颜色已切换为: {}",
             serial_rx_color_label(norm)
         ));
     }
@@ -2789,14 +2789,14 @@ impl MainApp {
                                         div()
                                             .text_size(rem_px(11.5))
                                             .font_semibold()
-                                            .child("串口接收数据文本颜色 (RX 默认配色)"),
+                                            .child("串口终端文本颜色 (RX / TX / 系统日志统一配色)"),
                                     )
                                     .child(
                                         div()
                                             .text_size(rem_px(10.5))
                                             .text_color(theme.muted_foreground)
                                             .child(format!(
-                                                "当前: {} · 适用于日志与 TTY 视图（开启 ANSI 时彩色码仍优先）",
+                                                "当前: {} · 统一作用于 RX、TX、开关串口日志与 TTY（开启 ANSI 时彩色码仍优先）",
                                                 serial_rx_color_label(self.serial_rx_color_hex)
                                             )),
                                     ),
@@ -2835,12 +2835,12 @@ impl MainApp {
                                             .bg(sem.success.opacity(0.2))
                                             .text_color(sem.success)
                                             .font_semibold()
-                                            .child("RX"),
+                                            .child("SYS/TX/RX"),
                                     )
                                     .child(
                                         div()
                                             .text_color(preview_fg)
-                                            .child("temp=26.5C, rpm=1500 [OK]"),
+                                            .child("已连接 COM3 · AT+VER · temp=26.5C [OK]"),
                                     )
                             }),
                     )
@@ -2900,7 +2900,7 @@ impl MainApp {
                                 div()
                                     .text_size(rem_px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child("自定义 RX HEX:"),
+                                    .child("自定义终端颜色 HEX:"),
                             )
                             .child(
                                 div()

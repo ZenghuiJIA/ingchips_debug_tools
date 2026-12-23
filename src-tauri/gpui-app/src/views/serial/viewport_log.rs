@@ -221,7 +221,7 @@ impl SerialSessionPane {
             cfg.serial_rx_color_hex = norm;
         });
         self.backend.notify_info(format!(
-            "串口接收文本颜色已切换为: {}",
+            "串口终端文本颜色已切换为: {}",
             serial_rx_color_label(norm)
         ));
         cx.notify();
@@ -662,7 +662,7 @@ impl SerialSessionPane {
                             .font_semibold()
                             .text_color(theme.muted_foreground)
                             .child(format!(
-                                "接收颜色: {}",
+                                "终端颜色(统一): {}",
                                 serial_rx_color_label(active_rx_hex)
                             )),
                     )
@@ -808,24 +808,25 @@ impl SerialSessionPane {
         };
         let list_logs = Arc::clone(&logs_arc);
         let ansi_color_enabled = self.ansi_color_enabled;
-        let rx_fg: Hsla = self
+        let term_fg: Hsla = self
             .rx_text_color_hex
             .map(|h| rgb(h).into())
             .unwrap_or(log_fg);
+        let term_meta_fg: Hsla = self
+            .rx_text_color_hex
+            .map(|h| Hsla::from(rgb(h)).opacity(0.68))
+            .unwrap_or(muted_fg);
 
         let render_row = move |line_no: usize| {
             let entry = &list_logs[line_no];
             let entry_seq = entry.seq_id;
-            let row_default_fg: Hsla = if entry.direction == "RX" {
-                rx_fg
-            } else {
-                log_fg
-            };
+            // Unified CRT terminal monochrome text color across RX, TX, SYS (open/close port), and ERR
+            let row_default_fg: Hsla = term_fg;
             let badge_color: Hsla = match entry.direction {
                 "RX" => sem.success,
                 "TX" => sem.info,
                 "ERR" => sem.danger,
-                _ => muted_fg,
+                _ => term_meta_fg,
             };
             let hl_color = match_compiled_highlight_color(&entry.text, &hl_rules);
             let is_search_focus = active_match_idx == Some(line_no);
@@ -894,7 +895,7 @@ impl SerialSessionPane {
                         .flex_shrink_0()
                         .w(seq_col_w)
                         .text_size(seq_font_px)
-                        .text_color(muted_fg)
+                        .text_color(term_meta_fg)
                         .child(format!("{:0width$}", entry_seq, width = seq_digits)),
                 )
                 .child(
@@ -913,7 +914,12 @@ impl SerialSessionPane {
                         Some(dt) => format!("[{} +{}ms]", hms, dt),
                         None => format!("[{}]", hms),
                     };
-                    this.child(div().flex_shrink_0().text_color(muted_fg).child(ts_label))
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(term_meta_fg)
+                            .child(ts_label),
+                    )
                 });
 
             if hex_mode && !entry.raw.is_empty() {

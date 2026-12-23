@@ -980,8 +980,8 @@ mod tests {
                     seq_id: 4,
                     timestamp_ms: 1_700_000_001_500,
                     delta_ms: Some(100),
-                    direction: "ERR",
-                    text: "TIMEOUT".into(),
+                    direction: "SYS",
+                    text: "已连接 VCOM1 @ 115200 8N1".into(),
                     raw: Arc::from([]),
                     closed: true,
                 }));
@@ -1020,7 +1020,7 @@ mod tests {
         assert!(!clip_no_tx.contains("\x1b["), "ANSI escapes must be stripped on copy");
         assert!(!clip_no_tx.contains("AT+STAT?"), "Hidden TX must NOT be copied: {clip_no_tx}");
         assert!(clip_no_tx.contains("STAT=OK"));
-        assert!(clip_no_tx.contains("TIMEOUT"));
+        assert!(clip_no_tx.contains("已连接 VCOM1 @ 115200 8N1"));
 
         // Re-enable TX -> all 4 rows restored cleanly!
         pane_entity.update(cx, |pane, cx| {
