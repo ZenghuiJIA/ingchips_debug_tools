@@ -1,6 +1,6 @@
 [package]
 name = "hil-desktop-core"
-version = "1.6.0"
+version = "1.5.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "Tauri-free pure-Rust desktop backend for AI-HIL Debugger"

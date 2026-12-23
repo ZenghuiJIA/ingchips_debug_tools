@@ -6,7 +6,7 @@
 
 一款基于 **Rust 原生 GPUI（GPU 加速零 WebView）**、纯 Rust **CMSIS-Pack `.FLM` 原生烧录**、**5 子页纯 Rust BLE 综合工作台** 与 **超低内存 9 合 1 Compact MCP** 构建的现代嵌入式调试上位机。提供 **15 个专业嵌入式调试工作区**、跨进程串口/SWD/BLE 协同桥接，以及面向 AI Coding Agent 的原生 MCP 工具链。
 
-> 当前版本：**v1.6.0**（纯 Rust GPUI 架构，支持 Windows / Linux 双端构建；Windows 端内置应用内自动更新检测）。  
+> 当前版本：**v1.5.3**（纯 Rust GPUI 架构，支持 Windows / Linux 双端构建；Windows 端内置应用内自动更新检测）。  
 > 📖 **完整 15 模块图文使用指南**：[**`docs/USER_GUIDE.md`**](docs/USER_GUIDE.md) · **MCP 接入文档**：[`mcp/README.md`](mcp/README.md) · **AI Skill 规范**：[`skills/embedded-hil-debugger/SKILL.md`](skills/embedded-hil-debugger/SKILL.md)  
 > *注：真实 MCU 外设烧录、热插拔与射频测试仍需结合具体目标板上板验收。*
 

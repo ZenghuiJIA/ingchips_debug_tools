@@ -1,6 +1,6 @@
 # AI-HIL Debugger 使用指南（User Guide）
 
-> 适用版本：**v1.6.0+（GPUI Native 原生桌面版 + 纯 Rust 9 合 1 Compact MCP）**  
+> 适用版本：**v1.5.3+（GPUI Native 原生桌面版 + 纯 Rust 9 合 1 Compact MCP）**  
 > 本指南系统介绍 AI-HIL Debugger 的全局操作、15 个专业嵌入式调试工作区、AI Agent MCP 协同以及常见问题排查。
 
 ---
