@@ -1,5 +1,5 @@
 use super::common::{now_ms_u64, parse_hex_u32_strict, section_header, workspace_context_tags};
-use super::live_watch::{LiveWatchEntry, STREAM_INTERVALS_MS};
+use super::live_watch::STREAM_INTERVALS_MS;
 use crate::theme::SemanticColors;
 use crate::typography::{mono_font_size, rem_px};
 use gpui::{
@@ -9,14 +9,14 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
     checksum::parse_hex_bytes, is_swd_paused_error, search_bytes_in_memory, AppConfig,
     DesktopBackend, ElfSymbolInfo, WatchVarType, WorkspaceContext,
 };
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -62,16 +62,15 @@ pub struct MemoryInspectorView {
     pub(super) watch_addr_input: Entity<InputState>,
     pub(super) watch_write_input: Entity<InputState>,
     pub(super) watch_type_idx: usize,
+    pub(super) watch_type_select: Entity<SelectState<Vec<String>>>,
     pub(super) watch_prefer_hex: bool,
-    pub(super) watch_entries: Vec<LiveWatchEntry>,
-    pub(super) watch_streaming: bool,
-    pub(super) watch_gen: u64,
-    pub(super) watch_sim_tick: u64,
-    pub(super) watch_paused_notice: Option<String>,
+    last_lw_rev: u64,
     pub(super) is_streaming: bool,
     stream_gen: u64,
     stream_paused_notice: Option<String>,
     pub(super) interval_idx: usize,
+    read_size_select: Entity<SelectState<Vec<String>>>,
+    interval_select: Entity<SelectState<Vec<String>>>,
     last_elapsed_ms: Option<f32>,
     last_backend: &'static str,
     _subscriptions: Vec<Subscription>,
@@ -96,18 +95,30 @@ impl MemoryInspectorView {
             InputState::new(window, cx).placeholder("在线原子改值 (64b 整数 / 浮点 / 0xHEX)")
         });
 
-        let watch_entries: Vec<LiveWatchEntry> = cfg
-            .live_watch_vars
+        let last_lw_rev = backend.live_watch.revision();
+        let read_size_items: Vec<String> = READ_SIZES.iter().map(|s| format!("{} B", s)).collect();
+        let read_size_select = cx.new(|cx| {
+            SelectState::new(read_size_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let interval_items: Vec<String> = STREAM_INTERVALS_MS
             .iter()
-            .map(|v| LiveWatchEntry {
-                name: v.name.clone(),
-                address: v.address as u32,
-                var_type: WatchVarType::from_key(&v.var_type),
-                enabled: v.enabled,
-                last_value: None,
-                last_typed: None,
-            })
+            .map(|ms| format!("{}ms ({}Hz)", ms, 1000 / ms))
             .collect();
+        let interval_select = cx.new(|cx| {
+            SelectState::new(interval_items, Some(IndexPath::default().row(1)), window, cx)
+        });
+        let watch_type_items: Vec<String> = WatchVarType::ALL
+            .iter()
+            .map(|t| t.label().to_string())
+            .collect();
+        let watch_type_select = cx.new(|cx| {
+            SelectState::new(
+                watch_type_items,
+                Some(IndexPath::default().row(4)),
+                window,
+                cx,
+            )
+        });
 
         let initial_elf = backend.workspace.current_elf();
         let (elf_file_path, elf_file_mtime, elf_has_dwarf, elf_symbols) =
@@ -150,6 +161,54 @@ impl MemoryInspectorView {
             |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Change) {
                     this.run_memory_search(cx);
+                }
+            },
+        );
+        let read_size_sub = cx.subscribe_in(
+            &read_size_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = READ_SIZES
+                        .iter()
+                        .position(|s| format!("{} B", s) == chosen.as_str())
+                    {
+                        this.read_size_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let interval_sub = cx.subscribe_in(
+            &interval_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = STREAM_INTERVALS_MS
+                        .iter()
+                        .position(|ms| format!("{}ms ({}Hz)", ms, 1000 / ms) == chosen.as_str())
+                    {
+                        this.interval_idx = pos;
+                        this.backend
+                            .live_watch
+                            .set_interval_ms(STREAM_INTERVALS_MS[pos]);
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let watch_type_sub = cx.subscribe_in(
+            &watch_type_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = WatchVarType::ALL
+                        .iter()
+                        .position(|t| t.label() == chosen.as_str())
+                    {
+                        this.watch_type_idx = pos;
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -203,23 +262,11 @@ impl MemoryInspectorView {
                     v.elf_file_path = Some(art.path.clone());
                     v.elf_file_mtime = Some(new_mtime);
                     v.elf_has_dwarf = art.watch_summary.has_dwarf;
-                    let mut by_name: HashMap<&str, u64> = HashMap::new();
-                    for s in &art.watch_summary.symbols {
-                        by_name.insert(s.name.as_str(), s.address);
-                    }
-                    let mut updated_cnt = 0usize;
-                    for w in &mut v.watch_entries {
-                        if let Some(&new_addr) = by_name.get(w.name.as_str()) {
-                            if w.address != new_addr as u32 {
-                                w.address = new_addr as u32;
-                                updated_cnt += 1;
-                            }
-                        }
-                    }
+                    let updated_cnt = v
+                        .backend
+                        .live_watch
+                        .rebind_from_elf_symbols(&art.watch_summary.symbols);
                     v.elf_symbols = art.watch_summary.symbols.clone();
-                    if updated_cnt > 0 {
-                        v.persist_watch_vars();
-                    }
                     if !was_initial {
                         v.backend.notify_success(format!(
                             "检测到 ELF 重新编译且写入稳定，已热重载 {} 个符号（自动同步 {} 个监控地址）",
@@ -229,6 +276,27 @@ impl MemoryInspectorView {
                     }
                     cx.notify();
                 });
+            }
+        })
+        .detach();
+
+        // Sync live values & streaming state from shared backend LiveWatchService
+        cx.spawn(async move |view, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let keep = view
+                .update(cx, |v, cx| {
+                    let rev = v.backend.live_watch.revision();
+                    if rev != v.last_lw_rev {
+                        v.last_lw_rev = rev;
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
             }
         })
         .detach();
@@ -256,36 +324,25 @@ impl MemoryInspectorView {
             watch_addr_input,
             watch_write_input,
             watch_type_idx: 4,
+            watch_type_select,
             watch_prefer_hex: false,
-            watch_entries,
-            watch_streaming: false,
-            watch_gen: 0,
-            watch_sim_tick: 0,
-            watch_paused_notice: None,
+            last_lw_rev,
             is_streaming: false,
             stream_gen: 0,
             stream_paused_notice: None,
             interval_idx: 1,
+            read_size_select,
+            interval_select,
             last_elapsed_ms: None,
             last_backend: "未读取",
-            _subscriptions: vec![sub, search_sub],
+            _subscriptions: vec![sub, search_sub, read_size_sub, interval_sub, watch_type_sub],
         }
     }
 
     pub fn reload_from_config(&mut self, cfg: &AppConfig, cx: &mut Context<Self>) {
         self.show_live_watch = cfg.memory_show_live_watch;
-        self.watch_entries = cfg
-            .live_watch_vars
-            .iter()
-            .map(|v| LiveWatchEntry {
-                name: v.name.clone(),
-                address: v.address as u32,
-                var_type: WatchVarType::from_key(&v.var_type),
-                enabled: v.enabled,
-                last_value: None,
-                last_typed: None,
-            })
-            .collect();
+        self.backend.live_watch.reload_from_config(cfg);
+        self.last_lw_rev = self.backend.live_watch.revision();
         cx.notify();
     }
 
@@ -447,7 +504,7 @@ impl MemoryInspectorView {
         self.stream_paused_notice = None;
         let my_gen = self.stream_gen;
         if !self.is_streaming {
-            if !self.watch_streaming {
+            if !self.backend.live_watch.is_streaming() {
                 self.backend.debug_probe.release_native_probe();
             }
             cx.notify();
@@ -554,11 +611,8 @@ impl Render for MemoryInspectorView {
         let addr_col_w = px(f32::from(mono_px) * 8.8);
         let ascii_col_w = px(f32::from(mono_px) * 11.4);
 
-        let interval_ms = STREAM_INTERVALS_MS[self.interval_idx % STREAM_INTERVALS_MS.len()];
-        let hz = 1000 / interval_ms;
         let mode_badge = self.backend.debug_probe.mode().short_badge();
         let diff_count = self.changed_mask.iter().filter(|&&c| c).count();
-        let read_len = self.current_read_len();
 
         v_flex()
             .size_full()
@@ -598,15 +652,9 @@ impl Render for MemoryInspectorView {
                                 )
                             })
                             .child(
-                                Button::new("mem-read-len")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("{} B", read_len))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.read_size_idx =
-                                            (this.read_size_idx + 1) % READ_SIZES.len();
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .w(rem_px(82.))
+                                    .child(Select::new(&self.read_size_select).xsmall()),
                             )
                             .child(
                                 Button::new("mem-read-once")
@@ -632,14 +680,9 @@ impl Render for MemoryInspectorView {
                                 }
                             })
                             .child(
-                                Button::new("mem-interval")
-                                    .xsmall()
-                                    .label(format!("{}ms ({}Hz)", interval_ms, hz))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.interval_idx =
-                                            (this.interval_idx + 1) % STREAM_INTERVALS_MS.len();
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .w(rem_px(114.))
+                                    .child(Select::new(&self.interval_select).xsmall()),
                             ),
                     ),
             )

@@ -18,13 +18,14 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::InputState,
     select::{Select, SelectEvent, SelectState},
     tag::Tag,
     v_flex, ActiveTheme as _, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
     dsp::{compute_fft, measure_waveform},
-    BackendEvent, DesktopBackend,
+    BackendEvent, DesktopBackend, SWD_ELF_SOURCE_PORT,
 };
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
@@ -67,6 +68,10 @@ pub struct WaveformPlotterView {
     pub(super) stacked_mode: bool,
     pub(super) stacked_scroll_offset: usize,
     pub(super) source_filter: Option<String>,
+    pub(super) show_elf_panel: bool,
+    pub(super) elf_filter_input: Entity<InputState>,
+    pub(super) elf_write_input: Entity<InputState>,
+    pub(super) last_live_watch_rev: u64,
     pub(super) show_quick_pad: bool,
     pub(super) quick_pad_port: Option<String>,
     pub(super) protocol_idx: usize,
@@ -88,6 +93,9 @@ pub struct WaveformPlotterView {
     pub(super) trigger_level: f64,
     pub(super) trigger_armed: bool,
     pub(super) last_canvas_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    source_select: Entity<SelectState<Vec<String>>>,
+    last_source_items: Vec<String>,
+    pub(super) elf_interval_select: Entity<SelectState<Vec<String>>>,
     win_select: Entity<SelectState<Vec<String>>>,
     fps_select: Entity<SelectState<Vec<String>>>,
     proto_select: Entity<SelectState<Vec<String>>>,
@@ -112,23 +120,17 @@ impl WaveformPlotterView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let channels = Arc::new(Mutex::new(vec![
-            ChannelSeries::new_with_sim("[SIM] CH1_Sin", CHANNEL_COLORS[0], true),
-            ChannelSeries::new_with_sim("[SIM] CH2_Cos", CHANNEL_COLORS[1], true),
-            ChannelSeries::new_with_sim("[SIM] CH3_Tri", CHANNEL_COLORS[2], true),
-        ]));
+        // Start clean with no misleading fake `[SIM]` startup traces; real Serial/RTT/TCP/UDP/ELF
+        // telemetry streams populate automatically, or user can opt into the 50Hz demo signal.
+        let channels = Arc::new(Mutex::new(Vec::<ChannelSeries>::new()));
 
-        {
-            let mut chs = channels.lock().unwrap();
-            for i in 0..180 {
-                let t = i as f64 / SAMPLE_RATE_HZ;
-                let ts = (i as u64) * 20;
-                chs[0].push_with_ts((2.0 * PI * 2.0 * t).sin() * 10.0, ts);
-                chs[1].push_with_ts((2.0 * PI * 2.0 * t).cos() * 8.0, ts);
-                let tri = (2.0 / PI) * ((2.0 * PI * 1.0 * t).sin()).asin() * 6.0;
-                chs[2].push_with_ts(tri, ts);
-            }
-        }
+        let elf_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选 ELF 变量名 / 结构体成员 / 地址...")
+        });
+        let elf_write_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("在线改值 (用于实时调参/激励波形)...")
+        });
+        let last_live_watch_rev = backend.live_watch.revision();
 
         let data_dirty = Arc::new(AtomicBool::new(false));
         let ch_ref = Arc::clone(&channels);
@@ -145,6 +147,31 @@ impl WaveformPlotterView {
         let refresh_rate_idx = Arc::new(AtomicU8::new(3)); // Default 60Hz (16ms)
         let rate_ref = Arc::clone(&refresh_rate_idx);
 
+        let init_src_items: Vec<String> = vec!["数据源: 全部".into()];
+        let source_select = cx.new(|cx| {
+            SelectState::new(
+                init_src_items.clone(),
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let elf_int_items: Vec<String> = hil_desktop_core::LIVE_WATCH_INTERVALS_MS
+            .iter()
+            .map(|ms| format!("{} ms", ms))
+            .collect();
+        let init_elf_int_row = hil_desktop_core::LIVE_WATCH_INTERVALS_MS
+            .iter()
+            .position(|&m| m == backend.live_watch.snapshot().interval_ms)
+            .unwrap_or(2);
+        let elf_interval_select = cx.new(|cx| {
+            SelectState::new(
+                elf_int_items,
+                Some(IndexPath::default().row(init_elf_int_row)),
+                window,
+                cx,
+            )
+        });
         let win_items: Vec<String> = vec![
             "100 pts".into(),
             "300 pts".into(),
@@ -174,6 +201,38 @@ impl WaveformPlotterView {
             SelectState::new(trig_items, Some(IndexPath::default().row(0)), window, cx)
         });
 
+        let source_sub = cx.subscribe_in(
+            &source_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if chosen.starts_with("数据源: 全部") || chosen == "All" {
+                        this.source_filter = None;
+                    } else {
+                        this.source_filter = Some(chosen.clone());
+                    }
+                    this.stacked_scroll_offset = 0;
+                    this.last_dsp_eval = None;
+                    cx.notify();
+                }
+            },
+        );
+        let elf_int_sub = cx.subscribe_in(
+            &elf_interval_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(ms) = chosen
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        this.backend.live_watch.set_interval_ms(ms);
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let win_sub = cx.subscribe_in(
             &win_select,
             window,
@@ -217,14 +276,28 @@ impl WaveformPlotterView {
                     };
                     let mode =
                         hil_desktop_core::TelemetryParserMode::from_u8(this.protocol_idx as u8);
-                    // Scope protocol change to filtered port if selected, otherwise update global default
-                    if let Some(ref port) = this.source_filter {
-                        this.backend.serial.set_port_telemetry_mode(port, mode);
+                    // Scope protocol change to filtered stream source (Serial/RTT/TCP/UDP) if selected,
+                    // otherwise update the unified global telemetry router default.
+                    if let Some(ref src) = this.source_filter {
+                        if !src.eq_ignore_ascii_case(SWD_ELF_SOURCE_PORT)
+                            && !src.eq_ignore_ascii_case("swd-live-watch")
+                        {
+                            this.backend.telemetry.set_source_mode(src, mode);
+                            this.backend.notify_info(format!(
+                                "{} [{}]: {}",
+                                loc_text("数据源协议已切换", "資料源協定已切換", "Source parser"),
+                                src,
+                                chosen
+                            ));
+                        }
                     } else {
-                        this.backend.serial.set_telemetry_mode(mode);
+                        this.backend.telemetry.set_global_mode(mode);
+                        this.backend.notify_info(format!(
+                            "{}: {}",
+                            loc_text("全局流式协议已切换", "全域串流協定已切換", "Stream parser"),
+                            chosen
+                        ));
                     }
-                    this.backend
-                        .notify_info(format!("{}: {}", loc_text("波形协议已切换", "波形協定已切換", "Waveform parser"), chosen));
                     cx.notify();
                 }
             },
@@ -258,11 +331,17 @@ impl WaveformPlotterView {
                 .await;
             let keep = this
                 .update(cx, |view, cx| {
-                    if !view.paused
-                        && view.is_visible.load(Ordering::Relaxed)
-                        && view.data_dirty.swap(false, Ordering::AcqRel)
-                    {
-                        view.check_single_shot_trigger();
+                    let vis = view.is_visible.load(Ordering::Relaxed);
+                    let lw_rev = view.backend.live_watch.revision();
+                    let lw_changed = lw_rev != view.last_live_watch_rev;
+                    if lw_changed {
+                        view.last_live_watch_rev = lw_rev;
+                    }
+                    let dirty = !view.paused && view.data_dirty.swap(false, Ordering::AcqRel);
+                    if vis && (dirty || lw_changed) {
+                        if dirty {
+                            view.check_single_shot_trigger();
+                        }
                         cx.notify();
                     }
                     true
@@ -293,6 +372,10 @@ impl WaveformPlotterView {
             stacked_mode: false,
             stacked_scroll_offset: 0,
             source_filter: None,
+            show_elf_panel: false,
+            elf_filter_input,
+            elf_write_input,
+            last_live_watch_rev,
             show_quick_pad: false,
             quick_pad_port: None,
             protocol_idx: 0,
@@ -314,6 +397,9 @@ impl WaveformPlotterView {
             trigger_level: 0.0,
             trigger_armed: false,
             last_canvas_bounds: Arc::new(Mutex::new(None)),
+            source_select,
+            last_source_items: init_src_items,
+            elf_interval_select,
             win_select,
             fps_select,
             proto_select,
@@ -322,7 +408,7 @@ impl WaveformPlotterView {
             cached_fft_bins: Vec::new(),
             last_dsp_eval: None,
             _sub_id: sub_id,
-            _subscriptions: vec![win_sub, fps_sub, proto_sub, trig_sub],
+            _subscriptions: vec![source_sub, elf_int_sub, win_sub, fps_sub, proto_sub, trig_sub],
         }
     }
 
@@ -416,11 +502,17 @@ impl WaveformPlotterView {
         self.check_single_shot_trigger();
     }
 
-    fn toggle_simulation(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_simulation(&mut self, cx: &mut Context<Self>) {
         self.sim_running = !self.sim_running;
         self.sim_gen = self.sim_gen.wrapping_add(1);
         let my_gen = self.sim_gen;
         if self.sim_running {
+            // Seed an initial window immediately so clicking 50Hz Demo draws right away
+            if !self.channels.lock().unwrap().iter().any(|c| c.is_simulated) {
+                for _ in 0..80 {
+                    self.step_simulation();
+                }
+            }
             cx.spawn(async move |this, cx| loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(20))
@@ -580,21 +672,29 @@ impl WaveformPlotterView {
         eff_fs_hz: f64,
         fs_measured: bool,
         has_sim_only: bool,
-        available_sources: Vec<String>,
         card_bg: Hsla,
         border: Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let src_btn_lbl = match &self.source_filter {
-            None => format!(
-                "{}: {} ({})",
-                loc_text("数据源", "資料源", "Source"),
-                loc_text("全部", "全部", "All"),
-                available_sources.len().max(1)
-            ),
-            Some(s) => format!("{}: {}", loc_text("数据源", "資料源", "Source"), s),
+        let viewing_elf_source = self.source_filter.as_deref().map_or(false, |s| {
+            s.eq_ignore_ascii_case(SWD_ELF_SOURCE_PORT) || s.eq_ignore_ascii_case("swd-live-watch")
+        });
+        let lw_snap = self.backend.live_watch.snapshot();
+        let elf_btn_lbl = if lw_snap.streaming {
+            format!(
+                "{} ({}·运行中)",
+                loc_text("ELF 直采", "ELF 直採", "ELF Watch"),
+                lw_snap.entries.len()
+            )
+        } else if !lw_snap.entries.is_empty() {
+            format!(
+                "{} ({})",
+                loc_text("ELF 直采", "ELF 直採", "ELF Watch"),
+                lw_snap.entries.len()
+            )
+        } else {
+            loc_text("ELF 变量直采", "ELF 變數直採", "ELF Direct Watch").to_string()
         };
-        let sources_for_cycle = available_sources;
 
         v_flex()
             .w_full()
@@ -616,48 +716,30 @@ impl WaveformPlotterView {
                             .flex_wrap()
                             .items_center()
                             .child({
-                                let b = Button::new("wave-src-filter")
+                                let b = Button::new("wave-elf-panel-btn")
                                     .small()
-                                    .label(src_btn_lbl)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if sources_for_cycle.is_empty() {
-                                            this.source_filter = None;
-                                        } else {
-                                            this.source_filter = match &this.source_filter {
-                                                None => Some(sources_for_cycle[0].clone()),
-                                                Some(cur) => {
-                                                    match sources_for_cycle
-                                                        .iter()
-                                                        .position(|s| s.eq_ignore_ascii_case(cur))
-                                                    {
-                                                        Some(i) if i + 1 < sources_for_cycle.len() => {
-                                                            Some(sources_for_cycle[i + 1].clone())
-                                                        }
-                                                        _ => None,
-                                                    }
-                                                }
-                                            };
-                                        }
-                                        this.stacked_scroll_offset = 0;
-                                        this.last_dsp_eval = None;
+                                    .label(elf_btn_lbl)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_elf_panel = !this.show_elf_panel;
                                         cx.notify();
                                     }));
-                                if self.source_filter.is_some() {
+                                if lw_snap.streaming || self.show_elf_panel {
                                     b.primary()
                                 } else {
                                     b
                                 }
                             })
+                            .child(div().w(rem_px(142.)).child(Select::new(&self.source_select).small()))
                             .child({
                                 let b = Button::new("wave-sim")
                                     .small()
                                     .label(if self.sim_running {
-                                        loc_text("停止 50Hz 仿真", "停止 50Hz 模擬", "Stop 50Hz Sim")
+                                        loc_text("停止演示", "停止示範", "Stop Demo")
                                     } else {
-                                        loc_text("启动 50Hz 仿真", "啟動 50Hz 模擬", "Start 50Hz Sim")
+                                        loc_text("50Hz 演示", "50Hz 示範", "50Hz Demo")
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_simulation(cx)));
-                                if self.sim_running { b.danger() } else { b.primary() }
+                                if self.sim_running { b.danger() } else { b.ghost() }
                             })
                             .child({
                                 let b = Button::new("wave-pause")
@@ -707,7 +789,21 @@ impl WaveformPlotterView {
                             })
                             .child(div().w(rem_px(102.)).child(Select::new(&self.win_select).small()))
                             .child(div().w(rem_px(96.)).child(Select::new(&self.fps_select).small()))
-                            .child(div().w(rem_px(155.)).child(Select::new(&self.proto_select).small()))
+                            .child(if viewing_elf_source {
+                                Tag::success()
+                                    .small()
+                                    .child(loc_text(
+                                        "SWD 内存直读 · 免协议",
+                                        "SWD 記憶體直讀 · 免協定",
+                                        "SWD Direct · Zero-Proto",
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(rem_px(155.))
+                                    .child(Select::new(&self.proto_select).small())
+                                    .into_any_element()
+                            })
                             .child({
                                 let b = Button::new("wave-fft-mode")
                                     .small()
@@ -1412,7 +1508,7 @@ impl WaveformPlotterView {
 }
 
 impl Render for WaveformPlotterView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let is_dark = theme.mode.is_dark();
         let sem = SemanticColors::for_theme(is_dark);
@@ -1424,6 +1520,10 @@ impl Render for WaveformPlotterView {
 
         let vis_pts = self.effective_visible_pts();
         let src_filter = self.source_filter.clone();
+
+        let active_stream_sources = self.backend.telemetry.active_sources();
+        let lw_has_entries = !self.backend.live_watch.snapshot().entries.is_empty()
+            || self.backend.live_watch.is_streaming();
 
         let (
             summaries,
@@ -1444,12 +1544,17 @@ impl Render for WaveformPlotterView {
                 .map(|c| c.source_port.clone())
                 .collect();
             let collapse_prefix = src_filter.is_some() || distinct_sources.len() <= 1;
-            let available_sources: Vec<String> = chs
+            let mut src_set: BTreeSet<String> = chs
                 .iter()
                 .map(|c| c.source_port.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
                 .collect();
+            for s in &active_stream_sources {
+                src_set.insert(s.source_id.clone());
+            }
+            if lw_has_entries {
+                src_set.insert(SWD_ELF_SOURCE_PORT.to_string());
+            }
+            let available_sources: Vec<String> = src_set.into_iter().collect();
 
             let summaries: Vec<ChannelSummary> = chs
                 .iter()
@@ -1707,6 +1812,27 @@ impl Render for WaveformPlotterView {
             .map(|(n, col, sl)| (n, col, decimate_minmax_indexed(&sl, 600)))
             .collect();
 
+        // Keep source dropdown items dynamically synced with active Serial/RTT/TCP/UDP/ELF sources
+        let mut desired_src_items = Vec::with_capacity(available_sources.len() + 1);
+        desired_src_items.push(format!("数据源: 全部 ({})", available_sources.len()));
+        desired_src_items.extend(available_sources.iter().cloned());
+        if desired_src_items != self.last_source_items {
+            let sel_row = self
+                .source_filter
+                .as_deref()
+                .and_then(|cur| {
+                    desired_src_items
+                        .iter()
+                        .position(|item| item.eq_ignore_ascii_case(cur))
+                })
+                .unwrap_or(0);
+            self.last_source_items = desired_src_items.clone();
+            self.source_select.update(cx, |s, cx| {
+                s.set_items(desired_src_items, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(sel_row)), window, cx);
+            });
+        }
+
         v_flex()
             .size_full()
             .bg(bg)
@@ -1715,7 +1841,6 @@ impl Render for WaveformPlotterView {
                 eff_fs_hz,
                 fs_measured,
                 has_sim_only,
-                available_sources,
                 card_bg,
                 border,
                 cx,
@@ -1800,7 +1925,28 @@ impl Render for WaveformPlotterView {
                     .p_3()
                     .gap_3()
                     .overflow_hidden()
-                    .child(if self.show_fft_spectrum {
+                    .when(self.show_elf_panel, |this| {
+                        this.child(self.render_elf_watch_panel(
+                            sem,
+                            card_bg,
+                            border,
+                            muted_fg,
+                            mono.clone(),
+                            cx,
+                        ))
+                    })
+                    .child(if summaries.is_empty() && paint_traces.is_empty() {
+                        self.render_empty_source_guide(
+                            &active_stream_sources,
+                            sem,
+                            card_bg,
+                            border,
+                            muted_fg,
+                            mono.clone(),
+                            cx,
+                        )
+                        .into_any_element()
+                    } else if self.show_fft_spectrum {
                         self.render_fft_canvas(
                             fft_bins_snapshot,
                             fft_str,
@@ -1811,8 +1957,17 @@ impl Render for WaveformPlotterView {
                             mono.clone(),
                             cx,
                         )
+                        .into_any_element()
                     } else if self.show_xy_mode {
-                        self.render_xy_canvas(xy_pair, sem, card_bg, border, muted_fg, mono.clone())
+                        self.render_xy_canvas(
+                            xy_pair,
+                            sem,
+                            card_bg,
+                            border,
+                            muted_fg,
+                            mono.clone(),
+                        )
+                        .into_any_element()
                     } else {
                         self.render_time_canvas(
                             paint_traces,
@@ -1828,15 +1983,18 @@ impl Render for WaveformPlotterView {
                             mono.clone(),
                             cx,
                         )
+                        .into_any_element()
                     })
-                    .child(self.render_channel_sidebar(
-                        &summaries,
-                        card_bg,
-                        border,
-                        muted_fg,
-                        mono,
-                        cx,
-                    )),
+                    .when(!summaries.is_empty(), |this| {
+                        this.child(self.render_channel_sidebar(
+                            &summaries,
+                            card_bg,
+                            border,
+                            muted_fg,
+                            mono,
+                            cx,
+                        ))
+                    }),
             )
             .when(self.show_quick_pad, |this| {
                 this.child(self.render_quick_control_bar(card_bg, border, cx))

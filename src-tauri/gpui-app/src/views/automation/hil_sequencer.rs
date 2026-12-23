@@ -1,13 +1,15 @@
 use crate::i18n::loc_text;
 use crate::theme::SemanticColors;
 use crate::typography::rem_px;
-use gpui::{div, prelude::*, ClipboardItem, Context, Entity, Hsla, Window};
+use gpui::{div, prelude::*, ClipboardItem, Context, Entity, Hsla, Subscription, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
+    StyledExt as _,
 };
 use hil_desktop_core::{checksum::parse_hex_bytes, DesktopBackend, SwdFlashOptions};
 use serde::{Deserialize, Serialize};
@@ -266,7 +268,9 @@ pub struct HilTestSequencerView {
     new_title_input: Entity<InputState>,
     new_param_input: Entity<InputState>,
     selected_template_idx: usize,
+    tpl_select: Entity<SelectState<Vec<String>>>,
     exec_logs: Vec<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl HilTestSequencerView {
@@ -277,6 +281,28 @@ impl HilTestSequencerView {
             InputState::new(window, cx)
                 .placeholder("参数 (如: 0x20000000:4=0x20008000 或 app.bin)")
         });
+        let tpl_items: Vec<String> = STEP_TEMPLATES
+            .iter()
+            .map(|(act, _, _)| (*act).to_string())
+            .collect();
+        let tpl_select = cx.new(|cx| {
+            SelectState::new(tpl_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let tpl_sub = cx.subscribe_in(
+            &tpl_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = STEP_TEMPLATES
+                        .iter()
+                        .position(|(act, _, _)| *act == chosen.as_str())
+                    {
+                        this.selected_template_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
 
         Self {
             backend,
@@ -300,9 +326,11 @@ impl HilTestSequencerView {
             new_title_input,
             new_param_input,
             selected_template_idx: 0,
+            tpl_select,
             exec_logs: vec![
                 "[READY] HIL 自动化编排器就绪。已升级标准 serde_yaml 解析、烧录/写内存/HardFault 断言、原地步骤编辑与 Fail-Fast。".into(),
             ],
+            _subscriptions: vec![tpl_sub],
         }
     }
 
@@ -1196,7 +1224,7 @@ impl Render for HilTestSequencerView {
             .iter()
             .filter(|s| s.effective_status() == StepStatus::Fail)
             .count();
-        let (tpl_act, tpl_title, tpl_param) =
+        let (_tpl_act, tpl_title, tpl_param) =
             STEP_TEMPLATES[self.selected_template_idx % STEP_TEMPLATES.len()];
         let editing_idx = self.editing_step_idx;
 
@@ -1496,14 +1524,9 @@ impl Render for HilTestSequencerView {
                     })
                     .bg(theme.secondary)
                     .child(
-                        Button::new("hil-tpl-cycle")
-                            .xsmall()
-                            .label(format!("动作: {}", tpl_act))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_template_idx =
-                                    (this.selected_template_idx + 1) % STEP_TEMPLATES.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(178.))
+                            .child(Select::new(&self.tpl_select).xsmall()),
                     )
                     .child(
                         div()

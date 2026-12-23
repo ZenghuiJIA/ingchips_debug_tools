@@ -24,7 +24,8 @@ mod tests {
     use gpui::{px, rems, AppContext as _, Hsla, TestAppContext, VisualTestContext};
     use gpui_component::{Root, Theme};
     use hil_desktop_core::{
-        AppConfig, ConfigStore, DebugBackendMode, DesktopBackend, WorkspaceContext,
+        AppConfig, ConfigStore, DebugBackendMode, DesktopBackend, LiveWatchService,
+        WorkspaceContext,
     };
     use std::sync::Arc;
 
@@ -37,8 +38,15 @@ mod tests {
             Arc::clone(&cfg),
             Arc::clone(&b.debug_probe),
         );
+        let lw = LiveWatchService::new(
+            b.events.clone(),
+            Arc::clone(&cfg),
+            Arc::clone(&ws),
+            Arc::clone(&b.debug_probe),
+        );
         b.config = cfg;
         b.workspace = ws;
+        b.live_watch = lw;
         b
     }
 

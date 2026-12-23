@@ -1,12 +1,14 @@
 use crate::i18n::loc_text;
 use crate::theme::SemanticColors;
 use crate::typography::rem_px;
-use gpui::{div, prelude::*, ClipboardItem, Context, Hsla, Window};
+use gpui::{div, prelude::*, ClipboardItem, Context, Entity, Hsla, Subscription, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
+    StyledExt as _,
 };
 use hil_desktop_core::{BackendEvent, DesktopBackend, SerialOpenOptions};
 use std::sync::{Arc, Mutex};
@@ -249,7 +251,14 @@ pub struct BleRfHciConsoleView {
     last_status_label: String,
     clock: MonotonicEpochClock,
     rx_shared: Arc<Mutex<BleRxShared>>,
+    port_select: Entity<SelectState<Vec<String>>>,
+    last_port_items: Vec<String>,
+    baud_select: Entity<SelectState<Vec<String>>>,
+    phy_select: Entity<SelectState<Vec<String>>>,
+    payload_select: Entity<SelectState<Vec<String>>>,
+    len_select: Entity<SelectState<Vec<String>>>,
     _rx_sub_id: u64,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Drop for BleRfHciConsoleView {
@@ -263,13 +272,120 @@ impl Drop for BleRfHciConsoleView {
 }
 
 impl BleRfHciConsoleView {
-    pub fn new(backend: DesktopBackend, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ports: Vec<String> = backend
             .serial
             .list_ports()
             .into_iter()
             .map(|p| p.port_name)
             .collect();
+        let init_port_items: Vec<String> = if ports.is_empty() {
+            vec!["(无串口)".into()]
+        } else {
+            ports.clone()
+        };
+        let port_select = cx.new(|cx| {
+            SelectState::new(
+                init_port_items.clone(),
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
+        let baud_items: Vec<String> = BLE_BAUD_PRESETS.iter().map(|b| b.to_string()).collect();
+        let baud_select = cx.new(|cx| {
+            SelectState::new(baud_items, Some(IndexPath::default().row(1)), window, cx)
+        });
+        let phy_items: Vec<String> = vec![
+            "1M PHY".into(),
+            "2M PHY".into(),
+            "Coded S8".into(),
+            "Coded S2".into(),
+        ];
+        let phy_select = cx.new(|cx| {
+            SelectState::new(phy_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let payload_items: Vec<String> = BLE_PAYLOADS.iter().map(|(l, _)| (*l).to_string()).collect();
+        let payload_select = cx.new(|cx| {
+            SelectState::new(payload_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let len_items: Vec<String> = BLE_LENGTHS.iter().map(|l| format!("{} B", l)).collect();
+        let len_select = cx.new(|cx| {
+            SelectState::new(len_items, Some(IndexPath::default().row(2)), window, cx)
+        });
+
+        let port_sub = cx.subscribe_in(
+            &port_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = this.ports.iter().position(|p| p == chosen) {
+                        this.selected_port_idx = pos;
+                        this.port_conflict_holder = None;
+                        this.sync_rx_binding();
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let baud_sub = cx.subscribe_in(
+            &baud_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = BLE_BAUD_PRESETS
+                        .iter()
+                        .position(|b| b.to_string() == chosen.as_str())
+                    {
+                        this.baud_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let phy_sub = cx.subscribe_in(
+            &phy_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.phy_idx = match chosen.as_str() {
+                        "2M PHY" => 1,
+                        "Coded S8" => 2,
+                        "Coded S2" => 3,
+                        _ => 0,
+                    };
+                    cx.notify();
+                }
+            },
+        );
+        let payload_sub = cx.subscribe_in(
+            &payload_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = BLE_PAYLOADS.iter().position(|(l, _)| *l == chosen.as_str())
+                    {
+                        this.payload_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let len_sub = cx.subscribe_in(
+            &len_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = BLE_LENGTHS
+                        .iter()
+                        .position(|l| format!("{} B", l) == chosen.as_str())
+                    {
+                        this.len_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let clock = MonotonicEpochClock::new();
         let clock_rx = clock.clone();
         let rx_shared = Arc::new(Mutex::new(BleRxShared {
@@ -406,7 +522,14 @@ impl BleRfHciConsoleView {
             last_status_label: loc_text("未测量", "未測量", "N/A").into(),
             clock,
             rx_shared,
+            port_select,
+            last_port_items: init_port_items,
+            baud_select,
+            phy_select,
+            payload_select,
+            len_select,
             _rx_sub_id: sub_id,
+            _subscriptions: vec![port_sub, baud_sub, phy_sub, payload_sub, len_sub],
         }
     }
 
@@ -634,7 +757,20 @@ impl BleRfHciConsoleView {
 }
 
 impl Render for BleRfHciConsoleView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired_ports: Vec<String> = if self.ports.is_empty() {
+            vec!["(无串口)".into()]
+        } else {
+            self.ports.clone()
+        };
+        if desired_ports != self.last_port_items {
+            let sel = self.selected_port_idx.min(desired_ports.len().saturating_sub(1));
+            self.last_port_items = desired_ports.clone();
+            self.port_select.update(cx, |s, cx| {
+                s.set_items(desired_ports, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(sel)), window, cx);
+            });
+        }
         let theme = cx.theme();
         let sem = SemanticColors::for_theme(theme.mode.is_dark());
         let blue: Hsla = sem.info;
@@ -658,7 +794,6 @@ impl Render for BleRfHciConsoleView {
         let port_owner = self.backend.serial.port_owner(&active_port);
         let owned_by_ble = port_owner.as_deref() == Some(BLE_PORT_OWNER);
         let occupied_by_other = port_owner.as_deref().filter(|&o| o != BLE_PORT_OWNER);
-        let port_open = self.backend.serial.is_open(&active_port);
 
         let rx_pkt_label = match self.last_rx_packets {
             Some(cnt) => format!("RX: {} pkts", cnt),
@@ -820,44 +955,14 @@ impl Render for BleRfHciConsoleView {
                             })),
                     )
                     .child(
-                        Button::new("ble-port-cycle")
-                            .xsmall()
-                            .label(format!(
-                                "{}: {} ({})",
-                                loc_text("串口", "序列埠", "Port"),
-                                active_port,
-                                if owned_by_ble {
-                                    loc_text("HCI独占", "HCI獨佔", "HCI Owned")
-                                } else if let Some(other) = occupied_by_other {
-                                    other
-                                } else if port_open {
-                                    loc_text("共享已开", "共享已開", "Open")
-                                } else {
-                                    loc_text("未开", "未開", "Closed")
-                                }
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.ports.is_empty() {
-                                    this.selected_port_idx =
-                                        (this.selected_port_idx + 1) % this.ports.len();
-                                    this.port_conflict_holder = None;
-                                    this.sync_rx_binding();
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(108.))
+                            .child(Select::new(&self.port_select).xsmall()),
                     )
                     .child(
-                        Button::new("ble-baud-cycle")
-                            .xsmall()
-                            .label(format!(
-                                "{}: {}",
-                                loc_text("波特率", "鮑率", "Baud"),
-                                BLE_BAUD_PRESETS[self.baud_idx % BLE_BAUD_PRESETS.len()]
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.baud_idx = (this.baud_idx + 1) % BLE_BAUD_PRESETS.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(96.))
+                            .child(Select::new(&self.baud_select).xsmall()),
                     )
                     .child({
                         let sel_baud = BLE_BAUD_PRESETS[self.baud_idx % BLE_BAUD_PRESETS.len()];
@@ -920,32 +1025,20 @@ impl Render for BleRfHciConsoleView {
                     )
                     .when(is_h4, |this| {
                         this.child(
-                            Button::new("ble-phy")
-                                .xsmall()
-                                .label(format!("PHY: {}", phy_name))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.phy_idx = (this.phy_idx + 1) % 4;
-                                    cx.notify();
-                                })),
+                            div()
+                                .w(rem_px(96.))
+                                .child(Select::new(&self.phy_select).xsmall()),
                         )
                     })
                     .child(
-                        Button::new("ble-payload")
-                            .xsmall()
-                            .label(format!("Payload: {}", payload_name))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.payload_idx = (this.payload_idx + 1) % BLE_PAYLOADS.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(98.))
+                            .child(Select::new(&self.payload_select).xsmall()),
                     )
                     .child(
-                        Button::new("ble-len")
-                            .xsmall()
-                            .label(format!("{}: {} B", loc_text("包长", "封包長", "Len"), pkt_len))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.len_idx = (this.len_idx + 1) % BLE_LENGTHS.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(78.))
+                            .child(Select::new(&self.len_select).xsmall()),
                     ),
             )
             .child(

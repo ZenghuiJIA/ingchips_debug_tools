@@ -477,14 +477,9 @@ impl SerialSessionPane {
                                 .child("文件发送:"),
                         )
                         .child(
-                            Button::new(("send-file-mode", id_base))
-                                .xsmall()
-                                .ghost()
-                                .label(format!("协议: {}", self.file_send_mode.label()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.file_send_mode = this.file_send_mode.next();
-                                    cx.notify();
-                                })),
+                            div()
+                                .w(rem_px(116.))
+                                .child(Select::new(&self.file_send_select).xsmall()),
                         )
                         .child(
                             Button::new(("send-file", id_base))

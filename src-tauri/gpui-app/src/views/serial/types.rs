@@ -82,14 +82,6 @@ impl FileSendMode {
             Self::Ymodem1k => "YMODEM-1K",
         }
     }
-
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::RawPaced => Self::XmodemCrc,
-            Self::XmodemCrc => Self::Ymodem1k,
-            Self::Ymodem1k => Self::RawPaced,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

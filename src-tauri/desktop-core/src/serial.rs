@@ -1,12 +1,13 @@
 use crate::checksum::{append_checksum, parse_hex_bytes, ChecksumAlgo};
-use crate::event_bus::{BackendEvent, EventBus, SerialRxEvent, WaveformPoint, WaveformPointsEvent};
+use crate::event_bus::{BackendEvent, EventBus, SerialRxEvent, TelemetrySourceKind, WaveformPoint};
+use crate::telemetry::{StreamTelemetryDecoder, TelemetryRouter};
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortType};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1281,130 +1282,6 @@ pub struct PortTelemetryOverride {
     pub include_header_crc: Option<bool>,
 }
 
-fn resolve_effective_port_telemetry(
-    port_key: &str,
-    overrides: &Mutex<HashMap<String, PortTelemetryOverride>>,
-    global_enabled: &AtomicBool,
-    global_mode: &AtomicU8,
-    global_schema: &Mutex<Option<CustomProtocolRxSchema>>,
-    global_header_crc: &AtomicBool,
-) -> (bool, TelemetryParserMode, Option<CustomProtocolRxSchema>, bool) {
-    let ov = overrides
-        .lock()
-        .ok()
-        .and_then(|g| g.get(port_key).cloned())
-        .unwrap_or_default();
-    let enabled = ov
-        .enabled
-        .unwrap_or_else(|| global_enabled.load(Ordering::Relaxed));
-    let mode = ov
-        .mode
-        .unwrap_or_else(|| TelemetryParserMode::from_u8(global_mode.load(Ordering::Relaxed)));
-    let schema = match ov.custom_rx_schema {
-        Some(s) => s,
-        None => global_schema.lock().ok().and_then(|g| g.clone()),
-    };
-    let include_header_crc = ov
-        .include_header_crc
-        .unwrap_or_else(|| global_header_crc.load(Ordering::Relaxed));
-    (enabled, mode, schema, include_header_crc)
-}
-
-fn dispatch_port_telemetry_chunk(
-    port_key: &str,
-    raw_bytes: &[u8],
-    fallback_decoded_text: &str,
-    ts: u64,
-    enabled: bool,
-    mode: TelemetryParserMode,
-    schema_opt: Option<&CustomProtocolRxSchema>,
-    include_header_crc: bool,
-    proto_dec: &mut CustomProtocolStreamDecoder,
-    jf_dec: &mut JustFloatStreamDecoder,
-    telemetry_utf8: &mut Utf8StreamCarry,
-    line_acc: &mut String,
-    events: &EventBus,
-) {
-    if !enabled {
-        return;
-    }
-    let mut passthrough_bytes: Option<Vec<u8>> = None;
-    if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::CustomBinary) {
-        if let Some(schema) = schema_opt {
-            let force = mode == TelemetryParserMode::CustomBinary;
-            if schema.enabled || force {
-                let (cpts, unmatched) = proto_dec.feed_extracting_unmatched(
-                    raw_bytes,
-                    schema,
-                    ts,
-                    force,
-                    include_header_crc,
-                );
-                if !cpts.is_empty() {
-                    events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                        port: port_key.to_string(),
-                        points: cpts,
-                    }));
-                }
-                // In Auto mode, do NOT `continue` and drop the remaining bytes in the same chunk!
-                passthrough_bytes = Some(unmatched);
-            }
-        }
-        if mode == TelemetryParserMode::CustomBinary {
-            return;
-        }
-    }
-
-    let rem_bytes: &[u8] = passthrough_bytes.as_deref().unwrap_or(raw_bytes);
-    if rem_bytes.is_empty() {
-        return;
-    }
-
-    let jf_pts = if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::JustFloat) {
-        jf_dec.feed(rem_bytes, ts)
-    } else {
-        Vec::new()
-    };
-    if !jf_pts.is_empty() {
-        events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-            port: port_key.to_string(),
-            points: jf_pts,
-        }));
-    } else if matches!(mode, TelemetryParserMode::Auto | TelemetryParserMode::FireWater) {
-        let text_cow;
-        let text_for_lines = if passthrough_bytes.is_some() {
-            text_cow = telemetry_utf8.decode(rem_bytes);
-            text_cow.as_str()
-        } else {
-            fallback_decoded_text
-        };
-        line_acc.push_str(text_for_lines);
-        if let Some(last_nl) = line_acc.rfind('\n') {
-            let mut pts = Vec::new();
-            for line in line_acc[..last_nl].split('\n') {
-                pts.extend(parse_telemetry_line(line, ts));
-            }
-            let rem_start = last_nl + 1;
-            if rem_start < line_acc.len() {
-                let tail = line_acc[rem_start..].to_string();
-                line_acc.clear();
-                line_acc.push_str(&tail);
-            } else {
-                line_acc.clear();
-            }
-            if !pts.is_empty() {
-                events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                    port: port_key.to_string(),
-                    points: pts,
-                }));
-            }
-        }
-        if line_acc.len() > 8192 {
-            line_acc.clear();
-        }
-    }
-}
-
 enum PortWriter {
     Physical(Arc<Mutex<Box<dyn SerialPort>>>),
     Virtual { peer: String },
@@ -1432,54 +1309,38 @@ pub struct SerialService {
     sessions: Arc<Mutex<HashMap<String, ActivePort>>>,
     next_session_id: AtomicU64,
     events: EventBus,
-    telemetry_enabled: Arc<AtomicBool>,
-    telemetry_mode: Arc<AtomicU8>,
-    custom_rx_schema: Arc<Mutex<Option<CustomProtocolRxSchema>>>,
-    custom_include_header_crc: Arc<AtomicBool>,
-    port_telemetry: Arc<Mutex<HashMap<String, PortTelemetryOverride>>>,
+    telemetry: Arc<TelemetryRouter>,
     journal: Arc<Mutex<CaptureRing>>,
     vcom_tx: Mutex<SyncSender<VirtualLoopbackMsg>>,
 }
 
 impl SerialService {
     pub fn new(events: EventBus) -> Self {
-        let telemetry_enabled = Arc::new(AtomicBool::new(true));
-        let telemetry_mode = Arc::new(AtomicU8::new(TelemetryParserMode::Auto as u8));
-        let custom_rx_schema: Arc<Mutex<Option<CustomProtocolRxSchema>>> = Arc::new(Mutex::new(None));
-        let custom_include_header_crc = Arc::new(AtomicBool::new(false));
-        let port_telemetry: Arc<Mutex<HashMap<String, PortTelemetryOverride>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        Self::with_telemetry(events, Arc::new(TelemetryRouter::new()))
+    }
+
+    pub fn with_telemetry(events: EventBus, telemetry: Arc<TelemetryRouter>) -> Self {
         let journal = Arc::new(Mutex::new(CaptureRing::default()));
 
         // Dedicated bounded async loopback thread for VCOM0/VCOM1 with per-port decoders so
         // EventBus -> Trigger -> send() never deadlocks and VCOM0/VCOM1 never corrupt each other.
         let (vcom_tx, vcom_rx) = mpsc::sync_channel::<VirtualLoopbackMsg>(512);
         let ev_vcom = events.clone();
-        let tel_vcom = Arc::clone(&telemetry_enabled);
-        let mode_vcom = Arc::clone(&telemetry_mode);
-        let schema_vcom = Arc::clone(&custom_rx_schema);
-        let hcrc_vcom = Arc::clone(&custom_include_header_crc);
-        let overrides_vcom = Arc::clone(&port_telemetry);
+        let tel_router_vcom = Arc::clone(&telemetry);
         let journal_vcom = Arc::clone(&journal);
         thread::Builder::new()
             .name("vcom-loopback-dispatcher".into())
             .spawn(move || {
                 struct PortDecoders {
-                    jf: JustFloatStreamDecoder,
-                    proto: CustomProtocolStreamDecoder,
                     utf8: Utf8StreamCarry,
-                    tel_utf8: Utf8StreamCarry,
-                    line_acc: String,
+                    stream_tel: StreamTelemetryDecoder,
                 }
                 let mut per_port: HashMap<String, PortDecoders> = HashMap::new();
                 while let Ok(msg) = vcom_rx.recv() {
                     let port_key = normalize_port_key(&msg.target_port);
                     let dec = per_port.entry(port_key.clone()).or_insert_with(|| PortDecoders {
-                        jf: JustFloatStreamDecoder::new(),
-                        proto: CustomProtocolStreamDecoder::new(),
                         utf8: Utf8StreamCarry::default(),
-                        tel_utf8: Utf8StreamCarry::default(),
-                        line_acc: String::with_capacity(1024),
+                        stream_tel: StreamTelemetryDecoder::new(),
                     });
                     let decoded_text = dec.utf8.decode(&msg.data);
                     let payload: Arc<[u8]> = Arc::from(msg.data.clone().into_boxed_slice());
@@ -1497,28 +1358,15 @@ impl SerialService {
                         data: payload,
                         timestamp_ms: msg.timestamp_ms,
                     }));
-                    let (en, mode, schema_opt, hcrc) = resolve_effective_port_telemetry(
-                        &port_key,
-                        &overrides_vcom,
-                        &tel_vcom,
-                        &mode_vcom,
-                        &schema_vcom,
-                        &hcrc_vcom,
-                    );
-                    dispatch_port_telemetry_chunk(
+                    let eff = tel_router_vcom.effective_config(&port_key);
+                    dec.stream_tel.feed(
                         &port_key,
                         &msg.data,
-                        &decoded_text,
+                        Some(&decoded_text),
                         msg.timestamp_ms,
-                        en,
-                        mode,
-                        schema_opt.as_ref(),
-                        hcrc,
-                        &mut dec.proto,
-                        &mut dec.jf,
-                        &mut dec.tel_utf8,
-                        &mut dec.line_acc,
+                        &eff,
                         &ev_vcom,
+                        false,
                     );
                 }
             })
@@ -1528,55 +1376,38 @@ impl SerialService {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             next_session_id: AtomicU64::new(1),
             events,
-            telemetry_enabled,
-            telemetry_mode,
-            custom_rx_schema,
-            custom_include_header_crc,
-            port_telemetry,
+            telemetry,
             journal,
             vcom_tx: Mutex::new(vcom_tx),
         }
     }
 
     pub fn set_telemetry_mode(&self, mode: TelemetryParserMode) {
-        self.telemetry_mode.store(mode as u8, Ordering::Relaxed);
+        self.telemetry.set_global_mode(mode);
     }
 
     pub fn telemetry_mode(&self) -> TelemetryParserMode {
-        TelemetryParserMode::from_u8(self.telemetry_mode.load(Ordering::Relaxed))
+        self.telemetry.global_mode()
     }
 
     pub fn set_telemetry_enabled(&self, enabled: bool) {
-        self.telemetry_enabled.store(enabled, Ordering::Relaxed);
+        self.telemetry.set_global_enabled(enabled);
     }
 
     pub fn set_custom_protocol_rx_schema(&self, schema: Option<CustomProtocolRxSchema>) {
-        *self.custom_rx_schema.lock().unwrap_or_else(|e| e.into_inner()) = schema;
+        self.telemetry.set_global_custom_schema(schema);
     }
 
     pub fn set_custom_protocol_include_header_crc(&self, include_header: bool) {
-        self.custom_include_header_crc
-            .store(include_header, Ordering::Relaxed);
+        self.telemetry.set_global_include_header_crc(include_header);
     }
 
     pub fn set_port_telemetry_enabled(&self, port_name: &str, enabled: bool) {
-        let key = normalize_port_key(port_name);
-        self.port_telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key)
-            .or_default()
-            .enabled = Some(enabled);
+        self.telemetry.set_source_enabled(port_name, enabled);
     }
 
     pub fn set_port_telemetry_mode(&self, port_name: &str, mode: TelemetryParserMode) {
-        let key = normalize_port_key(port_name);
-        self.port_telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key)
-            .or_default()
-            .mode = Some(mode);
+        self.telemetry.set_source_mode(port_name, mode);
     }
 
     pub fn set_port_custom_protocol_rx_schema(
@@ -1585,22 +1416,12 @@ impl SerialService {
         schema: Option<CustomProtocolRxSchema>,
         include_header_crc: bool,
     ) {
-        let key = normalize_port_key(port_name);
-        let mut guard = self
-            .port_telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key).or_default();
-        entry.custom_rx_schema = Some(schema);
-        entry.include_header_crc = Some(include_header_crc);
+        self.telemetry
+            .set_source_custom_schema(port_name, schema, include_header_crc);
     }
 
     pub fn clear_port_telemetry_override(&self, port_name: &str) {
-        let key = normalize_port_key(port_name);
-        self.port_telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        self.telemetry.clear_source_override(port_name);
     }
 
     /// Query the current lease owner tag of an open port (e.g. `"tab-1"`, `"ble-hci"`, `"mcp"`).
@@ -1839,6 +1660,8 @@ impl SerialService {
                     rts: false,
                 },
             );
+            self.telemetry
+                .register_source(port_key.clone(), TelemetrySourceKind::Serial);
             self.events.emit(BackendEvent::SerialOpened {
                 port: port_key,
                 baud_rate,
@@ -1868,11 +1691,7 @@ impl SerialService {
         let events = self.events.clone();
         let port_key_thread = port_key.clone();
         let port_arc: Arc<str> = Arc::from(port_key.as_str());
-        let telemetry_enabled = Arc::clone(&self.telemetry_enabled);
-        let custom_rx_schema = Arc::clone(&self.custom_rx_schema);
-        let custom_include_header_crc = Arc::clone(&self.custom_include_header_crc);
-        let port_telemetry = Arc::clone(&self.port_telemetry);
-        let telemetry_mode = Arc::clone(&self.telemetry_mode);
+        let telemetry_router = Arc::clone(&self.telemetry);
         let journal = Arc::clone(&self.journal);
         let sessions = Arc::clone(&self.sessions);
 
@@ -1896,11 +1715,8 @@ impl SerialService {
             .name(format!("serial-rx-{}", port_key))
             .spawn(move || {
                 let mut buf = [0u8; 32768];
-                let mut line_acc = String::with_capacity(4096);
                 let mut utf8_carry = Utf8StreamCarry::default();
-                let mut tel_utf8_carry = Utf8StreamCarry::default();
-                let mut jf_dec = JustFloatStreamDecoder::new();
-                let mut proto_dec = CustomProtocolStreamDecoder::new();
+                let mut stream_tel = StreamTelemetryDecoder::new();
                 while run_flag.load(Ordering::Relaxed) {
                     match reader.read(&mut buf) {
                         Ok(n) if n > 0 => {
@@ -1922,28 +1738,15 @@ impl SerialService {
                                 data: Arc::clone(&shared_bytes),
                                 timestamp_ms: ts,
                             }));
-                            let (en, mode, schema_opt, hcrc) = resolve_effective_port_telemetry(
-                                &port_key_thread,
-                                &port_telemetry,
-                                &telemetry_enabled,
-                                &telemetry_mode,
-                                &custom_rx_schema,
-                                &custom_include_header_crc,
-                            );
-                            dispatch_port_telemetry_chunk(
+                            let eff = telemetry_router.effective_config(&port_key_thread);
+                            stream_tel.feed(
                                 &port_key_thread,
                                 &shared_bytes,
-                                &decoded_text,
+                                Some(&decoded_text),
                                 ts,
-                                en,
-                                mode,
-                                schema_opt.as_ref(),
-                                hcrc,
-                                &mut proto_dec,
-                                &mut jf_dec,
-                                &mut tel_utf8_carry,
-                                &mut line_acc,
+                                &eff,
                                 &events,
+                                false,
                             );
                         }
                         Ok(_) => {}
@@ -1965,6 +1768,7 @@ impl SerialService {
                                 }
                             };
                             if removed_current {
+                                telemetry_router.unregister_source(&port_key_thread);
                                 events.emit(BackendEvent::SerialDisconnected {
                                     port: port_key_thread.clone(),
                                     reason: e.to_string(),
@@ -1996,6 +1800,8 @@ impl SerialService {
                 return Err(format!("串口 {} 在打开过程中已断开", port_key));
             }
         }
+        self.telemetry
+            .register_source(port_key.clone(), TelemetrySourceKind::Serial);
         self.events.emit(BackendEvent::SerialOpened {
             port: port_key,
             baud_rate,
@@ -2013,6 +1819,7 @@ impl SerialService {
             if let Some(handle) = sess.reader_handle.take() {
                 let _ = handle.join();
             }
+            self.telemetry.unregister_source(&key);
             self.events.emit(BackendEvent::SerialDisconnected {
                 port: key,
                 reason: reason.to_string(),

@@ -6,7 +6,8 @@ use super::store::{
 use super::types::{
     format_hms_ms, format_proto_value, framing_items_for_databits, now_ms_u64,
     parse_checksum_algo, parse_custom_baud, parse_dynamic_framing, CustomTriggerRule,
-    RxFramingMode, SessionTransport, BAUD_PRESETS, MINI_WAVE_COLORS, MINI_WAVE_POINTS,
+    FileSendMode, RxFramingMode, SessionTransport, BAUD_PRESETS, MINI_WAVE_COLORS,
+    MINI_WAVE_POINTS, REPEAT_LABELS,
 };
 use crate::views::ansi::{TextEncoding, TtyScreenBuffer};
 use gpui::{prelude::*, rgb, Context, Hsla, Window};
@@ -523,6 +524,47 @@ impl SerialSessionPane {
                 }
             },
         );
+        let repeat_sub = cx.subscribe_in(
+            &self.repeat_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = REPEAT_LABELS.iter().position(|l| *l == chosen.as_str()) {
+                        this.repeat_interval_idx = pos;
+                        this.last_repeat_instant = std::time::Instant::now();
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let file_send_sub = cx.subscribe_in(
+            &self.file_send_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.file_send_mode = match chosen.as_str() {
+                        s if s == FileSendMode::XmodemCrc.label() => FileSendMode::XmodemCrc,
+                        s if s == FileSendMode::Ymodem1k.label() => FileSendMode::Ymodem1k,
+                        _ => FileSendMode::RawPaced,
+                    };
+                    cx.notify();
+                }
+            },
+        );
+        let ing_chip_sub = cx.subscribe_in(
+            &self.ing_chip_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.ing_chip_idx = match chosen.as_str() {
+                        "ING916" => 1,
+                        "ING20" => 2,
+                        _ => 0,
+                    };
+                    cx.notify();
+                }
+            },
+        );
         let hdr_sub = cx.subscribe_in(
             &self.proto_header_input,
             window,
@@ -564,6 +606,9 @@ impl SerialSessionPane {
             rx_framing_sub,
             eol_sub,
             crc_sub,
+            repeat_sub,
+            file_send_sub,
+            ing_chip_sub,
             hdr_sub,
             tail_sub,
         ];

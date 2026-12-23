@@ -139,6 +139,10 @@ pub struct MainApp {
     #[cfg(target_os = "windows")]
     update_mirror_input: Entity<InputState>,
     font_catalog: FontCatalog,
+    hdr_mcu_select: Entity<SelectState<Vec<String>>>,
+    hdr_swd_clk_select: Entity<SelectState<Vec<String>>>,
+    hdr_theme_select: Entity<SelectState<Vec<String>>>,
+    hdr_locale_select: Entity<SelectState<Vec<String>>>,
     ui_font_select: Entity<SelectState<SearchableVec<SharedString>>>,
     mono_font_select: Entity<SelectState<SearchableVec<SharedString>>>,
     accent_hex_input: Entity<InputState>,
@@ -300,6 +304,64 @@ impl MainApp {
         };
 
         let metrics = backend.collect_metrics();
+        let ws_init = backend.workspace.snapshot();
+        let mcu_items: Vec<String> = BOARD_MCU_PRESETS.iter().map(|s| (*s).to_string()).collect();
+        let mcu_row = BOARD_MCU_PRESETS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&ws_init.target_mcu))
+            .unwrap_or(0);
+        let hdr_mcu_select = cx.new(|cx| {
+            SelectState::new(mcu_items, Some(IndexPath::default().row(mcu_row)), window, cx)
+        });
+        let swd_clk_items: Vec<String> = BOARD_SWD_CLOCKS_KHZ
+            .iter()
+            .map(|c| format!("SWD {}MHz", c / 1000))
+            .collect();
+        let swd_clk_row = BOARD_SWD_CLOCKS_KHZ
+            .iter()
+            .position(|&c| c == ws_init.swd_clock_khz)
+            .unwrap_or(2);
+        let hdr_swd_clk_select = cx.new(|cx| {
+            SelectState::new(
+                swd_clk_items,
+                Some(IndexPath::default().row(swd_clk_row)),
+                window,
+                cx,
+            )
+        });
+        let theme_items: Vec<String> = ThemePreset::ALL
+            .iter()
+            .map(|p| p.palette().name.to_string())
+            .collect();
+        let theme_row = ThemePreset::ALL
+            .iter()
+            .position(|&p| p == theme_preset)
+            .unwrap_or(0);
+        let hdr_theme_select = cx.new(|cx| {
+            SelectState::new(
+                theme_items,
+                Some(IndexPath::default().row(theme_row)),
+                window,
+                cx,
+            )
+        });
+        let locale_items: Vec<String> = [Locale::ZhCn, Locale::ZhTw, Locale::En]
+            .iter()
+            .map(|l| l.label().to_string())
+            .collect();
+        let locale_row = match locale {
+            Locale::ZhCn => 0,
+            Locale::ZhTw => 1,
+            Locale::En => 2,
+        };
+        let hdr_locale_select = cx.new(|cx| {
+            SelectState::new(
+                locale_items,
+                Some(IndexPath::default().row(locale_row)),
+                window,
+                cx,
+            )
+        });
         let nav_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索模块名称或功能 (回车直达)...")
         });
@@ -333,7 +395,72 @@ impl MainApp {
             _ => {}
         });
 
-        let mut subscriptions = Vec::with_capacity(8);
+        let mut subscriptions = Vec::with_capacity(12);
+
+        subscriptions.push(cx.subscribe_in(
+            &hdr_mcu_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.backend.workspace.set_target_mcu(chosen);
+                    this.backend.notify_info(format!(
+                        "共享目标芯片已切换为 {} (Flash 基址 0x{:08X})",
+                        chosen,
+                        this.backend.workspace.default_flash_base()
+                    ));
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &hdr_swd_clk_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let khz = chosen
+                        .trim_start_matches("SWD")
+                        .trim()
+                        .trim_end_matches("MHz")
+                        .trim()
+                        .parse::<u32>()
+                        .map(|m| m * 1000)
+                        .unwrap_or(4000);
+                    this.backend.workspace.set_swd_clock_khz(khz);
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &hdr_theme_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, window, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(&preset) = ThemePreset::ALL
+                        .iter()
+                        .find(|p| p.palette().name == chosen.as_str())
+                    {
+                        this.set_theme(preset, window, cx);
+                    }
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe_in(
+            &hdr_locale_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    let loc = match chosen.as_str() {
+                        s if s == Locale::ZhTw.label() => Locale::ZhTw,
+                        s if s == Locale::En.label() => Locale::En,
+                        _ => Locale::ZhCn,
+                    };
+                    this.set_locale(loc, cx);
+                }
+            },
+        ));
 
         subscriptions.push(cx.subscribe_in(
             &nav_search_input,
@@ -439,7 +566,7 @@ impl MainApp {
         plotter.update(cx, |p, _| {
             p.set_visible(initial_tab == AppTab::Plotter);
         });
-        let ble_rf = cx.new(|cx| BleRfHciConsoleView::new(backend.clone(), cx));
+        let ble_rf = cx.new(|cx| BleRfHciConsoleView::new(backend.clone(), window, cx));
         let flasher = cx.new(|cx| PyocdFlasherView::new(backend.clone(), window, cx));
         let merger = cx.new(|cx| FirmwareMergerView::new(backend.clone(), window, cx));
         let analyzer = cx.new(|_| FirmwareResourceAnalyzerView::new(backend.clone()));
@@ -448,7 +575,7 @@ impl MainApp {
         let lcd = cx.new(|cx| LcdScreenMirrorView::new(backend.clone(), window, cx));
         let hardfault = cx.new(|_| HardFaultInspectorView::new(backend.clone()));
         let memory = cx.new(|cx| MemoryInspectorView::new(backend.clone(), window, cx));
-        let profiler = cx.new(|_| McuProfilerView::new(backend.clone()));
+        let profiler = cx.new(|cx| McuProfilerView::new(backend.clone(), window, cx));
         let sequencer = cx.new(|cx| HilTestSequencerView::new(backend.clone(), window, cx));
         let calculator = cx.new(|cx| RadixCalculatorView::new(window, cx));
         let ai = cx.new(|cx| AiCopilotView::new(backend.clone(), window, cx));
@@ -581,6 +708,10 @@ impl MainApp {
             #[cfg(target_os = "windows")]
             update_mirror_input,
             font_catalog,
+            hdr_mcu_select,
+            hdr_swd_clk_select,
+            hdr_theme_select,
+            hdr_locale_select,
             ui_font_select,
             mono_font_select,
             accent_hex_input,
@@ -1137,15 +1268,6 @@ impl MainApp {
         cx.theme().mode.is_dark()
     }
 
-    fn active_theme_label(&self) -> String {
-        if let Some(ref cid) = self.custom_theme_id {
-            if let Some(entry) = self.custom_themes.iter().find(|e| &e.id == cid) {
-                return entry.name.clone();
-            }
-        }
-        self.theme_preset.palette().name.to_string()
-    }
-
     pub fn open_quick_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_quick_nav = !self.show_quick_nav;
         if self.show_quick_nav {
@@ -1347,56 +1469,14 @@ impl MainApp {
                             .border_color(theme.border)
                             .child(
                                 div()
-                                    .id("hdr-mcu-cycle")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.accent))
-                                    .text_size(rem_px(11.))
-                                    .font_semibold()
-                                    .text_color(sem.info)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let cur = this.backend.workspace.target_mcu();
-                                        let idx = BOARD_MCU_PRESETS
-                                            .iter()
-                                            .position(|m| m.eq_ignore_ascii_case(&cur))
-                                            .map(|i| (i + 1) % BOARD_MCU_PRESETS.len())
-                                            .unwrap_or(0);
-                                        let next = BOARD_MCU_PRESETS[idx];
-                                        this.backend.workspace.set_target_mcu(next);
-                                        this.backend.notify_info(format!(
-                                            "共享目标芯片已切换为 {} (Flash 基址 0x{:08X})",
-                                            next,
-                                            this.backend.workspace.default_flash_base()
-                                        ));
-                                        cx.notify();
-                                    }))
-                                    .child(format!("MCU: {}", ws.target_mcu)),
+                                    .w(rem_px(112.))
+                                    .child(Select::new(&self.hdr_mcu_select).xsmall()),
                             )
                             .child(div().w(px(1.)).h(rem_px(13.)).bg(theme.border))
                             .child(
                                 div()
-                                    .id("hdr-swd-clk-cycle")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.accent))
-                                    .text_size(rem_px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let cur = this.backend.workspace.swd_clock_khz();
-                                        let idx = BOARD_SWD_CLOCKS_KHZ
-                                            .iter()
-                                            .position(|&c| c == cur)
-                                            .map(|i| (i + 1) % BOARD_SWD_CLOCKS_KHZ.len())
-                                            .unwrap_or(2);
-                                        let next = BOARD_SWD_CLOCKS_KHZ[idx];
-                                        this.backend.workspace.set_swd_clock_khz(next);
-                                        cx.notify();
-                                    }))
-                                    .child(format!("SWD {}MHz", ws.swd_clock_khz / 1000)),
+                                    .w(rem_px(96.))
+                                    .child(Select::new(&self.hdr_swd_clk_select).xsmall()),
                             )
                             .child(div().w(px(1.)).h(rem_px(13.)).bg(theme.border))
                             .child(
@@ -1561,26 +1641,14 @@ impl MainApp {
                             })),
                     )
                     .child(
-                        Button::new("hdr-theme")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Palette)
-                            .label(self.active_theme_label())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let next = this.theme_preset.next();
-                                this.set_theme(next, window, cx);
-                            })),
+                        div()
+                            .w(rem_px(132.))
+                            .child(Select::new(&self.hdr_theme_select).xsmall()),
                     )
                     .child(
-                        Button::new("hdr-locale")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Globe)
-                            .label(self.locale.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = this.locale.next();
-                                this.set_locale(next, cx);
-                            })),
+                        div()
+                            .w(rem_px(76.))
+                            .child(Select::new(&self.hdr_locale_select).xsmall()),
                     )
                     .child(
                         Button::new("hdr-settings")

@@ -1,5 +1,5 @@
 use super::pane::SerialSessionPane;
-use super::types::{SessionTransport, REPEAT_LABELS};
+use super::types::SessionTransport;
 use crate::i18n::tr;
 use crate::theme::SemanticColors;
 use crate::typography::rem_px;
@@ -35,7 +35,7 @@ impl SerialSessionPane {
         let accent = theme.accent;
         let id_base = self.tab_id * 100;
         let quick_capsules = ["AT", "AT+VER", "AT+STAT?", "help", "ls", "ansi"];
-        let ms = REPEAT_LABELS[self.repeat_interval_idx % REPEAT_LABELS.len()];
+        let _ = self.repeat_interval_idx;
         let is_tx_hex = self.tx_format == TxFormat::Hex;
 
         v_flex()
@@ -167,16 +167,9 @@ impl SerialSessionPane {
                                 if self.repeat_enabled { b.primary() } else { b.ghost() }
                             })
                             .child(
-                                Button::new(("rep-ms", id_base))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(ms)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.repeat_interval_idx =
-                                            (this.repeat_interval_idx + 1) % REPEAT_LABELS.len();
-                                        this.last_repeat_instant = Instant::now();
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .w(rem_px(74.))
+                                    .child(Select::new(&self.repeat_select).xsmall()),
                             ),
                     )
                     .child(

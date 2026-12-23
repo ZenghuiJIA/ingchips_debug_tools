@@ -1,12 +1,13 @@
 use super::common::{section_header, workspace_context_tags};
 use crate::theme::SemanticColors;
 use crate::typography::rem_px;
-use gpui::{div, prelude::*, px, ClipboardItem, Context, Hsla, Window};
+use gpui::{div, prelude::*, px, ClipboardItem, Context, Entity, Hsla, Subscription, Window};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{DesktopBackend, ParsedElfArtifact};
 use serde_json::{json, Value};
@@ -52,14 +53,16 @@ pub struct McuProfilerView {
     backend: DesktopBackend,
     elf_artifact: Option<Arc<ParsedElfArtifact>>,
     sample_count_idx: usize,
+    sample_count_select: Entity<SelectState<Vec<String>>>,
     sampling: bool,
     hotspots: Vec<HotspotRow>,
     total_samples: u32,
     status_note: String,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl McuProfilerView {
-    pub fn new(backend: DesktopBackend) -> Self {
+    pub fn new(backend: DesktopBackend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let elf_artifact = backend.workspace.current_elf();
         let status_note = if let Some(ref art) = elf_artifact {
             let fname = art
@@ -75,14 +78,35 @@ impl McuProfilerView {
         } else {
             "尚未采集数据。加载或复用工作区 ELF 符号表并连接 SWD 探针后，点击「采集 PC 分布」获取真实 DWT_PCSR 热点统计（注：代表 PC 采样分布，非函数精确耗时）。".into()
         };
+        let cnt_items: Vec<String> = SAMPLE_COUNTS.iter().map(|n| format!("{} 样本", n)).collect();
+        let sample_count_select = cx.new(|cx| {
+            SelectState::new(cnt_items, Some(IndexPath::default().row(1)), window, cx)
+        });
+        let cnt_sub = cx.subscribe_in(
+            &sample_count_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = SAMPLE_COUNTS
+                        .iter()
+                        .position(|n| format!("{} 样本", n) == chosen.as_str())
+                    {
+                        this.sample_count_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
         Self {
             backend,
             elf_artifact,
             sample_count_idx: 1,
+            sample_count_select,
             sampling: false,
             hotspots: Vec::new(),
             total_samples: 0,
             status_note,
+            _subscriptions: vec![cnt_sub],
         }
     }
 
@@ -338,7 +362,7 @@ impl Render for McuProfilerView {
         let sem = SemanticColors::for_theme(is_dark);
         let theme = cx.theme();
         let amber: Hsla = sem.warning;
-        let sample_n = SAMPLE_COUNTS[self.sample_count_idx % SAMPLE_COUNTS.len()];
+        let _sample_n = SAMPLE_COUNTS[self.sample_count_idx % SAMPLE_COUNTS.len()];
         let active_elf = self
             .elf_artifact
             .clone()
@@ -390,15 +414,9 @@ impl Render for McuProfilerView {
                             .on_click(cx.listener(|this, _, _, cx| this.pick_elf(cx))),
                     )
                     .child(
-                        Button::new("prof-sample-cnt")
-                            .xsmall()
-                            .ghost()
-                            .label(format!("样本数: {}", sample_n))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sample_count_idx =
-                                    (this.sample_count_idx + 1) % SAMPLE_COUNTS.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(96.))
+                            .child(Select::new(&self.sample_count_select).xsmall()),
                     )
                     .child(
                         Button::new("prof-copy")

@@ -179,6 +179,9 @@ pub struct SerialSessionPane {
     pub(crate) proto_input_subs: Vec<Subscription>,
     pub(crate) repeat_enabled: bool,
     pub(crate) repeat_interval_idx: usize,
+    pub(crate) repeat_select: Entity<SelectState<Vec<String>>>,
+    pub(crate) file_send_select: Entity<SelectState<Vec<String>>>,
+    pub(crate) ing_chip_select: Entity<SelectState<Vec<String>>>,
     pub(crate) last_repeat_instant: Instant,
     pub(crate) repeat_sent_count: usize,
     pub(crate) rx_bytes: Arc<AtomicUsize>,
@@ -316,6 +319,9 @@ impl SerialSessionPane {
         let flow_select = cx.new(|cx| SelectState::new(vec!["None".into(), "RTS/CTS".into(), "XON/XOFF".into()], Some(IndexPath::default().row(init_flow_idx)), window, cx));
         let eol_select = cx.new(|cx| SelectState::new(vec![TxEol::Crlf.label().into(), TxEol::Lf.label().into(), TxEol::Cr.label().into(), TxEol::None.label().into()], Some(IndexPath::default().row(0)), window, cx));
         let crc_select = cx.new(|cx| SelectState::new(vec!["无校验".into(), "SUM8".into(), "XOR8".into(), "CRC16-Modbus".into(), "CRC16-CCITT".into(), "CRC32".into()], Some(IndexPath::default().row(0)), window, cx));
+        let repeat_select = cx.new(|cx| SelectState::new(super::types::REPEAT_LABELS.iter().map(|s| (*s).to_string()).collect(), Some(IndexPath::default().row(2)), window, cx));
+        let file_send_select = cx.new(|cx| SelectState::new(vec![FileSendMode::RawPaced.label().into(), FileSendMode::XmodemCrc.label().into(), FileSendMode::Ymodem1k.label().into()], Some(IndexPath::default().row(0)), window, cx));
+        let ing_chip_select = cx.new(|cx| SelectState::new(vec!["ING918".into(), "ING916".into(), "ING20".into()], Some(IndexPath::default().row(0)), window, cx));
 
         let active_port_filter: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let leased_serial_port: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -439,6 +445,7 @@ impl SerialSessionPane {
             proto_tail_input, proto_new_field_input, proto_checksum: init_proto_ck,
             proto_auto_send: false, proto_fields, proto_field_inputs: Vec::new(),
             proto_input_subs: Vec::new(), repeat_enabled: false, repeat_interval_idx: 2,
+            repeat_select, file_send_select, ing_chip_select,
             last_repeat_instant: Instant::now(), repeat_sent_count: 0,
             rx_bytes, rx_dirty, tx_bytes, logs,
             log_scroll_handle: UniformListScrollHandle::new(),

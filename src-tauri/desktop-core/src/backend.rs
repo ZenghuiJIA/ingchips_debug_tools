@@ -2,10 +2,12 @@ use crate::config_store::ConfigStore;
 use crate::daemon::DaemonClient;
 use crate::desktop_bridge::DesktopBridgeServer;
 use crate::event_bus::{BackendEvent, EventBus, ToastLevel};
+use crate::live_watch::LiveWatchService;
 use crate::metrics::{MetricsCollector, SystemMetrics};
 use crate::network::NetworkService;
 use crate::probe_backend::DebugProbeManager;
 use crate::serial::SerialService;
+use crate::telemetry::TelemetryRouter;
 use crate::workspace_ctx::WorkspaceContext;
 use std::sync::Arc;
 
@@ -14,6 +16,8 @@ pub struct DesktopBackend {
     pub events: EventBus,
     pub config: Arc<ConfigStore>,
     pub workspace: Arc<WorkspaceContext>,
+    pub telemetry: Arc<TelemetryRouter>,
+    pub live_watch: Arc<LiveWatchService>,
     pub serial: Arc<SerialService>,
     pub network: Arc<NetworkService>,
     pub daemon: Arc<DaemonClient>,
@@ -33,14 +37,27 @@ impl DesktopBackend {
         let events = EventBus::new();
         let config = ConfigStore::new(Some(events.clone()));
         let initial_cfg = config.get();
-        let serial = Arc::new(SerialService::new(events.clone()));
-        let network = Arc::new(NetworkService::new(events.clone()));
+        let telemetry = Arc::new(TelemetryRouter::new());
+        let serial = Arc::new(SerialService::with_telemetry(
+            events.clone(),
+            Arc::clone(&telemetry),
+        ));
+        let network = Arc::new(NetworkService::with_telemetry(
+            events.clone(),
+            Arc::clone(&telemetry),
+        ));
         let daemon = Arc::new(DaemonClient::new());
         let debug_probe = Arc::new(DebugProbeManager::new(Arc::clone(&daemon)));
         debug_probe.set_mode(initial_cfg.debug_backend);
         let workspace = WorkspaceContext::new(
             events.clone(),
             Arc::clone(&config),
+            Arc::clone(&debug_probe),
+        );
+        let live_watch = LiveWatchService::new(
+            events.clone(),
+            Arc::clone(&config),
+            Arc::clone(&workspace),
             Arc::clone(&debug_probe),
         );
         let bridge = DesktopBridgeServer::new(
@@ -56,6 +73,8 @@ impl DesktopBackend {
             events,
             config,
             workspace,
+            telemetry,
+            live_watch,
             serial,
             network,
             daemon,
@@ -94,6 +113,7 @@ impl DesktopBackend {
 
     pub fn shutdown(&self) {
         let _ = self.config.flush_sync();
+        self.live_watch.stop();
         self.bridge.stop();
         self.debug_probe.stop_native_rtt();
         self.debug_probe.release_native_probe();

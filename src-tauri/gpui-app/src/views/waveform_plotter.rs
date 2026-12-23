@@ -1,5 +1,7 @@
 #[path = "waveform/canvases.rs"]
 pub mod canvases;
+#[path = "waveform/elf_panel.rs"]
+mod elf_panel;
 #[path = "waveform/exporter.rs"]
 pub mod exporter;
 #[path = "waveform/plotter_view.rs"]

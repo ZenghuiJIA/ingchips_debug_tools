@@ -7,11 +7,13 @@ pub mod desktop_bridge;
 pub mod dsp;
 pub mod elf_watch;
 pub mod event_bus;
+pub mod live_watch;
 pub mod metrics;
 pub mod modbus;
 pub mod network;
 pub mod probe_backend;
 pub mod serial;
+pub mod telemetry;
 pub mod workspace_ctx;
 
 pub use backend::DesktopBackend;
@@ -31,6 +33,10 @@ pub use elf_watch::{
     ElfSectionSummary, ElfSymbolInfo, ParsedElfArtifact, WatchValue, WatchVarType,
 };
 pub use event_bus::{BackendEvent, EventBus, TelemetrySourceKind, ToastLevel};
+pub use live_watch::{
+    add_watch_entry_dedup, coalesce_memory_regions, CoalescedBlock, LiveWatchEntry,
+    LiveWatchService, LiveWatchSnapshot, LIVE_WATCH_INTERVALS_MS, SWD_ELF_SOURCE_PORT,
+};
 pub use network::{
     NetworkService, NetworkSessionConfig, NetworkSessionEvent, NetworkTransportKind,
 };
@@ -43,5 +49,8 @@ pub use serial::{
     encode_custom_protocol_frame_with_options, encode_tx_payload, AutoLogger,
     CustomProtocolRxSchema, JustFloatStreamDecoder, PortTelemetryOverride, SerialDataBits,
     SerialFlowControl, SerialOpenOptions, TelemetryParserMode, TxEol, TxFormat, Utf8StreamCarry,
+};
+pub use telemetry::{
+    ActiveTelemetrySource, EffectiveTelemetryConfig, StreamTelemetryDecoder, TelemetryRouter,
 };
 pub use workspace_ctx::{WorkspaceContext, WorkspaceSnapshot};

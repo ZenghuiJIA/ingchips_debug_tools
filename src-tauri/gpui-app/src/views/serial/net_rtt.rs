@@ -5,9 +5,8 @@ use crate::views::ansi::TextEncoding;
 use gpui::Context;
 use hil_desktop_core::{
     checksum::{format_hex_bytes, ChecksumAlgo},
-    event_bus::WaveformPointsEvent,
-    serial::parse_telemetry_line,
-    BackendEvent, NetworkSessionConfig, NetworkSessionEvent, NetworkTransportKind, TxEol, TxFormat,
+    NetworkSessionConfig, NetworkSessionEvent, NetworkTransportKind, StreamTelemetryDecoder,
+    TelemetrySourceKind, TxEol, TxFormat,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -90,7 +89,7 @@ impl SerialSessionPane {
                     }
                 }
 
-                let mut line_acc = String::new();
+                let mut stream_tel = StreamTelemetryDecoder::new();
                 match backend.debug_probe.discover_native_rtt(ram_start, ram_size, 4000, None) {
                     Ok(block) => {
                         if stop.load(Ordering::Acquire) {
@@ -100,6 +99,9 @@ impl SerialSessionPane {
                         }
                         connecting_flag.store(false, Ordering::Release);
                         connected_flag.store(true, Ordering::Release);
+                        backend
+                            .telemetry
+                            .register_source(tab_tag.clone(), TelemetrySourceKind::Rtt);
                         push_sys(
                             "SYS",
                             format!(
@@ -131,22 +133,16 @@ impl SerialSessionPane {
                                         .unwrap()
                                         .feed_bytes_with_encoding(&data, enc);
                                     let decoded = enc.decode_bytes(&data);
-                                    line_acc.push_str(&decoded);
-                                    while let Some(nl) = line_acc.find('\n') {
-                                        let line: String = line_acc.drain(..=nl).collect();
-                                        let pts = parse_telemetry_line(line.trim(), ts);
-                                        if !pts.is_empty() {
-                                            backend.events.emit(BackendEvent::WaveformPoints(
-                                                WaveformPointsEvent {
-                                                    port: tab_tag.clone(),
-                                                    points: pts,
-                                                },
-                                            ));
-                                        }
-                                    }
-                                    if line_acc.len() > 8192 {
-                                        line_acc.clear();
-                                    }
+                                    let eff = backend.telemetry.effective_config(&tab_tag);
+                                    stream_tel.feed(
+                                        &tab_tag,
+                                        &data,
+                                        Some(&decoded),
+                                        ts,
+                                        &eff,
+                                        &backend.events,
+                                        false,
+                                    );
 
                                     let completed = {
                                         let mut q = logs_ref.lock().unwrap();
@@ -217,6 +213,7 @@ impl SerialSessionPane {
                                 }
                             }
                         }
+                        backend.telemetry.unregister_source(&tab_tag);
                         backend.debug_probe.stop_native_rtt();
                     }
                     Err(e) => {

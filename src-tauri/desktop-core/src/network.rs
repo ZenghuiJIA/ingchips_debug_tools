@@ -1,5 +1,6 @@
-use crate::event_bus::{BackendEvent, EventBus, WaveformPointsEvent};
-use crate::serial::{parse_telemetry_line, JustFloatStreamDecoder, Utf8StreamCarry};
+use crate::event_bus::{EventBus, TelemetrySourceKind};
+use crate::serial::Utf8StreamCarry;
+use crate::telemetry::{StreamTelemetryDecoder, TelemetryRouter};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
@@ -10,7 +11,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_TX_QUEUE: usize = 256;
-const MAX_LINE_ACC_BYTES: usize = 8192;
 
 fn now_ms_u64() -> u64 {
     SystemTime::now()
@@ -72,14 +72,20 @@ struct NetworkSessionHandle {
 
 pub struct NetworkService {
     events: EventBus,
+    telemetry: Arc<TelemetryRouter>,
     next_id: AtomicU64,
     sessions: Arc<Mutex<HashMap<u64, Arc<NetworkSessionHandle>>>>,
 }
 
 impl NetworkService {
     pub fn new(events: EventBus) -> Self {
+        Self::with_telemetry(events, Arc::new(TelemetryRouter::new()))
+    }
+
+    pub fn with_telemetry(events: EventBus, telemetry: Arc<TelemetryRouter>) -> Self {
         Self {
             events,
+            telemetry,
             next_id: AtomicU64::new(1),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -103,22 +109,31 @@ impl NetworkService {
         let peers_cnt_bg = Arc::clone(&peer_count);
         let peers_list_bg = Arc::clone(&peers);
         let events_bg = self.events.clone();
+        let telemetry_bg = Arc::clone(&self.telemetry);
         let sessions_bg = Arc::clone(&self.sessions);
 
         let worker = std::thread::Builder::new()
             .name(format!("hil-net-{}", id))
             .spawn(move || {
+                let src_kind = if tag.to_ascii_uppercase().starts_with("RTT") {
+                    TelemetrySourceKind::Rtt
+                } else {
+                    TelemetrySourceKind::Network
+                };
+                telemetry_bg.register_source(tag.clone(), src_kind);
                 run_network_worker(
                     cfg,
-                    tag,
+                    tag.clone(),
                     stop_bg,
                     conn_bg,
                     peers_cnt_bg,
                     peers_list_bg,
                     rx,
                     events_bg,
+                    Arc::clone(&telemetry_bg),
                     on_event,
                 );
+                telemetry_bg.unregister_source(&tag);
                 // Auto-reap finished handle so naturally-ended sessions never leak handles or JoinHandles
                 sessions_bg.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             })
@@ -279,53 +294,6 @@ fn write_all_nonblocking_with_timeout(
     Ok(())
 }
 
-fn emit_binary_telemetry(
-    jf: &mut JustFloatStreamDecoder,
-    raw: &[u8],
-    source_tag: &str,
-    ts: u64,
-    events: &EventBus,
-) {
-    let pts = jf.feed(raw, ts);
-    if !pts.is_empty() {
-        events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-            port: source_tag.to_string(),
-            points: pts,
-        }));
-    }
-}
-
-fn emit_telemetry_lines(
-    line_acc: &mut String,
-    text: &str,
-    source_tag: &str,
-    ts: u64,
-    events: &EventBus,
-) {
-    line_acc.push_str(text);
-    while let Some(nl) = line_acc.find('\n') {
-        let line: String = line_acc.drain(..=nl).collect();
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            let pts = parse_telemetry_line(trimmed, ts);
-            if !pts.is_empty() {
-                events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                    port: source_tag.to_string(),
-                    points: pts,
-                }));
-            }
-        }
-    }
-    if line_acc.len() > MAX_LINE_ACC_BYTES {
-        let keep_from = line_acc.len() - 1024;
-        let mut idx = keep_from;
-        while idx < line_acc.len() && !line_acc.is_char_boundary(idx) {
-            idx += 1;
-        }
-        line_acc.drain(..idx);
-    }
-}
-
 fn resolve_addr_matching(endpoint: &str, prefer_ipv6: Option<bool>) -> Result<SocketAddr, String> {
     if let Ok(sa) = endpoint.parse::<SocketAddr>() {
         return Ok(sa);
@@ -355,6 +323,7 @@ fn run_network_worker(
     peers_list: Arc<Mutex<Vec<String>>>,
     rx: mpsc::Receiver<NetworkTxCommand>,
     events: EventBus,
+    telemetry: Arc<TelemetryRouter>,
     on_event: Arc<dyn Fn(NetworkSessionEvent) + Send + Sync>,
 ) {
     match cfg.kind {
@@ -389,8 +358,7 @@ fn run_network_worker(
                     });
                     let mut buf = [0u8; 4096];
                     let mut utf8 = Utf8StreamCarry::default();
-                    let mut line_acc = String::new();
-                    let mut jf = JustFloatStreamDecoder::default();
+                    let mut stream_tel = StreamTelemetryDecoder::new();
                     while !stop.load(Ordering::Acquire) {
                         while let Ok(cmd) = rx.try_recv() {
                             if let NetworkTxCommand::Send { data, .. } = cmd {
@@ -417,8 +385,8 @@ fn run_network_worker(
                                 let raw = buf[..n].to_vec();
                                 let text = utf8.decode(&raw);
                                 let ts = now_ms_u64();
-                                emit_telemetry_lines(&mut line_acc, &text, &tag, ts, &events);
-                                emit_binary_telemetry(&mut jf, &raw, &tag, ts, &events);
+                                let eff = telemetry.effective_config(&tag);
+                                stream_tel.feed(&tag, &raw, Some(&text), ts, &eff, &events, false);
                                 on_event(NetworkSessionEvent::Rx {
                                     peer: Some(target.to_string()),
                                     text,
@@ -466,8 +434,7 @@ fn run_network_worker(
                         peer_str: String,
                         stream: TcpStream,
                         utf8: Utf8StreamCarry,
-                        line_acc: String,
-                        jf: JustFloatStreamDecoder,
+                        stream_tel: StreamTelemetryDecoder,
                     }
                     let mut clients: Vec<ClientConn> = Vec::new();
                     let sync_peers = |clients: &[ClientConn],
@@ -490,8 +457,7 @@ fn run_network_worker(
                                         peer_str: peer_str.clone(),
                                         stream,
                                         utf8: Utf8StreamCarry::default(),
-                                        line_acc: String::new(),
-                                        jf: JustFloatStreamDecoder::default(),
+                                        stream_tel: StreamTelemetryDecoder::new(),
                                     });
                                     sync_peers(&clients, &peer_count, &peers_list);
                                     let cnt = clients.len();
@@ -586,8 +552,8 @@ fn run_network_worker(
                                     let raw = buf[..n].to_vec();
                                     let text = c.utf8.decode(&raw);
                                     let ts = now_ms_u64();
-                                    emit_telemetry_lines(&mut c.line_acc, &text, &tag, ts, &events);
-                                    emit_binary_telemetry(&mut c.jf, &raw, &tag, ts, &events);
+                                    let eff = telemetry.effective_config(&tag);
+                                    c.stream_tel.feed(&tag, &raw, Some(&text), ts, &eff, &events, false);
                                     on_event(NetworkSessionEvent::Rx {
                                         peer: Some(c.peer_str.clone()),
                                         text,
@@ -685,7 +651,7 @@ fn run_network_worker(
                     });
                     let mut buf = vec![0u8; 65536];
                     let mut last_peer: Option<SocketAddr> = None;
-                    let mut jf = JustFloatStreamDecoder::default();
+                    let mut stream_tel = StreamTelemetryDecoder::new();
                     while !stop.load(Ordering::Acquire) {
                         while let Ok(cmd) = rx.try_recv() {
                             if let NetworkTxCommand::Send { data, peer_filter } = cmd {
@@ -719,20 +685,9 @@ fn run_network_worker(
                                 let raw = buf[..n].to_vec();
                                 let text = String::from_utf8_lossy(&raw).to_string();
                                 let ts = now_ms_u64();
-                                // Parse single-datagram UDP telemetry even without trailing '\n'
-                                for line in text.lines() {
-                                    let trimmed = line.trim();
-                                    if !trimmed.is_empty() {
-                                        let pts = parse_telemetry_line(trimmed, ts);
-                                        if !pts.is_empty() {
-                                            events.emit(BackendEvent::WaveformPoints(WaveformPointsEvent {
-                                                port: tag.clone(),
-                                                points: pts,
-                                            }));
-                                        }
-                                    }
-                                }
-                                emit_binary_telemetry(&mut jf, &raw, &tag, ts, &events);
+                                // Unified protocol decoder with UDP datagram line flushing
+                                let eff = telemetry.effective_config(&tag);
+                                stream_tel.feed(&tag, &raw, Some(&text), ts, &eff, &events, true);
                                 on_event(NetworkSessionEvent::Rx {
                                     peer: Some(peer.to_string()),
                                     text,

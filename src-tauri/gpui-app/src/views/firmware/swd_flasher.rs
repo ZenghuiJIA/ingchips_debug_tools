@@ -95,8 +95,11 @@ pub struct PyocdFlasherView {
     flash_progress: Option<(f32, String)>,
     live_progress_sink: Arc<Mutex<Option<(f32, String)>>>,
     recent_files: Vec<String>,
+    probe_select: Entity<SelectState<Vec<String>>>,
+    last_probe_items: Vec<String>,
     target_select: Entity<SelectState<Vec<String>>>,
     clock_select: Entity<SelectState<Vec<String>>>,
+    after_flash_select: Entity<SelectState<Vec<String>>>,
     logs: Vec<String>,
     _event_sub_id: u64,
     _subscriptions: Vec<Subscription>,
@@ -152,6 +155,15 @@ impl PyocdFlasherView {
                 .placeholder(loc_text("读出长度 (如 4K / 64K)", "讀出長度 (如 4K / 64K)", "Readout Size (e.g. 16K)"))
         });
 
+        let init_probe_items: Vec<String> = vec!["自动探针".into()];
+        let probe_select = cx.new(|cx| {
+            SelectState::new(
+                init_probe_items.clone(),
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
         let target_items: Vec<String> = TARGET_MCUS.iter().map(|(s, _)| (*s).to_string()).collect();
         let target_select = cx.new(|cx| {
             SelectState::new(
@@ -175,6 +187,47 @@ impl PyocdFlasherView {
                 cx,
             )
         });
+        let after_items: Vec<String> = vec![
+            "烧后: 复位".into(),
+            "烧后: 挂起".into(),
+            "烧后: 保持".into(),
+        ];
+        let after_flash_select = cx.new(|cx| {
+            SelectState::new(after_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+
+        let p_sub = cx.subscribe_in(
+            &probe_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = this
+                        .probe_list
+                        .iter()
+                        .position(|p| format!("{} [{}]", p.identifier, p.probe_id()) == chosen.as_str())
+                    {
+                        this.selected_probe_idx = pos;
+                        let id = this.probe_list[pos].probe_id();
+                        this.backend.workspace.set_selected_probe_id(Some(id));
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let af_sub = cx.subscribe_in(
+            &after_flash_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.after_flash_idx = match chosen.as_str() {
+                        "烧后: 挂起" => 1,
+                        "烧后: 保持" => 2,
+                        _ => 0,
+                    };
+                    cx.notify();
+                }
+            },
+        );
 
         let t_sub = cx.subscribe_in(
             &target_select,
@@ -366,8 +419,11 @@ impl PyocdFlasherView {
             flash_progress: None,
             live_progress_sink,
             recent_files,
+            probe_select,
+            last_probe_items: init_probe_items,
             target_select,
             clock_select,
+            after_flash_select,
             logs: vec![loc_text(
                 "[SWD] 就绪 — 已接入全局板级上下文、500ms 文件防抖自动烧录、全镜像 CRC32 静态回读校验与可配长度读出。",
                 "[SWD] 就緒 — 已接入全域板級上下文、500ms 檔案防抖自動燒錄、全映像 CRC32 靜態回讀校驗與可配長度讀出。",
@@ -375,7 +431,7 @@ impl PyocdFlasherView {
             )
             .into()],
             _event_sub_id: event_sub_id,
-            _subscriptions: vec![t_sub, c_sub],
+            _subscriptions: vec![p_sub, af_sub, t_sub, c_sub],
         }
     }
 
@@ -641,7 +697,25 @@ impl PyocdFlasherView {
 }
 
 impl Render for PyocdFlasherView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desired_probes: Vec<String> = if self.probe_list.is_empty() {
+            vec!["自动探针".into()]
+        } else {
+            self.probe_list
+                .iter()
+                .map(|p| format!("{} [{}]", p.identifier, p.probe_id()))
+                .collect()
+        };
+        if desired_probes != self.last_probe_items {
+            let sel = self
+                .selected_probe_idx
+                .min(desired_probes.len().saturating_sub(1));
+            self.last_probe_items = desired_probes.clone();
+            self.probe_select.update(cx, |s, cx| {
+                s.set_items(desired_probes, window, cx);
+                s.set_selected_index(Some(IndexPath::default().row(sel)), window, cx);
+            });
+        }
         let theme = cx.theme();
         let sem = SemanticColors::for_theme(theme.mode.is_dark());
         let amber: Hsla = sem.warning;
@@ -651,7 +725,9 @@ impl Render for PyocdFlasherView {
             .get(self.selected_probe_idx)
             .map(|p| format!("{} [{}]", p.identifier, p.probe_id()))
             .or_else(|| self.backend.workspace.selected_probe_id())
-            .unwrap_or_else(|| loc_text("未扫描 / 自动单探针", "未掃描 / 自動單探針", "Auto Single Probe").into());
+            .unwrap_or_else(|| {
+                loc_text("未扫描 / 自动单探针", "未掃描 / 自動單探針", "Auto Single Probe").into()
+            });
         let erase_armed = self.is_erase_confirm_armed();
 
         v_flex()
@@ -815,25 +891,9 @@ impl Render for PyocdFlasherView {
                     )
                     .when(!self.probe_list.is_empty(), |this| {
                         this.child(
-                            Button::new("swd-probe-cycle")
-                                .small()
-                                .label(format!(
-                                    "{}({}/{}): {}",
-                                    loc_text("探针", "探針", "Probe"),
-                                    self.selected_probe_idx + 1,
-                                    self.probe_list.len(),
-                                    active_probe_label
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.probe_list.is_empty() {
-                                        this.selected_probe_idx =
-                                            (this.selected_probe_idx + 1) % this.probe_list.len();
-                                        let id =
-                                            this.probe_list[this.selected_probe_idx].probe_id();
-                                        this.backend.workspace.set_selected_probe_id(Some(id));
-                                        cx.notify();
-                                    }
-                                })),
+                            div()
+                                .w(rem_px(188.))
+                                .child(Select::new(&self.probe_select).small()),
                         )
                     })
                     .child(
@@ -890,17 +950,9 @@ impl Render for PyocdFlasherView {
                             })),
                     )
                     .child(
-                        Button::new("swd-after")
-                            .small()
-                            .label(match self.after_flash_idx % 3 {
-                                1 => loc_text("烧后:挂起", "燒後:掛起", "After: Halt"),
-                                2 => loc_text("烧后:保持", "燒後:保持", "After: None"),
-                                _ => loc_text("烧后:复位", "燒後:復位", "After: Reset"),
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.after_flash_idx = (this.after_flash_idx + 1) % 3;
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(108.))
+                            .child(Select::new(&self.after_flash_select).small()),
                     )
                     .child(
                         Button::new("swd-reset")

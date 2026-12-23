@@ -3,10 +3,13 @@ use super::store::push_discrete_log_entry;
 use super::types::{now_ms_u64, RightDrawer, SessionTransport};
 use crate::i18n::loc_text;
 use crate::theme::SemanticColors;
+use crate::typography::rem_px;
 use gpui::{div, prelude::*, Context};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    h_flex,
+    select::Select,
+    v_flex, ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
 };
 use hil_desktop_core::{
     checksum::{format_hex_bytes, ChecksumAlgo},
@@ -418,15 +421,11 @@ impl SerialSessionPane {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_xs().text_color(muted_fg).child("目标芯片:"))
+                    .child(div().text_xs().text_color(muted_fg).child(format!("目标芯片 (@ {}):", eff_baud)))
                     .child(
-                        Button::new(("ing-chip", id_base))
-                            .xsmall()
-                            .label(format!("{} @ {}", chip, eff_baud))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ing_chip_idx = (this.ing_chip_idx + 1) % 3;
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(96.))
+                            .child(Select::new(&self.ing_chip_select).xsmall()),
                     ),
             )
             .child(

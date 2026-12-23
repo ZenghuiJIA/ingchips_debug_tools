@@ -3,14 +3,15 @@ use crate::theme::SemanticColors;
 use crate::typography::rem_px;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, rgb, size, App, Bounds, Context, Entity, Hsla,
-    Window,
+    Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    select::{Select, SelectEvent, SelectState},
     tag::Tag,
-    v_flex, ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+    v_flex, ActiveTheme as _, Disableable as _, IconName, IndexPath, Sizable as _,
 };
 use hil_desktop_core::{checksum::crc32_ieee, is_swd_paused_error, DesktopBackend};
 use std::fs;
@@ -262,8 +263,12 @@ pub struct LcdScreenMirrorView {
     continuous: bool,
     continuous_gen: u64,
     fps_idx: usize,
+    res_select: Entity<SelectState<Vec<String>>>,
+    format_select: Entity<SelectState<Vec<String>>>,
+    fps_select: Entity<SelectState<Vec<String>>>,
     paused_notice: Option<String>,
     last_stats: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl LcdScreenMirrorView {
@@ -278,6 +283,79 @@ impl LcdScreenMirrorView {
             st.set_value("240x240", window, cx);
             st
         });
+        let res_items: Vec<String> = LCD_RES_PRESETS
+            .iter()
+            .map(|(w, h)| format!("{}×{}", w, h))
+            .collect();
+        let res_select = cx.new(|cx| {
+            SelectState::new(res_items, Some(IndexPath::default().row(3)), window, cx)
+        });
+        let fmt_items: Vec<String> = PixelFormat::ALL
+            .iter()
+            .map(|f| f.label().to_string())
+            .collect();
+        let format_select = cx.new(|cx| {
+            SelectState::new(fmt_items, Some(IndexPath::default().row(0)), window, cx)
+        });
+        let fps_items: Vec<String> = vec!["1 Hz".into(), "2 Hz".into(), "5 Hz".into()];
+        let fps_select = cx.new(|cx| {
+            SelectState::new(fps_items, Some(IndexPath::default().row(1)), window, cx)
+        });
+
+        let res_sub = cx.subscribe_in(
+            &res_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, window, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = LCD_RES_PRESETS
+                        .iter()
+                        .position(|(w, h)| format!("{}×{}", w, h) == chosen.as_str())
+                    {
+                        this.res_idx = pos;
+                        let (w, h) = LCD_RES_PRESETS[pos];
+                        this.res_w = w;
+                        this.res_h = h;
+                        this.res_input.update(cx, |st, cx| {
+                            st.set_value(format!("{}x{}", w, h), window, cx);
+                        });
+                        if !this.has_real_capture {
+                            this.generate_test_pattern();
+                        }
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let fmt_sub = cx.subscribe_in(
+            &format_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    if let Some(pos) = PixelFormat::ALL
+                        .iter()
+                        .position(|f| f.label() == chosen.as_str())
+                    {
+                        this.format_idx = pos;
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        let fps_sub = cx.subscribe_in(
+            &fps_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+                if let SelectEvent::Confirm(Some(chosen)) = ev {
+                    this.fps_idx = match chosen.as_str() {
+                        "1 Hz" => 0,
+                        "5 Hz" => 2,
+                        _ => 1,
+                    };
+                    cx.notify();
+                }
+            },
+        );
+
         let (rw, rh) = LCD_RES_PRESETS[3];
         let mut this = Self {
             backend,
@@ -297,8 +375,12 @@ impl LcdScreenMirrorView {
             continuous: false,
             continuous_gen: 0,
             fps_idx: 1,
+            res_select,
+            format_select,
+            fps_select,
             paused_notice: None,
             last_stats: None,
+            _subscriptions: vec![res_sub, fmt_sub, fps_sub],
         };
         this.generate_test_pattern();
         this
@@ -532,7 +614,6 @@ impl Render for LcdScreenMirrorView {
         let theme = cx.theme();
         let cyan: Hsla = sem.info;
         let fmt = PixelFormat::ALL[self.format_idx % PixelFormat::ALL.len()];
-        let fps_labels = ["1 Hz", "2 Hz", "5 Hz"];
         let rgba = Arc::clone(&self.rgba_frame);
         let fw = self.frame_w.max(1);
         let fh = self.frame_h.max(1);
@@ -572,31 +653,14 @@ impl Render for LcdScreenMirrorView {
                     .child(div().w(rem_px(138.)).child(Input::new(&self.fb_addr_input).xsmall()))
                     .child(div().w(rem_px(108.)).child(Input::new(&self.res_input).xsmall()))
                     .child(
-                        Button::new("lcd-res-preset")
-                            .xsmall()
-                            .label(format!("预设 {}×{}", self.res_w, self.res_h))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.res_idx = (this.res_idx + 1) % LCD_RES_PRESETS.len();
-                                let (w, h) = LCD_RES_PRESETS[this.res_idx];
-                                this.res_w = w;
-                                this.res_h = h;
-                                this.res_input.update(cx, |st, cx| {
-                                    st.set_value(format!("{}x{}", w, h), window, cx);
-                                });
-                                if !this.has_real_capture {
-                                    this.generate_test_pattern();
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(94.))
+                            .child(Select::new(&self.res_select).xsmall()),
                     )
                     .child(
-                        Button::new("lcd-fmt")
-                            .xsmall()
-                            .label(fmt.label())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.format_idx = (this.format_idx + 1) % PixelFormat::ALL.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(116.))
+                            .child(Select::new(&self.format_select).xsmall()),
                     )
                     .when(fmt == PixelFormat::Mono1Bit, |this| {
                         this.child(
@@ -610,14 +674,9 @@ impl Render for LcdScreenMirrorView {
                         )
                     })
                     .child(
-                        Button::new("lcd-fps")
-                            .xsmall()
-                            .ghost()
-                            .label(fps_labels[self.fps_idx % fps_labels.len()])
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.fps_idx = (this.fps_idx + 1) % REFRESH_INTERVALS_MS.len();
-                                cx.notify();
-                            })),
+                        div()
+                            .w(rem_px(76.))
+                            .child(Select::new(&self.fps_select).xsmall()),
                     )
                     .child(
                         Button::new("lcd-continuous")
