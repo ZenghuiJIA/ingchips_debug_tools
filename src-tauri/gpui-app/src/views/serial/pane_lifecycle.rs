@@ -168,6 +168,9 @@ impl SerialSessionPane {
         let history = self.cmd_history.clone();
         let clear_on_open = self.clear_on_open;
         let force_dark = self.force_dark_terminal;
+        let ansi_color = self.ansi_color_enabled;
+        let rx_color_hex = self.rx_text_color_hex;
+        let show_tx = self.show_tx_data;
         let shell_mode = !self.keep_input;
         let rx_decode = self.proto_rx_decode;
         let include_hdr_crc = self.proto_include_header_crc;
@@ -216,6 +219,9 @@ impl SerialSessionPane {
             cfg.serial_default_flow_control = flow;
             cfg.serial_clear_on_open = clear_on_open;
             cfg.force_dark_terminal = force_dark;
+            cfg.serial_ansi_color = ansi_color;
+            cfg.serial_rx_color_hex = rx_color_hex;
+            cfg.serial_show_tx = show_tx;
             cfg.serial_shell_send_mode = shell_mode;
             cfg.custom_protocol_rx_decode = rx_decode;
             cfg.custom_protocol_include_header_crc = include_hdr_crc;
@@ -236,6 +242,9 @@ impl SerialSessionPane {
     pub fn reload_from_config(&mut self, app_cfg: &AppConfig, cx: &mut Context<Self>) {
         self.clear_on_open = app_cfg.serial_clear_on_open;
         self.force_dark_terminal = app_cfg.force_dark_terminal;
+        self.ansi_color_enabled = app_cfg.serial_ansi_color;
+        self.rx_text_color_hex = app_cfg.serial_rx_color_hex;
+        self.show_tx_data = app_cfg.serial_show_tx;
         self.keep_input = !app_cfg.serial_shell_send_mode;
         self.proto_rx_decode = app_cfg.custom_protocol_rx_decode;
         self.proto_include_header_crc = app_cfg.custom_protocol_include_header_crc;
@@ -282,42 +291,46 @@ impl SerialSessionPane {
     }
 
     pub fn sync_custom_protocol_rx_schema(&self) {
-        let port_opt = self
-            .leased_serial_port
+        let header = parse_hex_bytes(&self.proto_header).unwrap_or_default();
+        let tail = parse_hex_bytes(&self.proto_tail).unwrap_or_default();
+        let schema_opt = if header.is_empty() || self.proto_fields.is_empty() {
+            None
+        } else {
+            Some(CustomProtocolRxSchema {
+                // `enabled` controls whether `Auto` mode extracts frames automatically;
+                // explicitly selecting `Custom Binary` in Waveform Plotter sets `force = true`
+                // and can immediately unpack this schema across Serial, RTT, TCP, and UDP!
+                enabled: self.proto_rx_decode,
+                header,
+                fields: self
+                    .proto_fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.kind))
+                    .collect(),
+                checksum: self.proto_checksum,
+                tail,
+            })
+        };
+
+        // Sync global schema so Waveform Plotter `Custom Binary` works for Serial, RTT, TCP & UDP
+        self.backend
+            .telemetry
+            .set_global_custom_schema(schema_opt.clone());
+        self.backend
+            .telemetry
+            .set_global_include_header_crc(self.proto_include_header_crc);
+
+        let source_opt = self
+            .active_port_filter
             .lock()
             .unwrap()
             .clone()
+            .or_else(|| self.leased_serial_port.lock().unwrap().clone())
             .or_else(|| self.ports.get(self.selected_port_idx).map(|p| p.port_name.clone()));
-        let Some(port_name) = port_opt else {
-            return;
-        };
-        if self.proto_rx_decode {
-            let header = parse_hex_bytes(&self.proto_header).unwrap_or_default();
-            let tail = parse_hex_bytes(&self.proto_tail).unwrap_or_default();
-            if header.is_empty() || self.proto_fields.is_empty() {
-                self.backend.serial.set_port_custom_protocol_rx_schema(
-                    &port_name,
-                    None,
-                    self.proto_include_header_crc,
-                );
-                return;
-            }
-            let schema = CustomProtocolRxSchema {
-                enabled: true,
-                header,
-                fields: self.proto_fields.iter().map(|f| (f.name.clone(), f.kind)).collect(),
-                checksum: self.proto_checksum,
-                tail,
-            };
-            self.backend.serial.set_port_custom_protocol_rx_schema(
-                &port_name,
-                Some(schema),
-                self.proto_include_header_crc,
-            );
-        } else {
-            self.backend.serial.set_port_custom_protocol_rx_schema(
-                &port_name,
-                None,
+        if let Some(source_name) = source_opt {
+            self.backend.telemetry.set_source_custom_schema(
+                &source_name,
+                schema_opt,
                 self.proto_include_header_crc,
             );
         }

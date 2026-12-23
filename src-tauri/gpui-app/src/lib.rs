@@ -314,6 +314,252 @@ mod tests {
     }
 
     #[gpui::test]
+    fn gpui_vcom_verifies_all_4_waveform_protocols_and_ansi_color_toggle(cx: &mut TestAppContext) {
+        use hil_desktop_core::{
+            checksum::ChecksumAlgo,
+            encode_custom_protocol_frame_with_options,
+            serial::{CustomProtoField, CustomProtoFieldKind},
+            TelemetryParserMode,
+        };
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        // Open virtual serial loopback pair VCOM0 <-> VCOM1
+        backend.serial.open("VCOM0", 115200, false).unwrap();
+        backend.serial.open("VCOM1", 115200, false).unwrap();
+
+        // -----------------------------------------------------------------
+        // 1. Auto mode: CSV, trailing-comma CSV, KV, JSON, FireWater prefix, and ANSI-colored logs!
+        // -----------------------------------------------------------------
+        backend
+            .telemetry
+            .set_source_mode("VCOM1", TelemetryParserMode::Auto);
+        backend
+            .serial
+            .send(
+                "VCOM0",
+                concat!(
+                    "1.25, 2.50, 3.75\r\n",
+                    "10.0, 20.0,\r\n",
+                    "roll:12.4, pitch:-3.2\r\n",
+                    "{\"vbus\": 3.32, \"ibus\": 0.45}\r\n",
+                    "imu:0.1,0.2,0.3\r\n",
+                    "\x1b[32mansi_temp:26.5, ansi_hum:55.0\x1b[0m\r\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        backend.events.flush();
+
+        // -----------------------------------------------------------------
+        // 2. FireWater mode: accepts text, ignores binary JustFloat noise
+        // -----------------------------------------------------------------
+        backend
+            .telemetry
+            .set_source_mode("VCOM1", TelemetryParserMode::FireWater);
+        let mut jf_frame = Vec::new();
+        jf_frame.extend_from_slice(&11.5f32.to_le_bytes());
+        jf_frame.extend_from_slice(&22.5f32.to_le_bytes());
+        jf_frame.extend_from_slice(&33.5f32.to_le_bytes());
+        jf_frame.extend_from_slice(&[0x00, 0x00, 0x80, 0x7F]);
+        backend.serial.send("VCOM0", &jf_frame).unwrap();
+        backend
+            .serial
+            .send("VCOM0", b"fw_sig:42.0,84.0\r\n")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        backend.events.flush();
+
+        app_entity.read_with(cx, |app, cx| {
+            let names = app.plotter.read(cx).test_channel_names();
+            for expected in [
+                "VCOM1:CH1",
+                "VCOM1:CH2",
+                "VCOM1:CH3",
+                "VCOM1:roll",
+                "VCOM1:pitch",
+                "VCOM1:vbus",
+                "VCOM1:ibus",
+                "VCOM1:imu_1",
+                "VCOM1:imu_3",
+                "VCOM1:ansi_temp",
+                "VCOM1:ansi_hum",
+                "VCOM1:fw_sig_1",
+                "VCOM1:fw_sig_2",
+            ] {
+                assert!(
+                    names.iter().any(|n| n == expected),
+                    "Auto/FireWater missing channel `{expected}`, got {:?}",
+                    names
+                );
+            }
+            assert!(
+                !names.iter().any(|n| n == "VCOM1:JF1"),
+                "FireWater mode must NOT decode JustFloat binary frames, got {:?}",
+                names
+            );
+        });
+
+        // -----------------------------------------------------------------
+        // 3. JustFloat Binary mode: split mid-frame across 2 serial writes + ignores text!
+        // -----------------------------------------------------------------
+        backend
+            .telemetry
+            .set_source_mode("VCOM1", TelemetryParserMode::JustFloat);
+        backend
+            .serial
+            .send("VCOM0", b"ignored_in_jf:999.0\r\n")
+            .unwrap();
+        // Frame 1 resyncs past text; Frame 2 is split mid-frame (5B + 11B) across 2 writes
+        backend.serial.send("VCOM0", &jf_frame).unwrap();
+        backend.serial.send("VCOM0", &jf_frame[..5]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        backend.serial.send("VCOM0", &jf_frame[5..]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        backend.events.flush();
+
+        app_entity.read_with(cx, |app, cx| {
+            let names = app.plotter.read(cx).test_channel_names();
+            assert!(
+                names.iter().any(|n| n == "VCOM1:JF1")
+                    && names.iter().any(|n| n == "VCOM1:JF2")
+                    && names.iter().any(|n| n == "VCOM1:JF3"),
+                "JustFloat split-frame decode failed, got {:?}",
+                names
+            );
+            assert!(
+                !names.iter().any(|n| n == "VCOM1:ignored_in_jf"),
+                "JustFloat mode must NOT parse text telemetry, got {:?}",
+                names
+            );
+        });
+
+        // -----------------------------------------------------------------
+        // 4. Custom Binary mode: works immediately using Serial pane's default schema
+        //    (even when proto_rx_decode == false!) & supports split frames + Sum8!
+        // -----------------------------------------------------------------
+        // SerialSessionPane::new already synced the default custom protocol schema
+        // (Header AA 55, fields CMD:u8, PWM:u16le, LED:bool, TARGET:i16le, Sum8, Tail 0D 0A) globally!
+        let custom_frame = encode_custom_protocol_frame_with_options(
+            "AA 55",
+            &[
+                CustomProtoField {
+                    name: "CMD".into(),
+                    kind: CustomProtoFieldKind::U8,
+                    value: 7.0,
+                },
+                CustomProtoField {
+                    name: "PWM".into(),
+                    kind: CustomProtoFieldKind::U16Le,
+                    value: 1500.0,
+                },
+                CustomProtoField {
+                    name: "LED".into(),
+                    kind: CustomProtoFieldKind::Bool,
+                    value: 1.0,
+                },
+                CustomProtoField {
+                    name: "TARGET".into(),
+                    kind: CustomProtoFieldKind::I16Le,
+                    value: -420.0,
+                },
+            ],
+            ChecksumAlgo::Sum8,
+            "0D 0A",
+            false,
+        )
+        .unwrap();
+        backend
+            .telemetry
+            .set_source_mode("VCOM1", TelemetryParserMode::CustomBinary);
+        // Send split mid-frame across two serial chunks
+        let split_at = custom_frame.len() / 2;
+        backend
+            .serial
+            .send("VCOM0", &custom_frame[..split_at])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        backend
+            .serial
+            .send("VCOM0", &custom_frame[split_at..])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        backend.events.flush();
+
+        app_entity.read_with(cx, |app, cx| {
+            let names = app.plotter.read(cx).test_channel_names();
+            for expected in [
+                "VCOM1:P:CMD",
+                "VCOM1:P:PWM",
+                "VCOM1:P:LED",
+                "VCOM1:P:TARGET",
+            ] {
+                assert!(
+                    names.iter().any(|n| n == expected),
+                    "Custom Binary protocol missing `{expected}` over VCOM, got {:?}",
+                    names
+                );
+            }
+        });
+
+        // -----------------------------------------------------------------
+        // 5. Serial ANSI color optional toggle (default ON -> OFF -> ON) across Log & TTY views
+        // -----------------------------------------------------------------
+        let pane_entity = app_entity.read_with(cx, |app, cx| {
+            app.terminal.read(cx).tabs[0].pane.clone()
+        });
+        pane_entity.read_with(cx, |pane, _| {
+            assert!(
+                pane.ansi_color_enabled,
+                "ANSI color rendering should default to enabled"
+            );
+        });
+        assert!(backend.config.get().serial_ansi_color);
+
+        // Toggle OFF via config reload -> propagates to pane and renders cleanly in Log & TTY modes
+        backend.config.update(|cfg| {
+            cfg.serial_ansi_color = false;
+        });
+        let cfg_off = backend.config.get();
+        pane_entity.update(cx, |pane, cx| {
+            pane.reload_from_config(&cfg_off, cx);
+            assert!(!pane.ansi_color_enabled);
+            pane.tty_mode = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        pane_entity.update(cx, |pane, cx| {
+            pane.tty_mode = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Toggle back ON via config reload -> propagates back to SerialSessionPane
+        backend.config.update(|cfg| {
+            cfg.serial_ansi_color = true;
+        });
+        let cfg_on = backend.config.get();
+        pane_entity.update(cx, |pane, cx| {
+            pane.reload_from_config(&cfg_on, cx);
+            assert!(pane.ansi_color_enabled);
+            pane.tty_mode = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        backend.serial.close_all();
+    }
+
+    #[gpui::test]
     fn gpui_waveform_multisource_tcp_udp_serial_rtt_elf_and_axes_e2e(cx: &mut TestAppContext) {
         use hil_desktop_core::{
             event_bus::{WaveformPoint, WaveformPointsEvent},
@@ -623,5 +869,265 @@ mod tests {
                 ratio
             );
         }
+    }
+
+    #[gpui::test]
+    fn gpui_serial_rx_color_context_menu_tx_toggle_and_copy_all_regression(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::theme::{serial_rx_color_label, SERIAL_RX_COLOR_PRESETS};
+        use crate::views::ansi::TextEncoding;
+        use crate::views::serial_terminal::LogEntry;
+        use gpui::point;
+        use std::sync::atomic::Ordering;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        // 0. AppConfig serde backward-compatibility & round-trip for new serial fields
+        let legacy_json = r#"{"theme_id":"DarkSlate","locale_id":"zh-CN","font_size_px":13,"debug_backend":"PyOcd"}"#;
+        let legacy_cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_cfg.serial_rx_color_hex, None);
+        assert!(legacy_cfg.serial_show_tx);
+        assert!(legacy_cfg.serial_ansi_color);
+
+        let mut custom_cfg = AppConfig::default();
+        custom_cfg.serial_rx_color_hex = Some(0x22C55E);
+        custom_cfg.serial_show_tx = false;
+        custom_cfg.serial_ansi_color = false;
+        let rt_json = serde_json::to_string(&custom_cfg).unwrap();
+        let rt_cfg: AppConfig = serde_json::from_str(&rt_json).unwrap();
+        assert_eq!(rt_cfg.serial_rx_color_hex, Some(0x22C55E));
+        assert!(!rt_cfg.serial_show_tx);
+        assert!(!rt_cfg.serial_ansi_color);
+
+        // Curated RX color presets include classic terminal green + >= 6 options
+        assert!(SERIAL_RX_COLOR_PRESETS.len() >= 6);
+        assert!(SERIAL_RX_COLOR_PRESETS
+            .iter()
+            .any(|p| p.hex == Some(0x22C55E)));
+        assert_eq!(serial_rx_color_label(Some(0x22C55E)), "经典终端绿");
+        assert_eq!(serial_rx_color_label(Some(0x123456)), "#123456");
+        assert_eq!(serial_rx_color_label(None), "跟随主题");
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        let pane_entity = app_entity.read_with(cx, |app, cx| {
+            app.terminal.read(cx).tabs[0].pane.clone()
+        });
+
+        // 1. Advanced Settings RX color presets + custom HEX + live propagation to Serial pane
+        app_entity.update_in(cx, |app, window, cx| {
+            app.show_settings = true;
+            app.set_serial_rx_color(Some(0x22C55E), Some(window), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(backend.config.get().serial_rx_color_hex, Some(0x22C55E));
+        pane_entity.read_with(cx, |pane, _| {
+            assert_eq!(pane.rx_text_color_hex, Some(0x22C55E));
+        });
+
+        // Custom #RRGGBB input + invalid hex protection
+        app_entity.update_in(cx, |app, window, cx| {
+            app.apply_serial_rx_color_input("#4ADE80", window, cx);
+            app.apply_serial_rx_color_input("not-a-color", window, cx);
+            app.show_settings = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(backend.config.get().serial_rx_color_hex, Some(0x4ADE80));
+        pane_entity.read_with(cx, |pane, _| {
+            assert_eq!(pane.rx_text_color_hex, Some(0x4ADE80));
+        });
+
+        // 2. Populate mixed RX / TX / ERR log rows & TTY buffer
+        pane_entity.update(cx, |pane, cx| {
+            {
+                let mut q = pane.logs.lock().unwrap();
+                q.clear();
+                q.push_back(Arc::new(LogEntry {
+                    seq_id: 1,
+                    timestamp_ms: 1_700_000_001_123,
+                    delta_ms: None,
+                    direction: "RX",
+                    text: "\x1b[32mTEMP=26.5C\x1b[0m".into(),
+                    raw: Arc::from([0xAAu8, 0x55, 0x01]),
+                    closed: true,
+                }));
+                q.push_back(Arc::new(LogEntry {
+                    seq_id: 2,
+                    timestamp_ms: 1_700_000_001_250,
+                    delta_ms: Some(127),
+                    direction: "TX",
+                    text: "AT+STAT?".into(),
+                    raw: Arc::from(b"AT+STAT?\r\n".as_slice()),
+                    closed: true,
+                }));
+                q.push_back(Arc::new(LogEntry {
+                    seq_id: 3,
+                    timestamp_ms: 1_700_000_001_400,
+                    delta_ms: Some(150),
+                    direction: "RX",
+                    text: "STAT=OK".into(),
+                    raw: Arc::from(b"STAT=OK\r\n".as_slice()),
+                    closed: true,
+                }));
+                q.push_back(Arc::new(LogEntry {
+                    seq_id: 4,
+                    timestamp_ms: 1_700_000_001_500,
+                    delta_ms: Some(100),
+                    direction: "ERR",
+                    text: "TIMEOUT".into(),
+                    raw: Arc::from([]),
+                    closed: true,
+                }));
+            }
+            pane.log_seq.fetch_add(1, Ordering::Relaxed);
+            pane.tty_buffer
+                .lock()
+                .unwrap()
+                .feed_bytes_with_encoding(b"\x1b[32mTTY_LINE_1\x1b[0m\r\nTTY_LINE_2\r\n", TextEncoding::Utf8);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 3. TX visibility toggle (`show_tx_data`) + cache invalidation + Word-Wrap compatibility
+        pane_entity.update(cx, |pane, cx| {
+            assert!(pane.show_tx_data);
+            assert_eq!(pane.get_cached_filtered_logs("").len(), 4);
+
+            // Hide TX -> only RX + ERR remain (3 rows), and copy_all_logs respects TX filter!
+            pane.show_tx_data = false;
+            pane.word_wrap = true;
+            let visible = pane.get_cached_filtered_logs("");
+            assert_eq!(visible.len(), 3);
+            assert!(visible.iter().all(|e| e.direction != "TX"));
+
+            let copied_no_tx = pane.copy_all_logs(false, false, cx);
+            assert_eq!(copied_no_tx, 3);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let clip_no_tx = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert!(clip_no_tx.contains("TEMP=26.5C"), "ANSI stripped text expected: {clip_no_tx}");
+        assert!(!clip_no_tx.contains("\x1b["), "ANSI escapes must be stripped on copy");
+        assert!(!clip_no_tx.contains("AT+STAT?"), "Hidden TX must NOT be copied: {clip_no_tx}");
+        assert!(clip_no_tx.contains("STAT=OK"));
+        assert!(clip_no_tx.contains("TIMEOUT"));
+
+        // Re-enable TX -> all 4 rows restored cleanly!
+        pane_entity.update(cx, |pane, cx| {
+            pane.show_tx_data = true;
+            pane.word_wrap = false;
+            assert_eq!(pane.get_cached_filtered_logs("").len(), 4);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // 4. Copy All with timestamps, Copy All as HEX, Select All + Copy Selected
+        pane_entity.update(cx, |pane, cx| {
+            let n_ts = pane.copy_all_logs(true, false, cx);
+            assert_eq!(n_ts, 4);
+        });
+        let clip_ts = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert!(clip_ts.contains("[#0001]") && clip_ts.contains("[RX]") && clip_ts.contains("[TX] AT+STAT?"));
+
+        pane_entity.update(cx, |pane, cx| {
+            let n_hex = pane.copy_all_logs(false, true, cx);
+            assert_eq!(n_hex, 4);
+        });
+        let clip_hex = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert!(clip_hex.contains("AA 55 01"), "Expected HEX bytes in copy: {clip_hex}");
+
+        pane_entity.update(cx, |pane, cx| {
+            let n_sel = pane.select_all_visible_logs(cx);
+            assert_eq!(n_sel, 4);
+            assert_eq!(pane.selected_seq_range, Some((1, 4)));
+            pane.selected_seq_range = Some((2, 3));
+            let n_cp = pane.copy_selected_logs(false, false, cx);
+            assert_eq!(n_cp, 2);
+        });
+        let clip_sel = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert_eq!(clip_sel, "AT+STAT?\nSTAT=OK");
+
+        // 5. Floating Right-Click Context Menu rendering in Log view (ASCII/HEX/ANSI off),
+        //    Encoding switch (UTF-8 / GBK / Latin1), Timestamp toggle, RX quick swatch, and TTY view
+        pane_entity.update(cx, |pane, cx| {
+            pane.context_menu_open = true;
+            pane.context_menu_pos = point(px(120.), px(160.));
+            pane.context_menu_seq = Some(1);
+            pane.ansi_color_enabled = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        pane_entity.update(cx, |pane, cx| {
+            // Display mode switch -> HEX
+            pane.hex_mode = true;
+            pane.show_timestamp = false;
+            // Encoding config -> GBK -> Latin1 -> UTF-8
+            pane.set_text_encoding(TextEncoding::Gbk, cx);
+            assert_eq!(
+                TextEncoding::from_u8(pane.text_encoding.load(Ordering::Relaxed)),
+                TextEncoding::Gbk
+            );
+            pane.set_text_encoding(TextEncoding::Latin1, cx);
+            assert_eq!(
+                TextEncoding::from_u8(pane.text_encoding.load(Ordering::Relaxed)),
+                TextEncoding::Latin1
+            );
+            pane.set_text_encoding(TextEncoding::Utf8, cx);
+            // RX quick color swatch -> Amber
+            pane.set_rx_text_color(Some(0xF59E0B), cx);
+            assert_eq!(pane.rx_text_color_hex, Some(0xF59E0B));
+            assert_eq!(backend.config.get().serial_rx_color_hex, Some(0xF59E0B));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Switch to TTY mode + open right-click context menu + copy entire TTY screen
+        pane_entity.update(cx, |pane, cx| {
+            pane.tty_mode = true;
+            pane.context_menu_open = true;
+            pane.context_menu_seq = None;
+            let tty_lines = pane.copy_all_logs(false, false, cx);
+            assert!(tty_lines >= 2);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let clip_tty = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+        assert!(clip_tty.contains("TTY_LINE_1") && clip_tty.contains("TTY_LINE_2"));
+        assert!(!clip_tty.contains("\x1b["));
+
+        // 6. Clear screen action resets logs, TTY buffer, selection, and closes context menu
+        pane_entity.update(cx, |pane, cx| {
+            pane.clear_session_logs();
+            assert!(pane.logs.lock().unwrap().is_empty());
+            assert!(pane.tty_buffer.lock().unwrap().lines.iter().all(|l| l.is_empty()));
+            assert!(pane.selected_seq_range.is_none());
+            assert!(!pane.context_menu_open);
+            assert!(pane.context_menu_seq.is_none());
+            cx.notify();
+        });
+        cx.run_until_parked();
     }
 }

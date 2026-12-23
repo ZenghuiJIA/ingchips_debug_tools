@@ -524,8 +524,64 @@ pub fn encode_command(input: &str, mode: LineEnding, checksum: ChecksumAlgo) -> 
     }
 }
 
+fn strip_ansi_fast(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.as_bytes().contains(&0x1B) {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn parse_telemetry_line(line: &str, timestamp_ms: u64) -> Vec<WaveformPoint> {
-    let trimmed = line.trim();
+    let cleaned = strip_ansi_fast(line);
+    // Recover cleanly if power-on UART glitches or binary remnants precede a valid text line
+    let sanitized = match cleaned.rfind(|c: char| (c.is_control() && !matches!(c, '\t' | '\r' | '\n')) || c == '\u{FFFD}') {
+        Some(idx) => {
+            let ch_len = cleaned[idx..].chars().next().map_or(1, char::len_utf8);
+            &cleaned[idx + ch_len..]
+        }
+        None => cleaned.as_ref(),
+    };
+    let trimmed = sanitized.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
@@ -605,8 +661,14 @@ pub fn parse_telemetry_line(line: &str, timestamp_ms: u64) -> Vec<WaveformPoint>
     if !kv_pts.is_empty() {
         return kv_pts;
     }
-    let parts: Vec<&str> = trimmed.split(',').map(|s| s.trim()).collect();
-    if !parts.is_empty() && parts.iter().all(|p| p.parse::<f64>().map(|n| n.is_finite()).unwrap_or(false)) {
+    let csv_trimmed = trimmed.trim_end_matches(',').trim();
+    let parts: Vec<&str> = csv_trimmed.split(',').map(|s| s.trim()).collect();
+    if !parts.is_empty()
+        && !parts[0].is_empty()
+        && parts
+            .iter()
+            .all(|p| p.parse::<f64>().map(|n| n.is_finite()).unwrap_or(false))
+    {
         return parts
             .iter()
             .enumerate()

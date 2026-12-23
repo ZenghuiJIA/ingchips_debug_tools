@@ -262,12 +262,22 @@ impl WaveformPlotterView {
         let source_sub = cx.subscribe_in(
             &source_select,
             window,
-            |this, _, ev: &SelectEvent<Vec<String>>, _, cx| {
+            |this, _, ev: &SelectEvent<Vec<String>>, window, cx| {
                 if let SelectEvent::Confirm(Some(chosen)) = ev {
                     if chosen.starts_with("数据源: 全部") || chosen == "All" {
                         this.source_filter = None;
+                        let row = this.backend.telemetry.global_mode() as usize;
+                        this.protocol_idx = row;
+                        this.proto_select.update(cx, |s, cx| {
+                            s.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+                        });
                     } else {
                         this.source_filter = Some(chosen.clone());
+                        let row = this.backend.telemetry.effective_config(chosen).mode as usize;
+                        this.protocol_idx = row;
+                        this.proto_select.update(cx, |s, cx| {
+                            s.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+                        });
                     }
                     this.stacked_scroll_offset = 0;
                     this.last_dsp_eval = None;
@@ -427,7 +437,7 @@ impl WaveformPlotterView {
                         hil_desktop_core::TelemetryParserMode::from_u8(this.protocol_idx as u8);
                     // Scope protocol change to filtered stream source (Serial/RTT/TCP/UDP) if selected,
                     // otherwise update the unified global telemetry router default.
-                    if let Some(ref src) = this.source_filter {
+                    let has_custom_schema = if let Some(ref src) = this.source_filter {
                         if !src.eq_ignore_ascii_case(SWD_ELF_SOURCE_PORT)
                             && !src.eq_ignore_ascii_case("swd-live-watch")
                         {
@@ -439,6 +449,11 @@ impl WaveformPlotterView {
                                 chosen
                             ));
                         }
+                        this.backend
+                            .telemetry
+                            .effective_config(src)
+                            .custom_rx_schema
+                            .is_some()
                     } else {
                         this.backend.telemetry.set_global_mode(mode);
                         this.backend.notify_info(format!(
@@ -446,6 +461,18 @@ impl WaveformPlotterView {
                             loc_text("全局流式协议已切换", "全域串流協定已切換", "Stream parser"),
                             chosen
                         ));
+                        this.backend
+                            .telemetry
+                            .effective_config("__global__")
+                            .custom_rx_schema
+                            .is_some()
+                    };
+                    if mode == hil_desktop_core::TelemetryParserMode::CustomBinary
+                        && !has_custom_schema
+                    {
+                        this.backend.notify_warn(
+                            "尚未配置自定义二进制协议帧头/字段，请先在「串口终端 → 协议」抽屉配置帧结构",
+                        );
                     }
                     cx.notify();
                 }

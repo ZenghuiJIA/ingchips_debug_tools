@@ -3,7 +3,8 @@ use crate::{
     tabs::{AppTab, TabCategory},
     theme::{
         apply_full_theme_and_typography, parse_hex_color_u32, resolve_custom_theme_palette,
-        AppearanceMode, SemanticColors, ThemePreset,
+        serial_rx_color_label, AppearanceMode, SemanticColors, ThemePreset,
+        SERIAL_RX_COLOR_PRESETS,
     },
     typography::{
         apply_typography_and_scale, register_bundled_fonts, rem_px, snapshot_window_into_config,
@@ -107,6 +108,7 @@ pub struct MainApp {
     pub custom_themes: Vec<CustomThemeEntry>,
     pub appearance_mode: AppearanceMode,
     pub custom_accent_hex: Option<u32>,
+    pub serial_rx_color_hex: Option<u32>,
     pub locale: Locale,
     pub ui_scale_percent: u16,
     pub mono_font_size_px: f32,
@@ -146,6 +148,7 @@ pub struct MainApp {
     ui_font_select: Entity<SelectState<SearchableVec<SharedString>>>,
     mono_font_select: Entity<SelectState<SearchableVec<SharedString>>>,
     accent_hex_input: Entity<InputState>,
+    rx_color_hex_input: Entity<InputState>,
     ai_base_url_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
     ai_key_input: Entity<InputState>,
@@ -212,6 +215,7 @@ impl MainApp {
         };
         let appearance_mode = AppearanceMode::from_id(&cfg.appearance_mode);
         let custom_accent_hex = cfg.custom_accent_hex;
+        let serial_rx_color_hex = cfg.serial_rx_color_hex;
         let force_dark_terminal = cfg.force_dark_terminal;
         let auto_connect_on_startup = cfg.auto_connect_on_startup;
         let initial_tab = AppTab::from_id(&cfg.last_tab);
@@ -251,6 +255,17 @@ impl MainApp {
             let mut st = InputState::new(window, cx).placeholder("#10B981 (自定义主强调色 HEX)");
             if !init_accent_str.is_empty() {
                 st.set_value(init_accent_str, window, cx);
+            }
+            st
+        });
+
+        let init_rx_color_str = serial_rx_color_hex
+            .map(|h| format!("#{:06X}", h & 0x00FF_FFFF))
+            .unwrap_or_default();
+        let rx_color_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#22C55E (自定义 RX 颜色 HEX)");
+            if !init_rx_color_str.is_empty() {
+                st.set_value(init_rx_color_str, window, cx);
             }
             st
         });
@@ -510,6 +525,17 @@ impl MainApp {
             },
         ));
 
+        subscriptions.push(cx.subscribe_in(
+            &rx_color_hex_input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    let raw = input.read(cx).value().to_string();
+                    this.apply_serial_rx_color_input(&raw, window, cx);
+                }
+            },
+        ));
+
         // Event-driven WindowBounds memory (move, resize, maximize, fullscreen, monitor UUID)
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             if cfg!(test) {
@@ -599,6 +625,7 @@ impl MainApp {
                                 app.last_seen_cfg_rev = rev;
                                 let snap = app.backend.config.get();
                                 app.force_dark_terminal = snap.force_dark_terminal;
+                                app.serial_rx_color_hex = snap.serial_rx_color_hex;
                                 app.auto_connect_on_startup = snap.auto_connect_on_startup;
                             }
                             changed = true;
@@ -676,6 +703,7 @@ impl MainApp {
             custom_themes,
             appearance_mode,
             custom_accent_hex,
+            serial_rx_color_hex,
             locale,
             ui_scale_percent,
             mono_font_size_px,
@@ -715,6 +743,7 @@ impl MainApp {
             ui_font_select,
             mono_font_select,
             accent_hex_input,
+            rx_color_hex_input,
             ai_base_url_input,
             ai_model_input,
             ai_key_input,
@@ -916,6 +945,53 @@ impl MainApp {
         self.custom_theme_id = custom_id;
         self.notify_all_views(cx);
         cx.notify();
+    }
+
+    pub fn set_serial_rx_color(
+        &mut self,
+        color_hex: Option<u32>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let norm = color_hex.map(|h| h & 0x00FF_FFFF);
+        self.serial_rx_color_hex = norm;
+        if let Some(w) = window {
+            let txt = norm.map(|h| format!("#{:06X}", h)).unwrap_or_default();
+            self.rx_color_hex_input.update(cx, |inp, cx| {
+                inp.set_value(txt, w, cx);
+            });
+        }
+        let cfg = self.backend.config.update(|cfg| {
+            cfg.serial_rx_color_hex = norm;
+        });
+        self.last_seen_cfg_rev = self.backend.config.revision();
+        self.reload_views_from_config(&cfg, cx);
+        self.backend.notify_info(format!(
+            "串口接收文本颜色已切换为: {}",
+            serial_rx_color_label(norm)
+        ));
+    }
+
+    pub fn apply_serial_rx_color_input(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.set_serial_rx_color(None, Some(window), cx);
+            return;
+        }
+        match parse_hex_color_u32(trimmed) {
+            Some(hex) => {
+                self.set_serial_rx_color(Some(hex), Some(window), cx);
+            }
+            None => {
+                self.backend
+                    .notify_warn("请输入 6 位十六进制颜色码，例如 #22C55E 或 #4ADE80");
+            }
+        }
     }
 
     pub fn set_ui_scale_percent(&mut self, scale_pct: u16, cx: &mut Context<Self>) {
@@ -2067,10 +2143,14 @@ impl MainApp {
                                         this.mono_font_family = "JetBrains Mono".into();
                                         this.appearance_mode = AppearanceMode::Dark;
                                         this.custom_accent_hex = None;
+                                        this.serial_rx_color_hex = None;
                                         this.custom_theme_id = None;
                                         this.force_dark_terminal = false;
                                         this.auto_connect_on_startup = false;
                                         this.accent_hex_input.update(cx, |inp, cx| {
+                                            inp.set_value("", window, cx);
+                                        });
+                                        this.rx_color_hex_input.update(cx, |inp, cx| {
                                             inp.set_value("", window, cx);
                                         });
                                         let cfg = this.backend.config.update(|cfg| {
@@ -2083,6 +2163,9 @@ impl MainApp {
                                             cfg.appearance_mode = "Dark".into();
                                             cfg.theme_id = "DarkSlate".into();
                                             cfg.custom_accent_hex = None;
+                                            cfg.serial_rx_color_hex = None;
+                                            cfg.serial_ansi_color = true;
+                                            cfg.serial_show_tx = true;
                                             cfg.force_dark_terminal = false;
                                             cfg.auto_connect_on_startup = false;
                                             cfg.locale_id = "zh-CN".into();
@@ -2096,8 +2179,7 @@ impl MainApp {
                                             cx,
                                         );
                                         this.theme_preset = preset;
-                                        this.notify_all_views(cx);
-                                        cx.notify();
+                                        this.reload_views_from_config(&cfg, cx);
                                     })),
                             )
                             .child(
@@ -2685,6 +2767,169 @@ impl MainApp {
                             }));
                         if force_dark { b.primary() } else { b.ghost() }
                     }),
+            )
+            // Serial RX Receive Data Text Color Presets + Custom #RRGGBB
+            .child(
+                v_flex()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(rem_px(11.5))
+                                            .font_semibold()
+                                            .child("串口接收数据文本颜色 (RX 默认配色)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(rem_px(10.5))
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(
+                                                "当前: {} · 适用于日志与 TTY 视图（开启 ANSI 时彩色码仍优先）",
+                                                serial_rx_color_label(self.serial_rx_color_hex)
+                                            )),
+                                    ),
+                            )
+                            .child({
+                                let preview_bg: Hsla = if theme.mode.is_dark() || self.force_dark_terminal {
+                                    rgb(0x0b1120).into()
+                                } else {
+                                    theme.secondary
+                                };
+                                let preview_fg: Hsla = self
+                                    .serial_rx_color_hex
+                                    .map(|h| rgb(h).into())
+                                    .unwrap_or_else(|| {
+                                        if self.force_dark_terminal && !theme.mode.is_dark() {
+                                            rgb(0xe2e8f0).into()
+                                        } else {
+                                            theme.foreground
+                                        }
+                                    });
+                                h_flex()
+                                    .px_2()
+                                    .py_0p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(preview_bg)
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(rem_px(11.))
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded_xs()
+                                            .bg(sem.success.opacity(0.2))
+                                            .text_color(sem.success)
+                                            .font_semibold()
+                                            .child("RX"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(preview_fg)
+                                            .child("temp=26.5C, rpm=1500 [OK]"),
+                                    )
+                            }),
+                    )
+                    .child(
+                        h_flex().gap_1p5().flex_wrap().children(
+                            SERIAL_RX_COLOR_PRESETS.iter().enumerate().map(|(ix, preset)| {
+                                let selected = self.serial_rx_color_hex == preset.hex;
+                                let target_hex = preset.hex;
+                                let swatch_col: Hsla =
+                                    preset.hex.map(|h| rgb(h).into()).unwrap_or(theme.foreground);
+                                h_flex()
+                                    .id(("rx-color-preset", ix))
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.primary
+                                    } else {
+                                        theme.border
+                                    })
+                                    .bg(if selected {
+                                        theme.accent
+                                    } else {
+                                        theme.secondary
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_serial_rx_color(target_hex, Some(window), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(rem_px(10.))
+                                            .h(rem_px(10.))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(swatch_col),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(rem_px(11.))
+                                            .font_medium()
+                                            .child(preset.label),
+                                    )
+                            }),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(rem_px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child("自定义 RX HEX:"),
+                            )
+                            .child(
+                                div()
+                                    .w(rem_px(155.))
+                                    .child(Input::new(&self.rx_color_hex_input).xsmall()),
+                            )
+                            .child(
+                                Button::new("apply-rx-color-btn")
+                                    .xsmall()
+                                    .primary()
+                                    .label("应用颜色")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let raw =
+                                            this.rx_color_hex_input.read(cx).value().to_string();
+                                        this.apply_serial_rx_color_input(&raw, window, cx);
+                                    })),
+                            )
+                            .when(self.serial_rx_color_hex.is_some(), |this| {
+                                this.child(
+                                    Button::new("clear-rx-color-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("恢复跟随主题")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_serial_rx_color(None, Some(window), cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
     }
 

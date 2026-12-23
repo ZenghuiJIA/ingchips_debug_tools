@@ -289,6 +289,12 @@ pub struct AppConfig {
     pub serial_clear_on_open: bool,
     #[serde(default)]
     pub serial_shell_send_mode: bool,
+    #[serde(default = "default_true")]
+    pub serial_ansi_color: bool,
+    #[serde(default)]
+    pub serial_rx_color_hex: Option<u32>,
+    #[serde(default = "default_true")]
+    pub serial_show_tx: bool,
     #[serde(default)]
     pub cmd_history: Vec<String>,
     #[serde(default)]
@@ -371,6 +377,9 @@ impl Default for AppConfig {
             serial_default_flow_control: default_flow_control(),
             serial_clear_on_open: false,
             serial_shell_send_mode: false,
+            serial_ansi_color: true,
+            serial_rx_color_hex: None,
+            serial_show_tx: true,
             cmd_history: Vec::new(),
             command_groups: Vec::new(),
             recent_firmware_files: Vec::new(),

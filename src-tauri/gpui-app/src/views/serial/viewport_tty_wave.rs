@@ -4,7 +4,7 @@ use crate::typography::{mono_font_size, rem_px};
 use crate::views::ansi::{parse_ansi_spans_themed, strip_ansi};
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, uniform_list, ClipboardItem, Context, Hsla,
-    KeyDownEvent, MouseButton, PathBuilder, ScrollStrategy,
+    KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, ScrollStrategy,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -17,6 +17,19 @@ impl SerialSessionPane {
     fn handle_tty_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let ctrl = ev.keystroke.modifiers.control;
+        let shift = ev.keystroke.modifiers.shift;
+        if key == "escape" && self.context_menu_open {
+            self.context_menu_open = false;
+            self.context_menu_seq = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if ctrl && shift && key.eq_ignore_ascii_case("c") {
+            self.copy_all_logs(false, false, cx);
+            cx.stop_propagation();
+            return;
+        }
         if ctrl
             && matches!(
                 key,
@@ -110,8 +123,14 @@ impl SerialSessionPane {
         let lines_snapshot: Vec<String> = self.tty_buffer.lock().unwrap().lines.clone();
         let line_count = lines_snapshot.len();
         let local_echo = self.local_echo;
+        let ansi_color_enabled = self.ansi_color_enabled;
+        let tty_text_fg: Hsla = self
+            .rx_text_color_hex
+            .map(|h| rgb(h).into())
+            .unwrap_or(tty_fg);
 
         v_flex()
+            .relative()
             .flex_1()
             .size_full()
             .bg(tty_bg)
@@ -123,6 +142,20 @@ impl SerialSessionPane {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     window.focus(&this.tty_focus);
+                    if this.context_menu_open {
+                        this.context_menu_open = false;
+                        this.context_menu_seq = None;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.tty_focus);
+                    this.context_menu_open = true;
+                    this.context_menu_pos = ev.position;
+                    this.context_menu_seq = None;
                     cx.notify();
                 }),
             )
@@ -271,7 +304,17 @@ impl SerialSessionPane {
                             .map(|idx| {
                                 let line = &lines_arc[idx];
                                 let is_last = idx + 1 == line_count;
-                                let spans = parse_ansi_spans_themed(line, tty_is_dark);
+                                let spans = if ansi_color_enabled {
+                                    parse_ansi_spans_themed(line, tty_is_dark)
+                                } else {
+                                    vec![crate::views::ansi::AnsiSpan {
+                                        text: crate::views::ansi::strip_ansi(line),
+                                        fg: None,
+                                        bg: None,
+                                        bold: false,
+                                        dim: false,
+                                    }]
+                                };
                                 h_flex()
                                     .w_full()
                                     .px_3()
@@ -279,7 +322,7 @@ impl SerialSessionPane {
                                     .items_center()
                                     .font_family(mono_font.clone())
                                     .text_size(mono_px)
-                                    .text_color(tty_fg)
+                                    .text_color(tty_text_fg)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .children(spans.into_iter().map(|sp| {
@@ -311,6 +354,9 @@ impl SerialSessionPane {
                 .flex_1()
                 .size_full()
                 .track_scroll(self.tty_scroll_handle.clone())
+            })
+            .when(self.context_menu_open, |this| {
+                this.child(self.render_receive_context_menu(cx))
             })
             .into_any_element()
     }

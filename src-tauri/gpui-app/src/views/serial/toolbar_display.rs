@@ -1,8 +1,8 @@
 use super::pane::SerialSessionPane;
 use crate::i18n::tr;
 use crate::typography::rem_px;
-use crate::views::ansi::{strip_ansi, TextEncoding};
-use gpui::{div, prelude::*, ClipboardItem, Context};
+use crate::views::ansi::TextEncoding;
+use gpui::{div, prelude::*, Context};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -264,6 +264,16 @@ impl SerialSessionPane {
                                 if self.show_options_menu { b.primary() } else { b.ghost() }
                             })
                             .child(
+                                Button::new(("copy-all-quick", id_base))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .label("复制全部")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_all_logs(false, false, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new(("clr", id_base))
                                     .xsmall()
                                     .ghost()
@@ -312,6 +322,36 @@ impl SerialSessionPane {
                                     cx.notify();
                                 }));
                             if cur_enc != TextEncoding::Utf8 { b.primary() } else { b.ghost() }
+                        })
+                        .child({
+                            let b = Button::new(("show-tx-tog", id_base))
+                                .xsmall()
+                                .label(if self.show_tx_data {
+                                    "显示TX:开"
+                                } else {
+                                    "显示TX:关"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_tx_data = !this.show_tx_data;
+                                    this.persist_serial_prefs(cx);
+                                    cx.notify();
+                                }));
+                            if self.show_tx_data { b.primary() } else { b.ghost() }
+                        })
+                        .child({
+                            let b = Button::new(("ansi-color-tog", id_base))
+                                .xsmall()
+                                .label(if self.ansi_color_enabled {
+                                    "ANSI颜色:开"
+                                } else {
+                                    "ANSI颜色:关"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ansi_color_enabled = !this.ansi_color_enabled;
+                                    this.persist_serial_prefs(cx);
+                                    cx.notify();
+                                }));
+                            if self.ansi_color_enabled { b.primary() } else { b.ghost() }
                         })
                         .child({
                             let b = Button::new(("force-dark-tog", id_base))
@@ -419,26 +459,9 @@ impl SerialSessionPane {
                                 .xsmall()
                                 .ghost()
                                 .icon(IconName::Copy)
-                                .label("复制全部")
+                                .label("复制全部(含时间戳)")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let joined: String = this
-                                        .logs
-                                        .lock()
-                                        .unwrap()
-                                        .iter()
-                                        .map(|e| {
-                                            format!(
-                                                "[{}] {}",
-                                                e.direction,
-                                                strip_ansi(e.text.trim_end())
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    cx.write_to_clipboard(ClipboardItem::new_string(joined));
-                                    this.backend
-                                        .notify_success("已复制当前会话全部日志到剪贴板");
-                                    cx.notify();
+                                    this.copy_all_logs(true, false, cx);
                                 })),
                         )
                         .child(

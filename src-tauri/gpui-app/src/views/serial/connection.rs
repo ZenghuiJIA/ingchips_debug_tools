@@ -47,6 +47,7 @@ impl SerialSessionPane {
         self.frozen_logs.clear();
         self.tty_buffer.lock().unwrap().clear();
         self.selected_seq_range = None;
+        self.context_menu_open = false;
         self.context_menu_seq = None;
         self.rx_bytes.store(0, Ordering::Relaxed);
         self.tx_bytes.store(0, Ordering::Relaxed);

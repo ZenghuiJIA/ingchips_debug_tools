@@ -631,6 +631,36 @@ pub fn apply_full_theme_and_typography(
     (preset, None)
 }
 
+/// Curated preset colors for serial RX text rendering (shown in Advanced Settings & Serial Context Menu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerialRxColorPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub hex: Option<u32>,
+}
+
+pub const SERIAL_RX_COLOR_PRESETS: &[SerialRxColorPreset] = &[
+    SerialRxColorPreset { id: "default", label: "跟随主题", hex: None },
+    SerialRxColorPreset { id: "green", label: "经典终端绿", hex: Some(0x22C55E) },
+    SerialRxColorPreset { id: "phosphor", label: "荧光绿", hex: Some(0x4ADE80) },
+    SerialRxColorPreset { id: "cyan", label: "赛博青", hex: Some(0x06B6D4) },
+    SerialRxColorPreset { id: "amber", label: "琥珀金", hex: Some(0xF59E0B) },
+    SerialRxColorPreset { id: "sky", label: "冰川蓝", hex: Some(0x38BDF8) },
+    SerialRxColorPreset { id: "orange", label: "珊瑚橙", hex: Some(0xFB923C) },
+    SerialRxColorPreset { id: "violet", label: "极光紫", hex: Some(0xA78BFA) },
+];
+
+pub fn serial_rx_color_label(hex: Option<u32>) -> String {
+    let norm = hex.map(|h| h & 0x00FF_FFFF);
+    if let Some(p) = SERIAL_RX_COLOR_PRESETS.iter().find(|p| p.hex == norm) {
+        return p.label.to_string();
+    }
+    match norm {
+        Some(h) => format!("#{:06X}", h),
+        None => "跟随主题".to_string(),
+    }
+}
+
 /// Legacy compatibility helper; prefer `apply_typography_and_scale`.
 pub fn apply_font_size(size_px: u8, cx: &mut App) {
     if !cx.has_global::<Theme>() {

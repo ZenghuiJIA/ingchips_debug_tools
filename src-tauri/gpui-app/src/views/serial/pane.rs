@@ -8,8 +8,8 @@ use super::types::{
 use crate::i18n::Locale;
 use crate::views::ansi::{TextEncoding, TtyScreenBuffer};
 use gpui::{
-    prelude::*, px, Bounds, Context, Entity, FocusHandle, Hsla, ListAlignment, ListState, Pixels,
-    Subscription, UniformListScrollHandle, Window,
+    point, prelude::*, px, Bounds, Context, Entity, FocusHandle, Hsla, ListAlignment, ListState,
+    Pixels, Point, Subscription, UniformListScrollHandle, Window,
 };
 use gpui_component::{input::InputState, select::SelectState, IndexPath};
 use hil_desktop_core::{
@@ -103,16 +103,18 @@ pub struct SerialSessionPane {
     pub(crate) search_match_idx: usize,
     pub(crate) compiled_highlights: Vec<CompiledHighlightRule>,
     pub(crate) selected_seq_range: Option<(u64, u64)>,
+    pub(crate) context_menu_open: bool,
+    pub(crate) context_menu_pos: Point<Pixels>,
     pub(crate) context_menu_seq: Option<u64>,
     pub(crate) word_wrap: bool,
     pub(crate) wrap_list_state: ListState,
-    pub(crate) wrap_synced_state: Mutex<(usize, String, bool, bool, usize)>,
+    pub(crate) wrap_synced_state: Mutex<(usize, String, bool, bool, bool, usize)>,
     pub(crate) rx_framing_mode: Arc<AtomicU8>,
     pub(crate) rx_framing_select: Entity<SelectState<Vec<String>>>,
     pub(crate) rx_stream_state: Arc<Mutex<RxStreamState>>,
     pub(crate) text_encoding: Arc<AtomicU8>,
     pub(crate) log_focus: FocusHandle,
-    pub(crate) cached_filter_key: Mutex<(usize, String, bool, bool)>,
+    pub(crate) cached_filter_key: Mutex<(usize, String, bool, bool, bool)>,
     pub(crate) cached_filtered_logs: Mutex<Arc<Vec<Arc<LogEntry>>>>,
     pub(crate) last_regex_err: Mutex<Option<String>>,
     pub(crate) file_send_mode: FileSendMode,
@@ -124,6 +126,9 @@ pub struct SerialSessionPane {
     pub(crate) connecting_in_flight: Arc<AtomicBool>,
     pub(crate) clear_on_open: bool,
     pub(crate) force_dark_terminal: bool,
+    pub(crate) ansi_color_enabled: bool,
+    pub(crate) rx_text_color_hex: Option<u32>,
+    pub(crate) show_tx_data: bool,
     pub(crate) show_options_menu: bool,
     pub(crate) show_export_menu: bool,
     pub(crate) proto_rx_decode: bool,
@@ -408,12 +413,16 @@ impl SerialSessionPane {
             flow_select, tx_format: TxFormat::Ascii, tx_eol: TxEol::Crlf, eol_select, crc_select,
             auto_logger, last_reported_log_err: None, regex_filter: false, search_match_idx: 0,
             compiled_highlights: compile_highlight_rules(&app_cfg.highlight_rules),
-            selected_seq_range: None, context_menu_seq: None, word_wrap: false,
+            selected_seq_range: None,
+            context_menu_open: false,
+            context_menu_pos: point(px(16.), px(16.)),
+            context_menu_seq: None,
+            word_wrap: false,
             wrap_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
-            wrap_synced_state: Mutex::new((usize::MAX, String::new(), false, false, 0)),
+            wrap_synced_state: Mutex::new((usize::MAX, String::new(), false, false, true, 0)),
             rx_framing_mode, rx_framing_select, rx_stream_state, text_encoding,
             log_focus: cx.focus_handle(),
-            cached_filter_key: Mutex::new((usize::MAX, String::new(), false, false)),
+            cached_filter_key: Mutex::new((usize::MAX, String::new(), false, false, true)),
             cached_filtered_logs: Mutex::new(Arc::new(Vec::new())),
             last_regex_err: Mutex::new(None),
             file_send_mode: FileSendMode::RawPaced, file_transfer_cancel: None,
@@ -421,6 +430,9 @@ impl SerialSessionPane {
             ing_flashing: false, port_refreshing: false, connecting_in_flight,
             clear_on_open: app_cfg.serial_clear_on_open,
             force_dark_terminal: app_cfg.force_dark_terminal,
+            ansi_color_enabled: app_cfg.serial_ansi_color,
+            rx_text_color_hex: app_cfg.serial_rx_color_hex,
+            show_tx_data: app_cfg.serial_show_tx,
             show_options_menu: false, show_export_menu: false,
             proto_rx_decode: app_cfg.custom_protocol_rx_decode,
             proto_include_header_crc: app_cfg.custom_protocol_include_header_crc,
@@ -458,6 +470,7 @@ impl SerialSessionPane {
         };
 
         this.rebuild_proto_field_inputs(window, cx);
+        this.sync_custom_protocol_rx_schema();
         this.install_ui_subscriptions(window, cx);
         this.spawn_background_tick_loop(cx);
 
