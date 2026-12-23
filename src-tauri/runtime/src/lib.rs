@@ -1,3 +1,4 @@
+pub mod ble_dtm;
 pub mod bridge;
 pub mod cmsis_pack;
 pub mod config;

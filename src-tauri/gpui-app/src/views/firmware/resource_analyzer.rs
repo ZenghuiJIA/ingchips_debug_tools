@@ -198,10 +198,10 @@ impl FirmwareResourceAnalyzerView {
             });
         }
 
-        // `.map` files -> use Python daemon `analyze_firmware_resources` (MapFileAnalyzer)
-        let res = backend
-            .daemon
-            .call_tool("analyze_firmware_resources", json!({ "file_path": p_str }))?;
+        // `.map` files -> prefer pure-Rust `hil_runtime::native_analyze`, fall back to Python daemon
+        let map_args = json!({ "file_path": p_str });
+        let res = hil_runtime::native_analyze::analyze_firmware_resources(&map_args)
+            .or_else(|_| backend.daemon.call_tool("analyze_firmware_resources", map_args))?;
         let summary = res.get("summary");
         let flash_b = summary
             .and_then(|s| {
@@ -314,6 +314,28 @@ impl FirmwareResourceAnalyzerView {
             });
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub fn test_load_elf_sync_and_toggle(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(f32, f32, usize, usize), String> {
+        let parsed = Self::parse_real_firmware_file(&self.backend, path)?;
+        let f_kb = parsed.flash_used_kb;
+        let r_kb = parsed.ram_used_kb;
+        let syms = parsed.symbol_rows.len();
+        let secs = parsed.section_rows.len();
+        self.loaded_path = Some(path.to_path_buf());
+        self.loaded_file = path.file_name().and_then(|s| s.to_str()).map(str::to_string);
+        self.flash_used_kb = Some(f_kb);
+        self.ram_used_kb = Some(r_kb);
+        self.symbol_rows = parsed.symbol_rows;
+        self.section_rows = parsed.section_rows;
+        self.show_sections_mode = !self.show_sections_mode;
+        cx.notify();
+        Ok((f_kb, r_kb, syms, secs))
     }
 }
 

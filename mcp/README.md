@@ -1,70 +1,65 @@
-# Embedded HIL Debugger - MCP (Model Context Protocol) 服务使用指南
+# Embedded HIL Debugger — 纯 Rust 8 合 1 Compact MCP 服务指南
 
-本服务为大语言模型（LLM）与各类 AI 编码助手（如 Claude Code, Cursor, Windsurf, CCSwitch, Antigravity, OpenCode, Codex）提供无侵入式的**嵌入式硬件在环（HIL）控制与调试能力**。
+本服务为大语言模型（LLM）与各类 AI 编码助手（Antigravity、Claude Code、Cursor、Windsurf、Codex、OpenCode、CCSwitch、DeepSeek Harness）提供极速、超低内存的**嵌入式硬件在环（HIL）调试与测试能力**。
 
-通过 Rust runtime (`hil-native`)、GPUI Desktop Bridge（带鉴权令牌的本地协同桥）和受限 Python probe worker 共享同一套资源状态，AI 助手默认使用 **8 合 1 Compact MCP 工具集**（省 ~69% Token，支持 `--mcp-profile=full` 切换完整 50+ 工具列表，且全部旧工具名 100% 向后兼容）读取 UI 已采集的串口/调试快照，并在明确获得资源所有权后执行固件烧录、符号变量读写、寄存器读写、内核复位以及 Cortex-M 硬故障（HardFault）诊断。当 UI 切换为“独占锁定”模式时，MCP 写入操作会被拒绝并返回 `resource_busy`。
-
----
-
-## 1. 核心架构与运行方式
-
-* **通信协议**：基于标准 **JSON-RPC 2.0** over `stdio`（标准输入输出）；
-* **独立运行**：支持两种运行形态：
-  1. **Rust 原生发布形态（推荐）**：`bin/hil-native.exe --mode stdio-mcp`（串口、UI 共享、离线分析和 HIL 计划不启动 Python）；
-  2. **兼容二进制形态**：`bin/hil-daemon-x86_64-pc-windows-msvc.exe --mode stdio-mcp`（旧入口，硬件探针能力仍可用）；
-  3. **Python 源码形态**：`python src-tauri/daemon/daemon_entry.py --mode stdio-mcp`（仅在没有原生二进制时使用，需 `pyocd`、`pyserial`）。
-* **兼容模式延迟加载**：Python daemon 启动时只加载 MCP、文件和 UI bridge 基础代码；PyOCD/J-Link、CMSIS-Pack、pyserial、IntelHex 和 HIL runner 在首次调用对应工具时才加载。UI bridge 可用时，串口只读请求不会加载 pyserial。
-* **物理依赖**：USB 连接的 DAPLink / CMSIS-DAP 调试器（支持 ARM Cortex-M0/M3/M4/M7/M33 全系，如 STM32, RP2040, NRF52, ING918 等）。
+默认采用纯 Rust 原生入口 **`bin/hil-native --mode stdio-mcp`**，常驻内存仅 **~11.7 MB RSS（日常 0 Python 子进程）**，提供 **8 合 1 Compact 工具集**（省 ~69% Token，100% 向后兼容全部 68 个旧工具名）、**6 个零副作用 MCP Resources** 与 **5 个实战 Prompt 模板**。
 
 ---
 
-## 2. 核心 MCP 工具清单 (Compact 默认 8 工具 + Legacy 全量兼容)
+## 1. 运行架构与性能特征
 
-默认 `--mcp-profile=compact`（可通过 `--mcp-profile=full` 或 `AI_HIL_MCP_PROFILE=full` 切换全量 68 工具）暴露 8 个面向 AI Agent 的复合工具，并支持 MCP `resources/list`（`hil://status`、`hil://capabilities`、`hil://ui/state`、`hil://serial/ports`）与 `prompts/list`（`triage_hardfault`、`flash_and_verify`、`serial_command_test`）：
+* **通信协议**：标准 **JSON-RPC 2.0 over stdio**（单行请求上限 4 MiB，自动 `max_chars=8000` Token 截断与完整落盘）。
+* **纯 Rust 零 Python 热路径（推荐默认：`bin/hil-native --mode stdio-mcp`）**：
+  - `hil_probe`、`hil_svd`、`hil_diagnose`、`hil_stream`、`hil_analyze`、`hil_serial`（含 `ble_dtm`）、`hil_test` 以及 **CMSIS-Pack `.FLM` 原生烧录** 全部在 Rust 进程内直接执行；
+  - 仅在显式指定 `backend="pyocd"`、未匹配 `.pack` 目标回退 PyOCD 或旧版 Python 专属能力时按需拉起 `hil-python-worker`，且**空闲 60 秒后自动退出回收内存**。
+* **桌面协同桥（Desktop Bridge）**：
+  - 默认 `control_mode="shared"`（MCP 共享），AI 可直接读写桌面端已打开串口，发送内容以 `[MCP]` 实时回显至桌面日志窗；支持 `client_id` 独立游标与首次读默认 `tail=true` 取最新尾部日志；
+  - 桌面端切到「独占锁定（`ui_locked`）」时，所有写/控操作明确返回 `resource_busy`，仅保留只读查询。
 
-| Compact MCP 工具 | 核心能力与常用 `action` | 常见使用时机 |
+---
+
+## 2. MCP 完整接口能力矩阵
+
+### 2.1 8 合 1 Compact 工具集（默认 `--mcp-profile=compact`，支持 `--mcp-profile=full`）
+| Compact 工具 | 核心 `action` 与关键参数 | 典型使用时机 |
 | :--- | :--- | :--- |
-| **`hil_diagnose`** | **一键板级体检**：1 次返回探针、串口、Cortex-M 寄存器、HardFault CFSR/HFSR/BFAR 与串口尾部日志（支持 `allow_halt=false`） | 单片机死机、卡死、首次排查板子状态 |
-| **`hil_probe`** | `list` / `read_mem` / `batch_read_mem` / `read_var` / `read_vars` / `write_var` / `search_mem` / `write_mem` / `write_byte` / `core_regs` / `halt` / `resume` / `step` / `set_breakpoint` / `clear_breakpoint` / `backtrace` / `capture_lcd` / `reset` / `dump` / `load` | SWD 批量读内存、按 ELF 符号读写变量、核控/断点/栈回溯、抓显存、复位 |
-| **`hil_serial`** | `list` / `open` / `close` / `send` / `read` / `send_and_expect` / `snapshot` / `reset` / `lines` / `reconfigure` / `ui_state` | 与 GPUI 桌面串口协同收发、AT 握手、DTR/RTS 控制 |
-| **`hil_flash`** | `flash` / `flash_and_verify` / `verify` / `erase` / `ing_uart_flash` / `inspect` / `merge_bin` / `merge_hex` / `recover` | SWD 烧录/一键烧录校验/CRC32回读校验/擦除、INGChips 串口 ISP 烧录、固件合并 |
-| **`hil_svd`** | `devices` / `peripherals` / `registers` / `read` / `read_all` / `write` / `write_field` / `import_pack` | CMSIS-SVD 外设寄存器与安全位域读写 |
-| **`hil_test`** | `validate` / `run` / `status` / `events` / `report` / `stop` | 自动化 HIL 测试计划编排与报告查询 |
-| **`hil_analyze`** | `capabilities` / `resources` / `symbols` / `functions` / `rtos` / `pc_trace` / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` | ELF/MAP 静态资源分析、RTOS 内核识别、PC 采样热点、离线分析 |
-| **`hil_stream`** | `status` / `start_rtt` / `read_rtt` / `send_rtt` / `rtt_send_and_expect` / `stop_rtt` / `start_jscope` / `read_jscope` / `stop_jscope` | 流状态查询、SEGGER RTT 收发/握手与 J-Scope 采样缓冲读取与统计 |
+| **`hil_diagnose`** | 一键板级体检（`axf_path`、`port_name`、`allow_halt`） | 单片机死机、HardFault 溯源、开局摸底 |
+| **`hil_probe`** | `list` / `read_mem` / `batch_read_mem` / `read_var` / `read_vars` / `write_var` / `search_mem` / `write_mem` / `write_byte` / `core_regs` / `halt` / `resume` / `step` / `set_breakpoint` / `clear_breakpoint` / `backtrace` / `capture_lcd` / `reset` / `dump` / `load` | SWD 批量内存读写、免协议 ELF 变量读写、核控/断点/回溯、显存抓取 |
+| **`hil_serial`** | `list` / `open` / `close` / `send` / `read`（`port`/`port_name`, `client_id`, `tail`, `from_start`, `include_tx`）/ `send_and_expect` / **`ble_dtm`**（2-Wire DTM & HCI H4 RF 组帧/收发/计包）/ `snapshot` / `reset` / `lines` / `reconfigure` / `ui_state` | 共享串口交互、AT 握手、DTR/RTS 复位控制、BLE 射频定频收发测试 |
+| **`hil_flash`** | **`list_targets`** / `flash` / `flash_and_verify` / `verify` / `erase`（支持 `backend="auto"\|"probe-rs"\|"native"\|"pyocd"`、`base_address`、`pack_path`）/ `ing_uart_flash` / `inspect` / `merge_bin` / `merge_hex` / `recover` | 纯 Rust CMSIS-Pack `.FLM` 双轨烧录与校验、INGChips UART ISP、固件合并 |
+| **`hil_svd`** | `devices` / `peripherals` / `registers` / `read` / `read_all` / `write` / `write_field` / `import_pack` | CMSIS-SVD 外设寄存器与位域安全读写（避开 `WO`/`readAction=clear`） |
+| **`hil_analyze`** | `capabilities` / **`resources`**（支持 `group_by`、`sort_by="total"\|"flash"\|"ram"\|"name"`、`min_bytes`、`top_n`、`filter_keyword`、`include_sections`、`include_symbols`）/ `symbols` / `functions` / `rtos` / `pc_trace` / `instrumentation` / `crash` / `power` / `start_job` / `job_status` / `job_result` / `stop_job` | ELF/MAP 精细 Flash/RAM 占用剖析、符号定位、RTOS 识别与 PC 采样热点 |
+| **`hil_stream`** | `status` / `start_rtt` / `read_rtt` / `send_rtt` / `rtt_send_and_expect` / `stop_rtt` / `start_jscope` / `read_jscope` / `stop_jscope` | 原生 SWD SEGGER RTT 收发握手与 J-Scope 采样缓冲统计 |
+| **`hil_test`** | `validate` / `run` / `status` / `events` / `report` / `stop` | 自动化 HIL YAML/JSON 测试计划编排与报告查询 |
 
-> 桌面协同说明：GPUI 桌面端默认开启 `control_mode="shared"`（MCP 共享），允许 MCP 对已打开串口执行共收共发与复位；`close_serial_port` 对桌面端自有会话执行无损 `detached` 分离；切到「独占锁定 (`ui_locked`)」时写入/控制返回 `resource_busy`。
+### 2.2 MCP Resources（6 个零副作用只读资源）
+- `hil://status`：实时服务状态、Python Worker 运行态、UI 桥、串口与活跃流
+- `hil://probes`：在线 SWD 探针列表（不暂停目标核）
+- `hil://packs`：已注册 CMSIS-Pack 芯片、纯 Rust `.FLM` 支持状态与 SVD 绑定
+- `hil://ui/state`：桌面 UI 串口会话与 `control_mode`（`shared` / `ui_locked`）
+- `hil://serial/ports`：系统枚举串口清单
+- `hil://capabilities`：能力矩阵声明
 
----
-
-## 3. 一键快速部署 (One-Click Installation)
-
-在项目根目录中运行：
-
-```cmd
-scripts\install_mcp.bat
-```
-
-脚本将自动探测您系统上已安装的各种 Agent 工具，并自动完成注册与热配置：
-* ✅ **CCSwitch**：自动注入 SQLite 数据库 `~/.cc-switch/cc-switch.db`，并打上 `embedded`、`hil`、`swd` 标签；
-* ✅ **DeepSeek Harness**：自动注入 `~/.ohdsh/profiles/desktop/cordis.patch.yml` 与 `web/cordis.patch.yml`；
-* ✅ **Claude Code**：自动配置 `~/.claude.json` 中的 `mcpServers`；
-* ✅ **Claude Desktop**：自动配置 `%APPDATA%\Claude\claude_desktop_config.json`；
-* ✅ **Cursor / Windsurf**：兼容标准 `mcp.json`；
-* ✅ **OpenAI Codex**：自动配置 `~/.codex/config.toml`；
-* ✅ **OpenCode**：自动配置 `~/.config/opencode/opencode.json`；
-* ✅ **Gemini / Antigravity CLI**：自动配置 `~/.gemini/config/mcp_config.json`。
-
-> 💡 **防重复安装保障**：安装脚本具备完全的幂等性校验机制，若对应 Agent 已注册该 MCP 服务且配置一致，将自动跳过，绝不产生重复写入或冗余备份。
+### 2.3 MCP Prompts（5 个内置调试工作流）
+- `triage_hardfault` · `flash_and_verify` · `serial_command_test` · `inspect_peripheral_svd` · `live_watch_var_debug`
 
 ---
 
-## 4. 手动集成配置指南 (Manual Configuration)
+## 3. 一键快速部署 (MCP + Skill)
 
-若需手动配置某款 AI 客户端，请参考以下配置片段：
+* **方式 A（推荐）**：打开桌面端 `AI-HIL-Debugger.exe`，点击右上角 **设置 → AI 集成** 一键部署全部客户端 MCP 与 Skill。
+* **方式 B（命令行脚本，幂等跳过已配置项）**：
+```powershell
+scripts\install_mcp.bat      # 或 python scripts/deploy_mcp_to_agents.py
+scripts\install_skill.bat    # 或 python scripts/install_skill.py
+```
+自动支持 **Antigravity / Gemini CLI**、**Claude Code**、**Claude Desktop**、**Cursor / Windsurf**、**OpenAI Codex**、**OpenCode**、**CCSwitch** 与 **DeepSeek Harness**。
 
-### 4.1 Claude Desktop (`claude_desktop_config.json`)
-文件路径：`%APPDATA%\Claude\claude_desktop_config.json`
+---
+
+## 4. 手动集成配置示例
+
+### Antigravity / Gemini CLI / Claude / Cursor (`mcp_config.json` / `.claude.json` / `mcp.json`)
 ```json
 {
   "mcpServers": {
@@ -76,79 +71,11 @@ scripts\install_mcp.bat
 }
 ```
 
-### 4.2 Claude Code (`.claude.json`)
-文件路径：`~/.claude.json`
-```json
-{
-  "mcpServers": {
-    "embedded-hil-debugger": {
-      "command": "<INSTALL_DIR>\\bin\\hil-native.exe",
-      "args": ["--mode", "stdio-mcp"]
-    }
-  }
-}
-```
-
-### 4.3 Cursor / Windsurf (`mcp.json`)
-文件路径：项目根目录 `.cursor/mcp.json` 或用户全局 `~/.cursor/mcp.json`
-```json
-{
-  "mcpServers": {
-    "embedded-hil-debugger": {
-      "command": "<INSTALL_DIR>\\bin\\hil-native.exe",
-      "args": ["--mode", "stdio-mcp"]
-    }
-  }
-}
-```
-
-### 4.4 OpenAI Codex (`config.toml`)
-文件路径：`~/.codex/config.toml`
+### OpenAI Codex (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.embedded_hil_debugger]
 command = '<INSTALL_DIR>\bin\hil-native.exe'
 args = ["--mode", "stdio-mcp"]
 ```
 
-### 4.5 Gemini / Antigravity CLI (`mcp_config.json`)
-文件路径：`~/.gemini/config/mcp_config.json`
-```json
-{
-  "mcpServers": {
-    "embedded-hil-debugger": {
-      "command": "<INSTALL_DIR>\\bin\\hil-native.exe",
-      "args": ["--mode", "stdio-mcp"]
-    }
-  }
-}
-```
-
----
-
-## 5. AI Skill 联动与使用场景
-
-为了让大模型在最恰当的时机自动调用这些 MCP 硬件工具，我们提供了专用的 **`embedded-hil-debugger` Skill**。
-
-### 5.1 安装 Skill
-运行安装脚本：
-```cmd
-scripts\install_skill.bat
-```
-或通过 Python 执行：
-```cmd
-python scripts/install_skill.py
-```
-该脚本会将标准 Skill 文件安全部署至各大 AI Agent 技能空间（若检测到已有相同版本的 Skill 则自动跳过，绝不重复写入）：
-1. `~/.agents/skills/embedded-hil-debugger/`（CC Switch 管理的通用全局 Skill 目录）
-2. `~/.ohdsh/skills/embedded-hil-debugger/`（DeepSeek Harness 全局 Skill 目录）
-3. `~/.gemini/antigravity-cli/skills/embedded-hil-debugger/`（Antigravity CLI 默认技能目录）
-4. `~/.gemini/config/skills/embedded-hil-debugger/`（Gemini CLI 全局配置目录）
-5. `~/.claude/skills/embedded-hil-debugger/`（Claude Code 默认技能目录）
-6. 本地工程 `.agents/skills/embedded-hil-debugger/`（项目工作区技能目录）
-7. 自动同步登记至 CC Switch 本地数据库 (`~/.cc-switch/cc-switch.db`) 中的 `skills` 表。
-
-### 5.2 什么时候调用 MCP
-1. **死机排障**：当用户说“程序死在 HardFault_Handler 里了”、“单片机跑飞了”，AI 自动触发 `diagnose_hardfault` 提取 `CFSR` 位域，结合 `PC` 寄存器指出是空指针越界、总线错误还是未使能时钟；
-2. **自动化烧录**：当编译出 `.bin`/`.hex`/`.elf` 时，AI 自动调用 `flash_firmware` 并触发 `reset_target`；
-3. **外设调测**：当排查某个 GPIO 或 UART 为何不工作时，AI 自动调用 `read_memory` 抓取外设控制寄存器，向用户解释位状态（如 `USART_CR1->UE` 是否为 1）；
-4. **动态调参**：AI 可通过 `write_memory` 直接修改内存变量或外设寄存器，免除反复烧录的繁琐步骤。
+完整 AI 调试规程、安全红线与 JSON 调用配方见 [`skills/embedded-hil-debugger/SKILL.md`](../skills/embedded-hil-debugger/SKILL.md)。

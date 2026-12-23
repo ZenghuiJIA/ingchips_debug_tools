@@ -1223,4 +1223,363 @@ mod tests {
 
         backend.serial.close_all();
     }
+
+    /// Build a minimal valid 32-bit little-endian ARM ELF binary (`.text` EXEC/ALLOC + `.data` RW/ALLOC + `.bss` NOBITS)
+    /// so `FirmwareResourceAnalyzerView` is verified cross-platform without external toolchains.
+    fn build_minimal_arm_elf32() -> Vec<u8> {
+        let shstrtab: &[u8] = b"\0.text\0.data\0.bss\0.shstrtab\0";
+        let text_bytes = vec![0x00u8; 512];
+        let data_bytes = vec![0xAAu8; 128];
+
+        let text_off = 52u32;
+        let data_off = text_off + text_bytes.len() as u32;
+        let shstr_off = data_off + data_bytes.len() as u32;
+        let shoff = (shstr_off + shstrtab.len() as u32 + 3) & !3;
+
+        let mut elf = Vec::new();
+        // ELF32 Header (52 bytes)
+        elf.extend_from_slice(b"\x7fELF");
+        elf.extend_from_slice(&[1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // 32-bit LE v1
+        elf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf.extend_from_slice(&40u16.to_le_bytes()); // EM_ARM
+        elf.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf.extend_from_slice(&0x0200_0000u32.to_le_bytes()); // e_entry
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_phoff
+        elf.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+        elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+        elf.extend_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
+        elf.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
+        elf.extend_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        elf.extend_from_slice(&5u16.to_le_bytes()); // e_shnum (NULL + 4 sections)
+        elf.extend_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+
+        elf.extend_from_slice(&text_bytes);
+        elf.extend_from_slice(&data_bytes);
+        elf.extend_from_slice(shstrtab);
+        while elf.len() < shoff as usize {
+            elf.push(0);
+        }
+
+        let push_shdr = |buf: &mut Vec<u8>,
+                         name: u32,
+                         sh_type: u32,
+                         flags: u32,
+                         addr: u32,
+                         off: u32,
+                         size: u32| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&sh_type.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+            buf.extend_from_slice(&4u32.to_le_bytes()); // sh_addralign
+            buf.extend_from_slice(&0u32.to_le_bytes()); // sh_entsize
+        };
+        // 0: NULL
+        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0);
+        // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=0x6)
+        push_shdr(&mut elf, 1, 1, 0x6, 0x0200_0000, text_off, text_bytes.len() as u32);
+        // 2: .data (SHT_PROGBITS=1, SHF_WRITE|SHF_ALLOC=0x3)
+        push_shdr(&mut elf, 7, 1, 0x3, 0x2000_0000, data_off, data_bytes.len() as u32);
+        // 3: .bss (SHT_NOBITS=8, SHF_WRITE|SHF_ALLOC=0x3)
+        push_shdr(&mut elf, 13, 8, 0x3, 0x2000_0080, data_off + 128, 256);
+        // 4: .shstrtab (SHT_STRTAB=3)
+        push_shdr(&mut elf, 18, 3, 0, 0, shstr_off, shstrtab.len() as u32);
+        elf
+    }
+
+    #[gpui::test]
+    fn gpui_firmware_suite_ble_flasher_merger_analyzer_e2e(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        let tmp = std::env::temp_dir().join(format!("ai_hil_ui_fw_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let seg1 = tmp.join("boot.bin");
+        let seg2 = tmp.join("app.bin");
+        let merged = tmp.join("merged.bin");
+        let elf_path = tmp.join("sample_fw.elf");
+        std::fs::write(&seg1, vec![0x11u8; 32]).unwrap();
+        std::fs::write(&seg2, vec![0x22u8; 48]).unwrap();
+        std::fs::write(&elf_path, build_minimal_arm_elf32()).unwrap();
+
+        // 1. BLE RF / HCI Console: mode switch, H4 Event+ACL framing, LE Test End packet count & PCAP export
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::BleRf, cx);
+            let (frames, rx_pkts, pcap_len) =
+                app.ble_rf.update(cx, |v, cx| v.test_exercise_ble_rf(cx));
+            assert_eq!(frames, 2, "Expected HCI Event + ACL frame parsed");
+            assert_eq!(rx_pkts, 0x0134, "Expected LE Test End RX packet count 308");
+            assert!(pcap_len > 24, "Expected non-empty Wireshark PCAP header + records");
+        });
+        cx.run_until_parked();
+
+        // 2. SWD Flasher: strict hex addr, readout length, dual-track backend mode & erase double-confirm guard
+        app_entity.update_in(cx, |app, window, cx| {
+            app.select_tab(AppTab::Flasher, cx);
+            app.backend
+                .debug_probe
+                .set_mode(DebugBackendMode::ProbeRsHybrid);
+            app.flasher.update(cx, |f, cx| {
+                f.load_firmware_path(seg1.display().to_string(), window, cx);
+                let (addr_ok, len_ok, opts_ok) = f.test_exercise_flasher(cx);
+                assert!(addr_ok && len_ok && opts_ok);
+            });
+            app.backend.debug_probe.set_mode(DebugBackendMode::PyOcd);
+        });
+        cx.run_until_parked();
+
+        // 3. Firmware Merger: overlap detection -> resolve base addr -> real hil_runtime BIN merge with 0xFF pad
+        app_entity.update_in(cx, |app, window, cx| {
+            app.select_tab(AppTab::Merger, cx);
+            let (blocks, overlaps, merged_size) = app
+                .merger
+                .update(cx, |m, cx| {
+                    m.test_add_segments_check_overlap_and_merge(&seg1, &seg2, &merged, window, cx)
+                })
+                .expect("firmware merge");
+            assert!(!overlaps.is_empty(), "Deliberate overlap must be detected");
+            assert!(blocks >= 2);
+            assert_eq!(merged_size, 0x100 + 48);
+        });
+        let merged_bytes = std::fs::read(&merged).unwrap();
+        assert_eq!(&merged_bytes[0..32], &[0x11u8; 32]);
+        assert_eq!(&merged_bytes[32..0x100], &[0xFFu8; 0x100 - 32]);
+        assert_eq!(&merged_bytes[0x100..0x100 + 48], &[0x22u8; 48]);
+        cx.run_until_parked();
+
+        // 4. Firmware Resource Analyzer: real ELF section flags (.text=512B Flash, .data=128B Flash+RAM, .bss=256B RAM)
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Analyzer, cx);
+            let (flash_kb, ram_kb, _syms, secs) = app
+                .analyzer
+                .update(cx, |a, cx| a.test_load_elf_sync_and_toggle(&elf_path, cx))
+                .expect("analyze sample ELF");
+            assert!(secs >= 3, "Expected .text/.data/.bss section rows");
+            assert!((flash_kb - (640.0 / 1024.0)).abs() < 0.01, "Flash={flash_kb}");
+            assert!((ram_kb - (384.0 / 1024.0)).abs() < 0.01, "RAM={ram_kb}");
+        });
+        cx.run_until_parked();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui::test]
+    fn gpui_swd_suite_svd_rtos_lcd_hardfault_memory_profiler_e2e(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        // 1. SVD Inspector: pure-Rust load of bundled INGChips CMSIS-Pack (.pack -> multi-device cycle, 0 Python!)
+        let pack_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packs/INGChips.INGCHIPS_DeviceFamilyPack.1.0.1.pack");
+        assert!(
+            pack_path.is_file(),
+            "Bundled INGChips pack missing at {}",
+            pack_path.display()
+        );
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Svd, cx);
+            let (dev_cnt, periph_cnt, label) = app
+                .svd
+                .update(cx, |v, cx| v.test_load_pack_sync_and_cycle(&pack_path, cx))
+                .expect("pure-Rust CMSIS-Pack SVD load");
+            assert!(dev_cnt >= 4, "Expected all 4 INGChips devices, got {dev_cnt}");
+            assert!(periph_cnt >= 5, "Expected parsed SVD peripherals, got {periph_cnt}");
+            assert!(label.contains("INGChips"), "Unexpected SVD label: {label}");
+        });
+        cx.run_until_parked();
+
+        // 2. RTOS Tracer: real FreeRTOS TCB decode + 0xA5 stack watermark counting + render
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Rtos, cx);
+            let (tasks, wm) = app
+                .rtos
+                .update(cx, |v, cx| v.test_decode_tcb_and_populate(cx));
+            assert_eq!(tasks, 1);
+            assert_eq!(wm, 256);
+        });
+        cx.run_until_parked();
+
+        // 3. LCD Mirror: all PixelFormat variants + Mono addressing toggle + RGBA8 decode + RFC2083 PNG export
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Lcd, cx);
+            let png_len = app
+                .lcd
+                .update(cx, |v, cx| v.test_exercise_formats_and_decode(cx));
+            assert!(png_len > 64);
+        });
+        cx.run_until_parked();
+
+        // 4. HardFault Inspector: real SCB CFSR/HFSR/BFAR decode + unwound Cortex-M exception frame + source loc
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::HardFault, cx);
+            let (active_flags, summary) = app
+                .hardfault
+                .update(cx, |v, cx| v.test_apply_fault_and_verify(cx));
+            assert!(active_flags >= 3, "Expected UNDEFINSTR/PRECISERR/BFARVALID/FORCED active");
+            assert!(summary.contains("0xDEAD0004") && summary.contains("0x00018200"));
+        });
+        cx.run_until_parked();
+
+        // 5. Memory Inspector: address align, snapshot diff highlighting, HEX byte search & Live Watch view
+        app_entity.update_in(cx, |app, window, cx| {
+            app.select_tab(AppTab::Memory, cx);
+            let (diff_cnt, hits) = app.memory.update(cx, |v, cx| {
+                v.test_exercise_snapshot_search_diff_and_live_watch(window, cx)
+            });
+            assert_eq!(diff_cnt, 4);
+            assert_eq!(hits, 1);
+        });
+        cx.run_until_parked();
+
+        // 6. MCU Profiler: PC sample hex parser + hotspot table + Markdown/CSV export formatting
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Profiler, cx);
+            let (md, csv) = app
+                .profiler
+                .update(cx, |v, cx| v.test_ingest_hotspots_and_format_reports(cx));
+            assert!(md.contains("ble_ll_isr") && md.contains("62.5"));
+            assert!(csv.contains("adc_dma_process") && csv.contains("75"));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn gpui_automation_calculator_plotter_serial_shell_e2e(cx: &mut TestAppContext) {
+        use crate::views::serial_terminal::{RightDrawer, RxFramingMode};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let backend = test_backend();
+        let (app_entity, cx) =
+            cx.add_window_view(|window, cx| MainApp::new(backend.clone(), window, cx));
+        let cx: &mut VisualTestContext = cx;
+
+        let tmp_yaml = std::env::temp_dir()
+            .join(format!("ai_hil_ui_plan_{}.hiltest.yaml", std::process::id()));
+
+        // 1. HIL Sequencer: YAML export -> load_plan_path roundtrip + swap cursor tracking + Pass/Fail/Skipped badges
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Sequencer, cx);
+            let step_cnt = app.sequencer.update(cx, |v, cx| {
+                v.test_exercise_plan_roundtrip_and_reorder(&tmp_yaml, cx)
+            });
+            assert!(step_cnt >= 6);
+        });
+        cx.run_until_parked();
+        let _ = std::fs::remove_file(&tmp_yaml);
+
+        // 2. AI Copilot: mutating MCP write_mem MUST be gated into `pending_confirm` + API config roundtrip
+        app_entity.update_in(cx, |app, window, cx| {
+            app.select_tab(AppTab::Ai, cx);
+            let gated = app
+                .ai
+                .update(cx, |v, cx| v.test_exercise_safety_gate_and_api_drawer(window, cx));
+            assert!(
+                gated,
+                "Mutating MCP write_mem without bypass_confirm MUST require explicit approval!"
+            );
+        });
+        cx.run_until_parked();
+
+        // 3. Waveform Plotter: XY Lissajous + FFT dB spectrum + Freeze + Rising Trigger + Dual Cursors
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Plotter, cx);
+            app.plotter.update(cx, |plot, cx| {
+                plot.step_simulation();
+                plot.step_simulation();
+                plot.test_exercise_xy_fft_freeze_and_trigger(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // 4. Serial Terminal: render ALL 6 right drawers (ControlPad/Protocol/CommandGroup/Triggers/Modbus/IngFlash)
+        //    + orthogonal RX framing modes (ByNewline / ByTimeout30ms / Continuous)
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Terminal, cx);
+        });
+        let pane = app_entity.read_with(cx, |app, cx| app.terminal.read(cx).tabs[0].pane.clone());
+        for drawer in [
+            RightDrawer::ControlPad,
+            RightDrawer::Protocol,
+            RightDrawer::CommandGroup,
+            RightDrawer::Triggers,
+            RightDrawer::Modbus,
+            RightDrawer::IngFlash,
+            RightDrawer::None,
+        ] {
+            pane.update(cx, |p, cx| {
+                p.drawer = drawer;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+        for mode in [
+            RxFramingMode::ByNewline,
+            RxFramingMode::ByTimeout30ms,
+            RxFramingMode::Continuous,
+        ] {
+            assert_eq!(RxFramingMode::from_label(mode.label()), mode);
+            pane.update(cx, |p, cx| {
+                p.rx_framing_mode
+                    .store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        // 5. Radix Calculator: bit toggle, mask & CRC16/SUM8/XOR8 recompute
+        app_entity.update(cx, |app, cx| {
+            app.select_tab(AppTab::Calculator, cx);
+            app.calculator.update(cx, |calc, cx| {
+                calc.value = 0x1234_5678;
+                calc.toggle_bit(31);
+                assert_eq!(calc.value, 0x9234_5678);
+                calc.recompute_crc("AA 55 01 02 03");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        // 6. MainApp Shell: Settings modal + QuickNav modal + Toast notifications + Debug backend persistence
+        app_entity.update_in(cx, |app, window, cx| {
+            app.backend.notify_info("UI Suite E2E Complete");
+            app.backend
+                .debug_probe
+                .set_mode(DebugBackendMode::ProbeRsHybrid);
+            app.show_settings = true;
+            cx.notify();
+            let _ = window;
+        });
+        cx.run_until_parked();
+        app_entity.update(cx, |app, cx| {
+            app.show_settings = false;
+            app.show_quick_nav = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app_entity.update(cx, |app, cx| {
+            app.show_quick_nav = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
 }

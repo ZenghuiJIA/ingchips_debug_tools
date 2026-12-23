@@ -1204,6 +1204,31 @@ impl HilTestSequencerView {
         })
         .detach();
     }
+
+    #[cfg(test)]
+    pub fn test_exercise_plan_roundtrip_and_reorder(
+        &mut self,
+        tmp_yaml: &Path,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        // Export current plan to YAML, re-import via production `load_plan_path`
+        let yaml = serialize_plan_yaml(&self.plan_name, self.stop_on_error, &self.steps);
+        std::fs::write(tmp_yaml, &yaml).expect("write temp hiltest yaml");
+        self.load_plan_path(tmp_yaml, cx);
+        let n = self.steps.len();
+        assert!(n >= 4);
+
+        // Verify cursor tracking on step swap + Pass/Fail/Skipped status rendering
+        self.next_cursor = 1;
+        self.steps.swap(1, 2);
+        self.next_cursor = sync_cursor_on_swap(self.next_cursor, 1, 2);
+        assert_eq!(self.next_cursor, 2);
+        self.steps[0].status = Some(StepStatus::Pass);
+        self.steps[1].status = Some(StepStatus::Fail);
+        self.steps[2].status = Some(StepStatus::Skipped);
+        cx.notify();
+        n
+    }
 }
 
 impl Render for HilTestSequencerView {

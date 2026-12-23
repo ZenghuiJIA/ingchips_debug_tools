@@ -513,6 +513,23 @@ impl PyocdFlasherView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn test_exercise_flasher(&mut self, cx: &mut Context<Self>) -> (bool, bool, bool) {
+        let addr_ok = parse_hex_addr_strict("0x02004000", 0) == Ok(0x0200_4000)
+            && parse_hex_addr_strict("not_hex", 0).is_err();
+        let len_ok = parse_readout_length("64KB") == Ok(64 * 1024)
+            && parse_readout_length("0x1000") == Ok(0x1000)
+            && parse_readout_length("0").is_err();
+        let opts = self.current_flash_options();
+        let opts_ok = opts.swd_khz.unwrap_or(0) >= 100;
+        self.confirm_erase_at = Some(Instant::now());
+        assert!(self.is_erase_confirm_armed());
+        self.clear_erase_confirm();
+        assert!(!self.is_erase_confirm_armed());
+        cx.notify();
+        (addr_ok, len_ok, opts_ok)
+    }
+
     fn record_recent_file(&mut self, path: &str) {
         let trimmed = path.trim();
         if trimmed.is_empty() {

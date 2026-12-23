@@ -334,6 +334,55 @@ impl HardFaultInspectorView {
         })
         .detach();
     }
+
+    #[cfg(test)]
+    pub fn test_apply_fault_and_verify(&mut self, cx: &mut Context<Self>) -> (usize, String) {
+        let diag = json!({
+            "raw_dump": {
+                "core_registers": {
+                    "R0": "0x00000001", "SP": "0x20003FC0",
+                    "LR": "0xFFFFFFF9", "PC": "0x02001234", "xPSR": "0x61000000"
+                },
+                "fault_registers": {
+                    "CFSR": "0x00018200",
+                    "HFSR": "0x40000000",
+                    "BFAR": "0xDEAD0004",
+                    "MMFAR": "0x00000000"
+                }
+            }
+        });
+        let frame = CortexMExceptionFrame {
+            exc_return: 0xFFFF_FFF9,
+            used_psp: false,
+            has_fpu_frame: false,
+            frame_sp: 0x2000_3FC0,
+            r0: 1,
+            r1: 2,
+            r2: 3,
+            r3: 4,
+            r12: 5,
+            stacked_lr: 0x0200_1101,
+            stacked_pc: 0x0200_1234,
+            xpsr: 0x6100_0000,
+            pc_location: Some(hil_desktop_core::ElfAddressLocation {
+                address: 0x0200_1234,
+                function: Some("ble_radio_isr".into()),
+                file: Some("src/ble_radio.c".into()),
+                line: Some(142),
+            }),
+            lr_location: Some(hil_desktop_core::ElfAddressLocation {
+                address: 0x0200_1101,
+                function: Some("main_loop".into()),
+                file: Some("src/main.c".into()),
+                line: Some(88),
+            }),
+        };
+        self.apply_real_diagnosis(&diag, Some(frame));
+        self.report = "HardFault BusFault PRECISERR @ 0x02001234 (BFAR=0xDEAD0004)".into();
+        let active_flags = self.scb_flags.iter().filter(|(_, on)| *on).count();
+        cx.notify();
+        (active_flags, self.addr_summary_label.clone())
+    }
 }
 
 fn extract_daemon_mem_bytes(resp: &Value, expected: usize) -> Result<Vec<u8>, String> {

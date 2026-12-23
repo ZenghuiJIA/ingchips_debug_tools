@@ -889,6 +889,38 @@ pub fn lookup_svd_binding(device_query: &str) -> Option<(PathBuf, String)> {
         })
 }
 
+/// List all registered CMSIS-Pack devices, their `.FLM` readiness, and PDSC SVD bindings.
+pub fn list_registered_targets() -> serde_json::Value {
+    ensure_default_packs_registered();
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut devices: Vec<serde_json::Value> = reg
+        .registered_devices
+        .iter()
+        .map(|(k, name)| {
+            let svd = reg.device_svd_index.get(k);
+            let probe_rs_ready = probe_rs::config::get_target_by_name(name).is_ok();
+            serde_json::json!({
+                "name": name,
+                "native_flash_supported": probe_rs_ready,
+                "svd_member": svd.map(|(_, m)| m.as_str()),
+                "pack_file": svd.and_then(|(p, _)| p.file_name().and_then(|s| s.to_str())),
+            })
+        })
+        .collect();
+    devices.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let packs: Vec<String> = reg
+        .loaded_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    serde_json::json!({
+        "targets": devices,
+        "count": devices.len(),
+        "loaded_packs": packs,
+        "backend": "rust-native"
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

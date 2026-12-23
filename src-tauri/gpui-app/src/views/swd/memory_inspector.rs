@@ -596,6 +596,39 @@ impl MemoryInspectorView {
         .detach();
         cx.notify();
     }
+
+    #[cfg(test)]
+    pub fn test_exercise_snapshot_search_diff_and_live_watch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
+        self.navigate_to_address(0x2000_0104, window, cx);
+        assert_eq!(self.base_addr, 0x2000_0100);
+        let baseline: Vec<u8> = (0u8..64).collect();
+        self.snapshot_a = Some(MemorySnapshot {
+            base_addr: self.base_addr,
+            bytes: baseline.clone(),
+            captured_ms: 1_700_000_000_000,
+        });
+        let mut updated = baseline;
+        updated[8] = 0xAA;
+        updated[9] = 0x55;
+        updated[10] = 0xDE;
+        updated[11] = 0xAD;
+        self.recompute_diff(&updated);
+        self.sample_bytes = updated;
+        let diff_count = self.changed_mask.iter().filter(|&&c| c).count();
+
+        self.mem_search_hex = true;
+        self.mem_search_input
+            .update(cx, |inp, cx| inp.set_value("AA 55 DE AD", window, cx));
+        self.run_memory_search(cx);
+        let hits = self.search_hits.len();
+        self.show_live_watch = true;
+        cx.notify();
+        (diff_count, hits)
+    }
 }
 
 impl Render for MemoryInspectorView {

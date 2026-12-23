@@ -715,6 +715,29 @@ impl RTOSTracerView {
             "[SIM 离线演示数据] 下表仅用于无硬件时预览栈高水位告警样式，绝不混充真实 SWD 采样。".into();
         cx.notify();
     }
+
+    #[cfg(test)]
+    pub fn test_decode_tcb_and_populate(&mut self, cx: &mut Context<Self>) -> (usize, u32) {
+        // Build a synthetic Cortex-M FreeRTOS TCB buffer and run real `decode_freertos_tcb` + watermark counter
+        let mut raw = vec![0u8; 96];
+        raw[0..4].copy_from_slice(&0x2000_2180u32.to_le_bytes()); // pxTopOfStack
+        raw[44..48].copy_from_slice(&3u32.to_le_bytes()); // uxPriority = 3
+        raw[48..52].copy_from_slice(&0x2000_2000u32.to_le_bytes()); // pxStack
+        raw[52..56].copy_from_slice(&0x2000_2400u32.to_le_bytes()); // pxEndOfStack (1024B)
+        raw[56..64].copy_from_slice(b"BleTask\0");
+        let mut task = decode_freertos_tcb(0x2000_1800, &raw, "Running").expect("decode TCB");
+        let mut stack_buf = vec![0xA5u8; 256];
+        stack_buf.extend_from_slice(&[0x12; 128]);
+        let wm = count_stack_watermark_bytes(&stack_buf, 0xA5);
+        task.min_free_bytes = Some(wm);
+        self.kind = RtosKind::FreeRtos;
+        self.is_demo_data = false;
+        self.tick_count = Some(12345);
+        self.tasks = vec![task];
+        self.status_note = "Decoded FreeRTOS TCB snapshot".into();
+        cx.notify();
+        (self.tasks.len(), wm)
+    }
 }
 
 impl Render for RTOSTracerView {

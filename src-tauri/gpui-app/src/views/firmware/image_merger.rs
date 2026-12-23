@@ -366,6 +366,60 @@ impl FirmwareMergerView {
         })
         .detach();
     }
+
+    #[cfg(test)]
+    pub fn test_add_segments_check_overlap_and_merge(
+        &mut self,
+        seg1_path: &std::path::Path,
+        seg2_path: &std::path::Path,
+        out_bin: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(usize, Vec<String>, usize), String> {
+        let s1 = MergeSegment::new_bin(
+            "boot.bin".into(),
+            seg1_path.display().to_string(),
+            0x0200_0000,
+            std::fs::metadata(seg1_path).map_err(|e| e.to_string())?.len() as usize,
+        );
+        // Deliberately overlap seg2 inside seg1 first to verify overlap detection!
+        let s2_overlap = MergeSegment::new_bin(
+            "app.bin".into(),
+            seg2_path.display().to_string(),
+            0x0200_0004,
+            std::fs::metadata(seg2_path).map_err(|e| e.to_string())?.len() as usize,
+        );
+        self.segments = vec![s1, s2_overlap];
+        self.selected_seg_idx = 1;
+        self.sync_selected_addr_input(window, cx);
+        let overlaps = detect_segment_overlaps(&self.segments);
+
+        // Resolve overlap by moving seg2 to 0x0200_0100 (leaving 0xFF gap)
+        self.segments[1].set_bin_base_addr(0x0200_0100);
+        self.sync_selected_addr_input(window, cx);
+        assert!(detect_segment_overlaps(&self.segments).is_empty());
+        let blocks = build_proportional_memory_blocks(&self.segments);
+
+        let files_json: Vec<serde_json::Value> = self
+            .segments
+            .iter()
+            .map(|s| json!({ "file_path": s.path, "file_type": "bin", "offset": s.base_addr }))
+            .collect();
+        let out = hil_runtime::image::dispatch(
+            "merge_bin_files",
+            &json!({
+                "files": files_json,
+                "output_path": out_bin.display().to_string(),
+                "output_format": "bin",
+                "pad_byte": self.pad_byte,
+                "overlap_strategy": "error"
+            }),
+        )?;
+        let merged_size = out["file_size"].as_u64().unwrap_or(0) as usize;
+        self.status_log = format!("Merged {} B across {} blocks", merged_size, blocks.len());
+        cx.notify();
+        Ok((blocks.len(), overlaps, merged_size))
+    }
 }
 
 impl Render for FirmwareMergerView {

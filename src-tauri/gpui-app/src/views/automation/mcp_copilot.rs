@@ -189,8 +189,9 @@ fn openai_compact_tool_schemas() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "ui_state", "read", "snapshot", "send", "send_and_expect", "open", "close", "reconfigure", "reset", "lines"] },
+                        "action": { "type": "string", "enum": ["list", "ui_state", "read", "snapshot", "send", "send_and_expect", "ble_dtm", "open", "close", "reconfigure", "reset", "lines"] },
                         "port_name": { "type": "string", "description": "Serial port name e.g. COM3 (optional if only one port is open)" },
+                        "client_id": { "type": "string" },
                         "baudrate": { "type": "integer" },
                         "data": { "type": "string" },
                         "append_crlf": { "type": "boolean" },
@@ -198,7 +199,15 @@ fn openai_compact_tool_schemas() -> Value {
                         "is_regex": { "type": "boolean" },
                         "timeout_ms": { "type": "integer" },
                         "include_tx": { "type": "boolean" },
-                        "tail": { "type": "boolean" }
+                        "tail": { "type": "boolean" },
+                        "from_start": { "type": "boolean" },
+                        "dtm_mode": { "type": "string", "enum": ["two_wire", "hci_h4"] },
+                        "dtm_cmd": { "type": "string", "enum": ["reset", "rx_test", "tx_test", "test_end"] },
+                        "channel": { "type": "integer" },
+                        "length": { "type": "integer" },
+                        "payload": { "type": "integer" },
+                        "phy": { "type": "integer" },
+                        "dry_run": { "type": "boolean" }
                     },
                     "required": ["action"]
                 }
@@ -226,12 +235,17 @@ fn openai_compact_tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "hil_analyze",
-                "description": "Analyze ELF/MAP sections, symbols, RTOS kernel, or sample PC hotspots.",
+                "description": "Analyze ELF/MAP sections & symbols with fine-grained filters, RTOS kernel, or sample PC hotspots.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["capabilities", "elf_summary", "rtos", "sample_pc"] },
-                        "file_path": { "type": "string" }
+                        "action": { "type": "string", "enum": ["capabilities", "resources", "symbols", "functions", "rtos", "pc_trace"] },
+                        "file_path": { "type": "string" },
+                        "group_by": { "type": "string", "enum": ["all", "section", "symbol", "module"] },
+                        "sort_by": { "type": "string", "enum": ["total", "flash", "ram", "name"] },
+                        "min_bytes": { "type": "integer" },
+                        "top_n": { "type": "integer" },
+                        "filter_keyword": { "type": "string" }
                     },
                     "required": ["action"]
                 }
@@ -241,12 +255,16 @@ fn openai_compact_tool_schemas() -> Value {
             "type": "function",
             "function": {
                 "name": "hil_flash",
-                "description": "Inspect, verify, flash, or erase firmware (mutating actions require user confirmation).",
+                "description": "List CMSIS-Pack targets, inspect, verify, flash (dual-track pure-Rust .FLM / PyOCD), or erase firmware (mutating actions require user confirmation).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["inspect", "verify", "flash", "flash_and_verify", "erase"] },
-                        "file_path": { "type": "string" }
+                        "action": { "type": "string", "enum": ["list_targets", "inspect", "verify", "flash", "flash_and_verify", "erase"] },
+                        "backend": { "type": "string", "enum": ["auto", "probe-rs", "native", "pyocd"] },
+                        "file_path": { "type": "string" },
+                        "target_override": { "type": "string" },
+                        "pack_path": { "type": "string" },
+                        "base_address": { "type": "string" }
                     },
                     "required": ["action"]
                 }
@@ -885,6 +903,44 @@ impl AiCopilotView {
             body: summary,
         });
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn test_exercise_safety_gate_and_api_drawer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 1. Mutating MCP call without `bypass_confirm` MUST block into `pending_confirm`!
+        self.invoke_tool(
+            "hil_probe".into(),
+            r#"{"action":"write_mem","address":"0x20000000","value":"0x12345678"}"#.into(),
+            false,
+            cx,
+        );
+        let gated = self
+            .pending_confirm
+            .as_ref()
+            .map(|(t, _)| t == "hil_probe")
+            .unwrap_or(false);
+
+        // 2. Toggle API drawer & round-trip API config save/clear
+        self.show_api_drawer = true;
+        self.api_base_input
+            .update(cx, |i, cx| i.set_value("https://api.example.test/v1", window, cx));
+        self.api_model_input
+            .update(cx, |i, cx| i.set_value("gpt-4o-mini", window, cx));
+        self.api_key_input
+            .update(cx, |i, cx| i.set_value("sk-test-redacted", window, cx));
+        self.save_api_config(cx);
+        assert_eq!(self.backend.config.get().ai_api_model, "gpt-4o-mini");
+
+        self.api_key_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.save_api_config(cx);
+        assert!(self.backend.config.get().ai_api_key.is_empty());
+        cx.notify();
+        gated
     }
 }
 

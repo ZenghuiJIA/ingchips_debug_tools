@@ -354,6 +354,32 @@ impl McuProfilerView {
         })
         .detach();
     }
+
+    #[cfg(test)]
+    pub fn test_ingest_hotspots_and_format_reports(&mut self, cx: &mut Context<Self>) -> (String, String) {
+        assert_eq!(parse_pc_sample_value(&json!("02001234")), Some(0x0200_1234));
+        assert_eq!(parse_pc_sample_value(&json!("0x20004000")), Some(0x2000_4000));
+        self.total_samples = 200;
+        self.hotspots = vec![
+            HotspotRow {
+                symbol: "ble_ll_isr".into(),
+                start_addr: Some(0x0200_1200),
+                percentage: 62.5,
+                hits: 125,
+            },
+            HotspotRow {
+                symbol: "adc_dma_process".into(),
+                start_addr: Some(0x0200_2400),
+                percentage: 37.5,
+                hits: 75,
+            },
+        ];
+        self.status_note = "PC hotspot batch completed (200 samples)".into();
+        let md = self.format_markdown_report();
+        let csv = self.format_csv_report();
+        cx.notify();
+        (md, csv)
+    }
 }
 
 impl Render for McuProfilerView {

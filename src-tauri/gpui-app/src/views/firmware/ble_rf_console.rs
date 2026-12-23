@@ -754,6 +754,35 @@ impl BleRfHciConsoleView {
         }
         out
     }
+
+    #[cfg(test)]
+    pub fn test_exercise_ble_rf(&mut self, cx: &mut Context<Self>) -> (usize, usize, usize) {
+        // 1. Toggle HCI H4 <-> 2-Wire DTM and verify channel/PHY/payload/len bounds
+        self.protocol_mode = BleProtocolMode::TwoWireDtm;
+        self.channel = 19;
+        self.phy_idx = 1;
+        self.payload_idx = 2;
+        self.len_idx = 2;
+        self.protocol_mode = BleProtocolMode::HciH4;
+
+        // 2. Feed real HCI H4 Event (Command Complete for LE Test End: 0x04 0x0E 0x06 0x01 0x1F 0x20 0x00 0x34 0x01 => 0x0134 = 308 pkts)
+        //    plus an ACL Data packet (0x02 handle=0x0040 len=4 payload=DE AD BE EF)
+        {
+            let mut st = self.rx_shared.lock().unwrap();
+            st.protocol_mode = BleProtocolMode::HciH4;
+            st.rx_acc.extend_from_slice(&[
+                0x04, 0x0E, 0x06, 0x01, 0x1F, 0x20, 0x00, 0x34, 0x01,
+                0x02, 0x40, 0x00, 0x04, 0x00, 0xDE, 0xAD, 0xBE, 0xEF,
+            ]);
+            consume_hci_h4_stream(&mut st, self.clock.now_us());
+            self.hci_frames.extend(st.pending_frames.drain(..));
+            self.logs.extend(st.rx_logs.drain(..));
+            self.last_rx_packets = st.last_rx_packets;
+        }
+        let pcap = Self::build_pcap_bytes(&self.hci_frames);
+        cx.notify();
+        (self.hci_frames.len(), self.last_rx_packets.unwrap_or(0) as usize, pcap.len())
+    }
 }
 
 impl Render for BleRfHciConsoleView {

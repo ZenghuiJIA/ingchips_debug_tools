@@ -605,6 +605,31 @@ impl LcdScreenMirrorView {
         })
         .detach();
     }
+
+    #[cfg(test)]
+    pub fn test_exercise_formats_and_decode(&mut self, cx: &mut Context<Self>) -> usize {
+        assert_eq!(parse_resolution_wh("240x135"), Ok((240, 135)));
+        self.mono_mode = self.mono_mode.toggle();
+        let w = 16usize;
+        let h = 8usize;
+        let mut last_png_len = 0usize;
+        for (idx, fmt) in PixelFormat::ALL.iter().enumerate() {
+            self.format_idx = idx;
+            let raw = vec![0x5Au8; fmt.total_bytes(w, h)];
+            let rgba = decode_framebuffer_rgba8(&raw, w, h, *fmt, self.mono_mode);
+            assert_eq!(rgba.len(), w * h * 4);
+            let png = encode_rgba8_png(w as u32, h as u32, &rgba).expect("encode png");
+            assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+            last_png_len = png.len();
+            self.rgba_frame = Arc::new(rgba);
+            self.frame_w = w;
+            self.frame_h = h;
+            self.has_real_capture = true;
+            self.last_stats = Some(format!("{} {}x{}", fmt.label(), w, h));
+        }
+        cx.notify();
+        last_png_len
+    }
 }
 
 impl Render for LcdScreenMirrorView {

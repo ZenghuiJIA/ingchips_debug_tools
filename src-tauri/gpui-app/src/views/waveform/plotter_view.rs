@@ -651,6 +651,21 @@ impl WaveformPlotterView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub fn test_exercise_xy_fft_freeze_and_trigger(&mut self, cx: &mut Context<Self>) {
+        self.stacked_mode = false;
+        self.show_xy_mode = true;
+        self.show_fft_spectrum = true;
+        self.fft_db_scale = true;
+        self.paused = true;
+        self.trigger_mode = TriggerMode::Rising;
+        self.trigger_armed = true;
+        self.cursor_mode = true;
+        self.cursor_a_nx = Some(0.25);
+        self.cursor_b_nx = Some(0.75);
+        cx.notify();
+    }
+
     pub(super) fn effective_visible_pts(&self) -> usize {
         let window_sizes = [100usize, 300, 600, 1500, 3000];
         let base = window_sizes[self.window_points_idx % window_sizes.len()];

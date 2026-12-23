@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 const EMBEDDED_COMPACT_TOOLS_JSON: &str = include_str!("../../daemon/mcp-tools-compact.json");
 const EMBEDDED_FULL_TOOLS_JSON: &str = include_str!("../../daemon/mcp-tools.json");
-const MCP_AI_INSTRUCTIONS: &str = "AI-HIL Debugger Hardware MCP (compact mode): Prefer single-turn compound actions: (1) `hil_diagnose` for one-shot board triage (note SWD core reads briefly halt a running MCU unless `allow_halt=false`); (2) `hil_probe(action='batch_read_mem'|'read_var'|'write_var'|'search_mem')`; (3) `hil_serial(action='send_and_expect')` instead of send+poll loops. Stop RTT/JScope via `hil_stream` before exclusive SWD operations.";
+const MCP_AI_INSTRUCTIONS: &str = "AI-HIL Debugger Hardware MCP (compact mode, pure-Rust hil-native): Prefer single-turn compound actions & resources (`hil://status`, `hil://probes`, `hil://packs`, `hil://serial/ports`): (1) `hil_diagnose` for one-shot board triage (note SWD core reads briefly halt a running MCU unless `allow_halt=false`); (2) `hil_probe(action='batch_read_mem'|'read_var'|'read_vars'|'write_var'|'search_mem')`; (3) `hil_serial(action='send_and_expect'|'ble_dtm')`; (4) `hil_flash(action='list_targets'|'flash_and_verify', backend='auto'|'probe-rs'|'pyocd')`. Stop RTT/JScope via `hil_stream` before exclusive SWD operations.";
 
 fn dispatch_compact_serial(args: &Value) -> Result<Value, String> {
     let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
@@ -31,6 +31,110 @@ fn dispatch_compact_serial(args: &Value) -> Result<Value, String> {
         }
     }
     let norm_val = Value::Object(norm);
+
+    if action == "ble_dtm" {
+        let encoded = hil_runtime::ble_dtm::encode_ble_dtm_command(&norm_val)?;
+        let dry_run = norm_val["dry_run"].as_bool().unwrap_or(false);
+        let port_name = norm_val["port_name"].as_str().map(str::to_string);
+        if dry_run {
+            return Ok(json!({
+                "status": "ok",
+                "dry_run": true,
+                "dtm_mode": encoded.mode,
+                "dtm_cmd": encoded.cmd,
+                "frequency_mhz": encoded.frequency_mhz,
+                "tx_hex": encoded.hex,
+                "tx_bytes": encoded.bytes.len(),
+                "backend": "rust-native"
+            }));
+        }
+        let timeout_ms = norm_val["timeout_ms"].as_u64().unwrap_or(1500).clamp(100, 15_000);
+        // Drain stale RX bytes before transmitting DTM/HCI command
+        let clear_args = json!({"port_name": port_name, "clear_buffer": true, "format": "hex", "timeout": 0.01});
+        let _ = match hil_runtime::ui_bridge::call("read_serial_data", &clear_args) {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => hil_runtime::serial_api::dispatch("read_serial_data", &clear_args),
+            Err(e) => Err(e),
+        };
+        let send_args = json!({
+            "port_name": port_name,
+            "data": encoded.hex,
+            "is_hex": true,
+            "append_crlf": false,
+        });
+        match hil_runtime::ui_bridge::call("send_serial_data", &send_args)? {
+            Some(resp) => {
+                let st = resp["status"].as_str().unwrap_or("");
+                if st == "resource_busy" {
+                    return Ok(resp);
+                }
+                if st == "error" {
+                    return Err(resp["message"]
+                        .as_str()
+                        .unwrap_or("Desktop bridge send_serial_data failed")
+                        .to_string());
+                }
+            }
+            None => {
+                hil_runtime::serial_api::dispatch("send_serial_data", &send_args)?;
+            }
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let mut rx_bytes: Vec<u8> = Vec::new();
+        while Instant::now() < deadline {
+            let poll_args = json!({"port_name": port_name, "clear_buffer": true, "format": "hex", "timeout": 0.03});
+            let chunk = match hil_runtime::ui_bridge::call("read_serial_data", &poll_args)? {
+                Some(v) => {
+                    let st = v["status"].as_str().unwrap_or("");
+                    if st == "resource_busy" {
+                        return Ok(v);
+                    }
+                    if st == "error" {
+                        return Err(v["message"]
+                            .as_str()
+                            .unwrap_or("Desktop bridge read_serial_data failed")
+                            .to_string());
+                    }
+                    v
+                }
+                None => hil_runtime::serial_api::dispatch("read_serial_data", &poll_args)?,
+            };
+            if let Some(hex_s) = chunk["data"].as_str() {
+                let part = hil_runtime::ble_dtm::parse_hex_string(hex_s);
+                if !part.is_empty() {
+                    rx_bytes.extend_from_slice(&part);
+                    let decoded = hil_runtime::ble_dtm::decode_ble_dtm_response(&encoded, &rx_bytes);
+                    if decoded["parsed"].as_bool().unwrap_or(false) {
+                        return Ok(json!({
+                            "status": if decoded["ok"].as_bool().unwrap_or(false) { "ok" } else { "error" },
+                            "port_name": port_name,
+                            "dtm_mode": encoded.mode,
+                            "dtm_cmd": encoded.cmd,
+                            "frequency_mhz": encoded.frequency_mhz,
+                            "tx_hex": encoded.hex,
+                            "elapsed_ms": start.elapsed().as_millis() as u64,
+                            "response": decoded,
+                            "backend": "rust-native"
+                        }));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let decoded = hil_runtime::ble_dtm::decode_ble_dtm_response(&encoded, &rx_bytes);
+        return Ok(json!({
+            "status": "timeout",
+            "port_name": port_name,
+            "dtm_mode": encoded.mode,
+            "dtm_cmd": encoded.cmd,
+            "frequency_mhz": encoded.frequency_mhz,
+            "tx_hex": encoded.hex,
+            "elapsed_ms": start.elapsed().as_millis() as u64,
+            "response": decoded,
+            "backend": "rust-native"
+        }));
+    }
 
     if action == "send_and_expect" {
         let port_name = norm_val["port_name"].as_str().map(str::to_string);
@@ -590,6 +694,12 @@ fn dispatch(
         "hil_flash" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
             match action.as_str() {
+                "list_targets" => {
+                    if let Some(pp) = args["pack_path"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let _ = hil_runtime::cmsis_pack::register_pack_file(std::path::Path::new(pp));
+                    }
+                    Ok(hil_runtime::cmsis_pack::list_registered_targets())
+                }
                 "ing_uart_flash" => dispatch_ing_uart_flash(args),
                 "inspect" => hil_runtime::image::dispatch("inspect_firmware_file", args),
                 "merge_bin" => hil_runtime::image::dispatch("merge_bin_files", args),
@@ -1101,6 +1211,18 @@ fn run() -> Result<(), String> {
                         "name": "Enumerated Serial Ports",
                         "description": "Current serial ports with VID/PID/serial number and open state.",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "hil://probes",
+                        "name": "Connected SWD Debug Probes",
+                        "description": "Live connected DAPLink/CMSIS-DAP/J-Link probes enumerated in pure Rust without halting any target.",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "hil://packs",
+                        "name": "Registered CMSIS-Pack Targets & SVD Bindings",
+                        "description": "Built-in and imported CMSIS-Pack target MCUs with native Rust .FLM flashing and SVD bindings.",
+                        "mimeType": "application/json"
                     }
                 ]
             })),
@@ -1140,6 +1262,14 @@ fn run() -> Result<(), String> {
                         };
                         Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": payload.to_string()}]}))
                     }
+                    "hil://probes" => {
+                        let val = hil_runtime::native_probe::dispatch_compact_probe(&json!({"action": "list"}))?;
+                        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": val.to_string()}]}))
+                    }
+                    "hil://packs" => {
+                        let val = hil_runtime::cmsis_pack::list_registered_targets();
+                        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": val.to_string()}]}))
+                    }
                     _ => Err(format!("INVALID_PARAMS: Unknown MCP resource URI: {uri}")),
                 }
             }
@@ -1168,6 +1298,22 @@ fn run() -> Result<(), String> {
                             {"name": "port_name", "description": "Serial port name", "required": true},
                             {"name": "command", "description": "Command string to send", "required": true},
                             {"name": "expect", "description": "Expected response substring", "required": true}
+                        ]
+                    },
+                    {
+                        "name": "inspect_peripheral_svd",
+                        "description": "Safely inspect MCU peripheral registers via CMSIS-SVD (avoiding write-only and read-to-clear side effects).",
+                        "arguments": [
+                            {"name": "device_name", "description": "Target device name e.g. ING91800", "required": true},
+                            {"name": "peripheral_name", "description": "Peripheral name e.g. UART0 or GPIO0", "required": true}
+                        ]
+                    },
+                    {
+                        "name": "live_watch_var_debug",
+                        "description": "Zero-protocol live variable inspection via ELF symbol resolution and SWD memory reads.",
+                        "arguments": [
+                            {"name": "elf_path", "description": "Path to .elf/.axf firmware with symbols", "required": true},
+                            {"name": "symbol_filter", "description": "Optional symbol keyword filter", "required": false}
                         ]
                     }
                 ]
@@ -1206,6 +1352,26 @@ fn run() -> Result<(), String> {
                         format!(
                             "Run an atomic serial command check on `{port}`:\n\
                              Call `hil_serial(action='send_and_expect', port_name='{port}', data='{cmd}', append_crlf=true, expect='{exp}', timeout_ms=2000)`."
+                        )
+                    }
+                    "inspect_peripheral_svd" => {
+                        let dev = pargs["device_name"].as_str().unwrap_or("ING91800");
+                        let periph = pargs["peripheral_name"].as_str().unwrap_or("UART0");
+                        format!(
+                            "Safely inspect `{periph}` on `{dev}`:\n\
+                             1. Call `hil_svd(action='registers', device_name='{dev}', peripheral_name='{periph}')`.\n\
+                             2. Skip write-only (`WO`) and read-to-clear (`readAction=clear`) registers from blind bulk reads.\n\
+                             3. Read safe status/control registers via `hil_svd(action='read_all', addresses=[...])` and decode active bitfields."
+                        )
+                    }
+                    "live_watch_var_debug" => {
+                        let elf = pargs["elf_path"].as_str().unwrap_or("<firmware.elf>");
+                        let kw = pargs["symbol_filter"].as_str().unwrap_or("");
+                        format!(
+                            "Inspect live MCU variables from `{elf}` without modifying firmware:\n\
+                             1. Call `hil_analyze(action='symbols', elf_path='{elf}', filter_keyword='{kw}')` to locate SRAM addresses.\n\
+                             2. Read values atomically via `hil_probe(action='read_vars', elf_path='{elf}', symbols=[...])`.\n\
+                             3. For high-rate sampling, use `hil_stream(action='start_jscope', ...)` and stop before exclusive SWD operations."
                         )
                     }
                     _ => return Err(format!("INVALID_PARAMS: Unknown MCP prompt: {pname}")),

@@ -383,6 +383,10 @@ pub fn dispatch_compact_svd(args: &Value) -> Result<Value, String> {
     }
 }
 
+pub fn load_device_svd_xml(device_name: &str) -> Result<(String, String), String> {
+    load_svd_xml(&json!({ "device_name": device_name }))
+}
+
 pub fn dispatch_legacy_svd(method: &str, args: &Value) -> Result<Value, String> {
     let mut mapped = args.as_object().cloned().unwrap_or_default();
     let action = match method {

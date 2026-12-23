@@ -23,11 +23,12 @@ _MAX_SPILL_FILES = 60
 _MAX_SPILL_AGE_SEC = 24 * 3600
 
 MCP_AI_INSTRUCTIONS = (
-    "AI-HIL Debugger Hardware MCP (compact mode): "
-    "Prefer single-turn compound actions to minimize round-trips: "
-    "(1) Use `hil_diagnose` for one-shot board triage (probes + serial ports + optional SWD core/HardFault decode; note SWD core register reads temporarily halt a running MCU unless `allow_halt=false`); "
-    "(2) Use `hil_probe(action='batch_read_mem', reads=[...], format='hexdump')` or `read_var`/`write_var`/`search_mem` to inspect memory/ELF symbols in 1 call; "
-    "(3) Use `hil_serial(action='send_and_expect', data='...', expect='OK', timeout_ms=2000)` instead of send+poll loops. "
+    "AI-HIL Debugger Hardware MCP (compact mode, pure-Rust hil-native): "
+    "Prefer single-turn compound actions & zero-side-effect resources (`hil://status`, `hil://probes`, `hil://packs`, `hil://serial/ports`): "
+    "(1) Use `hil_diagnose` for one-shot board triage (note SWD core reads briefly halt a running MCU unless `allow_halt=false`); "
+    "(2) Use `hil_probe(action='batch_read_mem', reads=[...], format='hexdump')` or `read_var`/`read_vars`/`write_var`/`search_mem` for ELF/SRAM inspection; "
+    "(3) Use `hil_serial(action='send_and_expect', ...)` for AT handshakes and `hil_serial(action='ble_dtm', ...)` for 2-Wire DTM / HCI H4 RF testing; "
+    "(4) Use `hil_flash(action='list_targets')` and `flash_and_verify` (`backend='auto'|'probe-rs'|'pyocd'`) for native CMSIS-Pack .FLM flashing. "
     "SWD operations are mutually exclusive with active RTT/JScope streams; stop streams via `hil_stream` before SWD reads/flashing."
 )
 
@@ -131,9 +132,9 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "hil_serial",
-        "description": "Serial port operations: list, open, close, send, read, send_and_expect (1-turn command + wait for substring/regex reply), snapshot, reset, lines, reconfigure, ui_state.",
+        "description": "Serial port operations: list, open, close, send, read, send_and_expect (1-turn command + wait for substring/regex reply), ble_dtm (2-Wire DTM & HCI H4 LE RF test encode/send/parse), snapshot, reset, lines, reconfigure, ui_state.",
         "annotations": {
-            "title": "Serial Terminal & Expect",
+            "title": "Serial Terminal, Expect & BLE DTM",
             "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": False,
@@ -143,22 +144,31 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "open", "close", "send", "read", "send_and_expect", "snapshot", "reset", "lines", "reconfigure", "ui_state"],
+                    "enum": ["list", "open", "close", "send", "read", "send_and_expect", "ble_dtm", "snapshot", "reset", "lines", "reconfigure", "ui_state"],
                 },
-                "port_name": {"type": "string"},
+                "port_name": {"type": "string", "description": "Serial port name e.g. COM3 (alias: port)"},
+                "port": {"type": "string", "description": "Alias for port_name"},
+                "client_id": {"type": "string", "description": "Independent cursor ID for multi-agent concurrent serial reads"},
                 "baudrate": {"type": "integer"},
                 "data_bits": {"type": "integer"},
                 "stop_bits": {"type": "number"},
                 "parity": {"type": "string", "enum": ["N", "E", "O"]},
                 "access_mode": {"type": "string", "enum": ["observe", "control", "shared"]},
                 "sequence": {"type": "string", "enum": ["reset", "bootloader"]},
-                "mode": {"type": "string", "description": "Alias for access_mode (on open) or sequence (on reset)"},
+                "mode": {"type": "string", "description": "Alias for access_mode (on open), sequence (on reset), or dtm_mode (on ble_dtm)"},
                 "data": {"type": "string", "description": "Payload to send"},
                 "is_hex": {"type": "boolean"},
                 "append_crlf": {"type": "boolean"},
                 "expect": {"type": "string", "description": "For send_and_expect: literal substring (default) or regex (when is_regex=true)"},
                 "is_regex": {"type": "boolean", "description": "For send_and_expect: treat expect as regex (default false = literal substring)"},
-                "timeout_ms": {"type": "integer", "description": "For send_and_expect: max wait ms (default 2000)"},
+                "timeout_ms": {"type": "integer", "description": "For send_and_expect / ble_dtm: max wait ms (default 2000 / 1500)"},
+                "dtm_mode": {"type": "string", "enum": ["two_wire", "hci_h4"], "description": "For ble_dtm: 'two_wire' (1M, 0..=63B, payload 0..=3) or 'hci_h4' (1M/2M/Coded, 0..=255B)"},
+                "dtm_cmd": {"type": "string", "enum": ["reset", "rx_test", "tx_test", "test_end"], "description": "For ble_dtm: BLE RF test command"},
+                "channel": {"type": "integer", "description": "For ble_dtm: BLE RF channel 0..=39 (2402..=2480 MHz)"},
+                "length": {"type": "integer", "description": "For ble_dtm: packet payload length (0..=63 for two_wire, 0..=255 for hci_h4)"},
+                "payload": {"type": "integer", "description": "For ble_dtm: payload pattern (0=PRBS9, 1=0x0F, 2=0x55, 3=PRBS15; 0..=7 for hci_h4)"},
+                "phy": {"type": "integer", "description": "For ble_dtm (hci_h4): 1=1M, 2=2M, 3=Coded S=8, 4=Coded S=2"},
+                "dry_run": {"type": "boolean", "description": "For ble_dtm: encode wire frame and validate parameters offline without transmitting"},
                 "max_bytes": {"type": "integer"},
                 "format": {"type": "string", "enum": ["text", "hex"]},
                 "clear_buffer": {"type": "boolean"},
@@ -182,7 +192,7 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "hil_flash",
-        "description": "Firmware flashing & binary image tools: SWD flash/erase, INGChips UART ISP flash (ing_uart_flash), inspect image, merge_bin, merge_hex, acknowledge recovery.",
+        "description": "Firmware flashing & binary image tools: list_targets (registered CMSIS-Pack .FLM targets), dual-track SWD flash/verify/erase (pure-Rust probe-rs .FLM default with PyOCD fallback), INGChips UART ISP flash (ing_uart_flash), inspect, merge_bin, merge_hex, recover.",
         "annotations": {
             "title": "Firmware Flash & Merge",
             "readOnlyHint": False,
@@ -192,10 +202,13 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["flash", "verify", "flash_and_verify", "erase", "ing_uart_flash", "inspect", "merge_bin", "merge_hex", "recover"]},
+                "action": {"type": "string", "enum": ["list_targets", "flash", "verify", "flash_and_verify", "erase", "ing_uart_flash", "inspect", "merge_bin", "merge_hex", "recover"]},
+                "backend": {"type": "string", "enum": ["auto", "probe-rs", "native", "pyocd"], "description": "Flash engine track: 'auto' (pure-Rust .FLM first, PyOCD fallback), 'probe-rs'/'native', or 'pyocd'"},
                 "file_path": {"type": "string"},
                 "file_type": {"type": "string", "enum": ["bin", "hex"]},
+                "base_address": {"type": "string", "description": "Binary flash start address e.g. 0x02000000 (alias: offset)"},
                 "offset": {"type": "integer"},
+                "verify": {"type": "boolean", "description": "Read back and verify flash contents after programming"},
                 "output_path": {"type": "string"},
                 "output_format": {"type": "string", "enum": ["bin", "hex"]},
                 "files": {"type": "array", "items": {"type": "object"}},
@@ -300,6 +313,12 @@ COMPACT_MCP_TOOLS: List[Dict[str, Any]] = [
                 "max_gap_ns": {"type": "integer", "description": "For power: max allowed sample gap in ns (default 1000000000)"},
                 "chip_flash_size": {"type": "integer"},
                 "chip_ram_size": {"type": "integer"},
+                "group_by": {"type": "string", "enum": ["all", "section", "symbol", "module"], "description": "For resources: control breakdown granularity (default 'all')"},
+                "sort_by": {"type": "string", "enum": ["total", "flash", "ram", "name"], "description": "For resources: sort sections/symbols by size, flash, ram, or name"},
+                "min_bytes": {"type": "integer", "description": "For resources: filter out sections/symbols smaller than N bytes"},
+                "top_n": {"type": "integer", "description": "For resources: max rows returned per table (1..500, default 50; alias: max_results)"},
+                "include_sections": {"type": "boolean", "description": "For resources: include section table (default true)"},
+                "include_symbols": {"type": "boolean", "description": "For resources: include ELF symbol breakdown (default true)"},
                 "filter_keyword": {"type": "string"},
                 "max_results": {"type": "integer"},
                 "count": {"type": "integer", "description": "For pc_trace: number of PC samples (default 500)"},

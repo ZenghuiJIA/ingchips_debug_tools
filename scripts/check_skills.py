@@ -69,6 +69,11 @@ def main() -> int:
         "hil_stream",
         "batch_read_mem",
         "send_and_expect",
+        "ble_dtm",
+        "list_targets",
+        "hil://probes",
+        "hil://packs",
+        "sort_by",
     ]
     missing_kw = [kw for kw in required_keywords if kw not in canonical_text]
     if missing_kw:
